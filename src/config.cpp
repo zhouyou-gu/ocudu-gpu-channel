@@ -120,6 +120,8 @@ void apply_runtime(RuntimeConfig& runtime, const std::string& key, const std::st
     runtime.backend = parse_backend(value);
   } else if (key == "cpu_threads") {
     runtime.cpu_threads = parse_size(value, key);
+  } else if (key == "cuda_prep_threads") {
+    runtime.cuda_prep_threads = parse_size(value, key);
   } else if (key == "gpu_device") {
     runtime.gpu_device = static_cast<int>(parse_u64(value, key));
   } else if (key == "batch_samples") {
@@ -810,6 +812,9 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
   }
   if (config.runtime.prune_fold_to_awgn && !config.runtime.prune_threshold_db.has_value()) {
     errors.emplace_back("runtime.prune_fold_to_awgn requires runtime.prune_threshold_db");
+  }
+  if (config.runtime.cuda_prep_threads == 0) {
+    errors.emplace_back("runtime.cuda_prep_threads must be greater than zero");
   }
 
   std::set<std::string> device_ids;
