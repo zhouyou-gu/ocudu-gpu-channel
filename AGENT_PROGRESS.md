@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
+
 - The reviewed demo and dashboard changes are published in `44deafd` on `origin/main`. Review also fixed chart canvases being cleared by status-card rebuilds; the functional regression and existing frontend checks pass on RTX.
 
 - GitHub #21 is closed as completed with the published fix and validation linked. The fresh-Spark handoff now uses the published repository directly; no embedded patch is needed.
@@ -57,10 +59,11 @@
 
 ## Validation Record
 
-The latest row covers combined-tree checks on RTX 5090; other rows are historical. Synthetic broker checks do not establish live-radio or hardware qualification.
+The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are historical. Synthetic broker checks do not establish live-radio or hardware qualification.
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| Merged #22 and #23, 2026-12-03 | RTX 5090: CPU/CUDA CTest 15/15 each, GPU sequence 9/9, 222 Python tests, frontend and strict documentation checks. Spark: CTest 14/15 each, GPU sequence stages 3–9. Default output bit-identical to `c3753c0` on 10 topologies; pruned output equals #22 alone and is unchanged at 1–8 host-prep workers | Spark `cpu_parallel` fails as on `c3753c0`; live radio gates and performance not rerun; evidence in ignored `validation/pr-merge-20261203/` |
 | Interference pruning, 2026-11-24 | CPU/CUDA CTest 14/14 each; `compute-sanitizer` 0 errors; 83 Python tests and publication checks passed; 3-repeat RTX 5090 benchmark (up to 4.0× gNB / 3.1× UE speedup) and live 2-cell OCUDU+srsUE `off`/`drop`/`fold` interop passed | Live runs recorded 2–6 startup starvations; strict real-time qualification unchanged; [report](docs/reports/performance/2026-11-24-interference-pruning/README.md) |
 | CUDA host-prep workers, 2026-11-24 | CPU/CUDA CTest 14/14 each (`cuda_prep_parallel` bit-exact); `compute-sanitizer` 0 errors; 3-repeat RTX 5090 benchmark (2.2–3.9× `host_prep` speedup, up to 2.72× `call_p99`) and live 2-cell OCUDU+srsUE `thr=1`/`8` passed | Live runs recorded 2–6 startup starvations; strict real-time qualification unchanged; [report](docs/reports/performance/2026-11-24-cuda-prep-threads/README.md) |
 | Live margin comparison, 2026-11-03, isolated `c3135a9` prototype | 600-second default/fixed/dynamic lag: 21.982/10.010/17.967 s; 1 ms output peaks and zero detected overflow/gap/ZMQ errors; 13/13 tests in six builds/runs | Shared-host activity varied; fixed bulk p99 175.8 ms versus default 30.0 ms; 20-second four-port traffic passed, with three silent-UL capture failures; [report](docs/reports/validation/live-runtime-limitations-20261104.md) |
@@ -83,12 +86,19 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 
 ## Completed Changes
 
+### Pull-request integration — 2026-12-03
+
+- Merged #22 (interference pruning) and #23 (CUDA host-prep workers) through normal merges; both tips are ancestors. Five mutual conflicts were resolved so active-edge compaction and parallel preparation share one source-packing path in `process_superposition`.
+- The combined tree passed on RTX 5090 and Spark, apart from the old Spark `cpu_parallel` failure. Default output is bit-identical to `c3753c0`; pruned output matches #22 alone at 1–8 host-prep workers.
+- Review found no blocker, but live radio gates and performance were not rerun. Follow-up tests: reactivation reset, non-prefix compaction, fading and zero-copy under pruning, chunked copies and host-staged taps with workers; backend-reference wording also needs correction.
+
 ### Interference pruning — 2026-11-24
 
 - Added opt-in interference pruning (`prune_threshold_db`, `prune_hysteresis_db`, `prune_fold_to_awgn`) with CPU/CUDA active-edge compaction and residual AWGN folding. RTX 5090 CPU/CUDA CTest passed 14/14 each and `compute-sanitizer` reported zero errors.
 - Measured 3-repeat multi-cell CUDA scaling, 16-cell dynamic mobility traces (average 72.7% edges pruned, 1.96× faster) and accuracy on RTX 5090, adding plots and CSVs to the [report](docs/reports/performance/2026-11-24-interference-pruning/README.md).
 - Validated live two-cell OCUDU gNB + srsUE interop across `off`, `on_drop` and `on_fold` with 2/2 RRC/PDU/ping, zero ZMQ/RF errors, and 19–24% lower live p50 latency. Existing containers were untouched; startup starvations (2–6) remain.
 - Updated `AGENT_VOCABULARY.md`, configuration/backend references, and the performance index; deferred broker wait detachment (M4) to protect inter-cell lock-step timing. Publication checks and Sphinx validation of all changed pages passed cleanly.
+
 ### Multithreaded CUDA host preparation — 2026-11-24
 
 - Added opt-in `runtime.cuda_prep_threads` with a lock-free, caller-participating `PrepExecutor` and x86-64 non-temporal streaming copies into pinned `host_source_iq`. RTX 5090 CPU/CUDA CTest passed 14/14 each (bit-exact parity) with zero `compute-sanitizer` errors.
@@ -566,6 +576,8 @@ Historical ledgers:
 - [Sionna contributor at 066a702](archive/progress/AGENT_PROGRESS-ehs0-066a702.md).
 
 ## Next Resume Point
+
+Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 
 The SUTD demo is published in `44deafd`. Share the complete `validation/sutd-crosstalk-handoff/PROMPT.md` text or the published operating guide; no external patch is required. Check the finite remote viewing run before restarting or cleaning its logs; local forwarding needs reopening.
 
