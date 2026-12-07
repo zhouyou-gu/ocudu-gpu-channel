@@ -1631,6 +1631,27 @@ public:
       total_steps += nsteps;
     }
 
+    // A pruned lane's steps are not built. Its frequency offset is an
+    // oscillator that keeps running, so the lane returns at the phase it would
+    // have had: the same advance build_steps() makes for an active lane.
+    if (pruning && sample_rate_hz != 0) {
+      for (std::size_t k = 0; k != inputs.size(); ++k) {
+        if (window.lanes[k].active) {
+          continue;
+        }
+        auto& lms = link_slots_.at(inputs[k].link_key).model;
+        const double increment = 2.0 * kPi * static_cast<double>(lms.channel->live.cfo_hz) /
+                                 static_cast<double>(sample_rate_hz);
+        const auto& chain = inputs[k].model->chain;
+        for (std::size_t s = 0; s != chain.size(); ++s) {
+          if (chain[s].type == ModelStepType::Cfo) {
+            lms.phase_rad[s] =
+                std::fmod(lms.phase_rad[s] + increment * static_cast<double>(count), 2.0 * kPi);
+          }
+        }
+      }
+    }
+
     if (!sp.use_device_channel) {
       // Host stage_link path (legacy): each active edge owns a disjoint delay
       // line, staged output slice, and host_steps slice, so edges run in

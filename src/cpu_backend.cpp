@@ -558,7 +558,23 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
       throw std::runtime_error("CPU superposition input is malformed");
     }
     if (!window.lanes[k].active) {
-      continue; // pruned: its power is already in the row's noise
+      // Pruned: its power is already in the row's noise. Its frequency offset
+      // is an oscillator that keeps running, so the lane returns at the phase
+      // it would have had.
+      if (sample_rate_hz != 0) {
+        LinkState& state = *lane_states[k];
+        const double increment = 2.0 * std::numbers::pi *
+                                 static_cast<double>(state.channel->live.cfo_hz) /
+                                 static_cast<double>(sample_rate_hz);
+        for (std::size_t i = 0; i != lane.model->chain.size(); ++i) {
+          if (lane.model->chain[i].type == ModelStepType::Cfo) {
+            state.steps[i].phase_rad =
+                std::fmod(state.steps[i].phase_rad + increment * static_cast<double>(count),
+                          2.0 * std::numbers::pi);
+          }
+        }
+      }
+      continue;
     }
     apply_chain_to_link(*lane_states[k], *lane.model, lane.samples, shaped, sample_rate_hz);
     const std::span<IqSample> row = outputs[static_cast<std::size_t>(lane.rx_port)];

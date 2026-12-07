@@ -860,6 +860,105 @@ void test_update_keeps_fixed_matrix_tap_weights()
   }
 }
 
+// A frequency offset is an oscillator that runs whether or not the link is
+// calculated. A link that returns from pruning must come back at the phase it
+// would have had without pruning: the output of its first window back is that
+// of the same run with pruning off.
+void test_cfo_keeps_running_while_pruned()
+{
+  constexpr std::size_t kCount = 256;
+  const auto s0 = make_signal(kCount, 0.10F, 0.0F);
+  const auto s1 = make_signal(kCount, 0.27F, 0.4F);
+
+  auto make_cfg = [&](ocg::Backend backend, bool prune) {
+    ocg::TopologyConfig cfg;
+    cfg.runtime.backend = backend;
+    cfg.runtime.batch_samples_auto = false;
+    cfg.runtime.batch_samples = kCount;
+    cfg.runtime.queue_samples = kCount * 4;
+    if (prune) {
+      cfg.runtime.prune_threshold_db = -60.0;
+    }
+    cfg.devices = {
+        {.id = "gnb0", .sample_rate_hz = 23040000, .tx_endpoint = "t0", .rx_endpoint = "r0"},
+        {.id = "gnb1", .sample_rate_hz = 23040000, .tx_endpoint = "t1", .rx_endpoint = "r1"},
+        {.id = "ue0",  .sample_rate_hz = 23040000, .tx_endpoint = "t2", .rx_endpoint = "r2"},
+    };
+    cfg.links = {
+        {.from = "gnb0", .to = "ue0", .model = "serving"},
+        {.from = "gnb1", .to = "ue0", .model = "drifting"},
+        {.from = "ue0",  .to = "gnb0", .model = "serving"},
+        {.from = "ue0",  .to = "gnb1", .model = "drifting"},
+    };
+    cfg.models.emplace("serving", make_tdl_pathloss_model("serving", 6.0, 2.0));
+    // 5 kHz: the phase advances by about one radian over three windows.
+    ocg::ModelConfig drifting = make_tdl_pathloss_model("drifting", 12.0, 4.0);
+    ocg::ModelStep cfo;
+    cfo.type = ocg::ModelStepType::Cfo;
+    cfo.params["cfo_hz"] = 5000.0;
+    drifting.chain.push_back(cfo);
+    cfg.models.emplace("drifting", drifting);
+    return cfg;
+  };
+
+  // Window 0 at 12 dB, windows 1 to 3 at 70 dB, window 4 at 12 dB again.
+  // Returns the output of window 4 and the active lanes of windows 3 and 4.
+  struct Run {
+    std::vector<ocg::IqSample> back;
+    std::size_t active_while_away = 0;
+    std::size_t active_back = 0;
+  };
+  auto run = [&](ocg::Backend backend, bool prune) {
+    auto cfg = make_cfg(backend, prune);
+    auto proc = ocg::create_channel_processor(cfg);
+    ocg::BrokerLinkControl* ctl = proc->collect_control_links().at("gnb1>ue0:drifting");
+    std::vector<ocg::SuperpositionInput> inputs = {
+        {.link_key = "gnb0>ue0:serving",  .model = &cfg.models.at("serving"),  .samples = s0},
+        {.link_key = "gnb1>ue0:drifting", .model = &cfg.models.at("drifting"), .samples = s1},
+    };
+    Run result;
+    for (int window = 0; window != 5; ++window) {
+      if (window == 1 || window == 4) {
+        const float loss_db = window == 1 ? 70.0F : 12.0F;
+        ocg::update_link(*ctl, 0,
+                         [&](ocg::LinkUpdate& update) { update.values.path_loss_db = loss_db; });
+      }
+      std::vector<ocg::IqSample> out(kCount);
+      proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
+                                  std::span<ocg::IqSample>(out.data(), out.size()));
+      if (window == 3) {
+        result.active_while_away = proc->last_timings().active_lanes;
+      }
+      if (window == 4) {
+        result.active_back = proc->last_timings().active_lanes;
+        result.back = std::move(out);
+      }
+    }
+    return result;
+  };
+
+  auto check_backend = [&](ocg::Backend backend, const char* name) {
+    const Run reference = run(backend, /*prune=*/false);
+    const Run pruned = run(backend, /*prune=*/true);
+    require(pruned.active_while_away == 1 && pruned.active_back == 2,
+            "the drifting link is pruned in window 3 and back in window 4");
+    // The returning lane starts from an empty delay line, so its first
+    // samples are left out: the tap delay plus the fractional filter.
+    float diff = 0.0F;
+    for (std::size_t i = 16; i != kCount; ++i) {
+      diff = std::max(diff, std::fabs(reference.back[i].i - pruned.back[i].i));
+      diff = std::max(diff, std::fabs(reference.back[i].q - pruned.back[i].q));
+    }
+    std::cout << name << ": first window back from pruning with a 5 kHz offset, "
+              << "max difference to the run without pruning = " << diff << "\n";
+    require(diff < 1e-4F, "a link must return from pruning at the phase of its frequency offset");
+  };
+  check_backend(ocg::Backend::Cpu, "CPU");
+  if (has_cuda_gpu()) {
+    check_backend(ocg::Backend::Cuda, "CUDA");
+  }
+}
+
 } // namespace
 
 int main()
@@ -871,6 +970,7 @@ int main()
   test_residual_awgn_folding();
   test_window_reads_needed_lanes_only();
   test_update_keeps_fixed_matrix_tap_weights();
+  test_cfo_keeps_running_while_pruned();
   std::cout << "test_interference_pruning passed\n";
   return 0;
 }
