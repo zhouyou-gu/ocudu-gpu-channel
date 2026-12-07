@@ -459,7 +459,8 @@ ControlServer::StagedBatch* resolve_optional_batch(
 
 // Reads the optional take_effect_at_slot field. 0, the value when the field is
 // absent, means the next window. Returns false and fills `rejected_reply` when
-// the field is not a number or is negative.
+// the field is not a window index: a whole number from 0 to 2^53, the range in
+// which a JSON number is exact.
 bool read_take_effect_at_slot(HandlerContext& ctx,
                               const std::unordered_map<std::string, JsonValue>& fields,
                               const std::string& prefix, std::uint64_t& slot,
@@ -474,6 +475,12 @@ bool read_take_effect_at_slot(HandlerContext& ctx,
   }
   if (value < 0.0) {
     rejected_reply = emit_rejection(ctx, prefix + "take_effect_at_slot must be >= 0");
+    return false;
+  }
+  constexpr double kLargestExactSlot = 9007199254740992.0; // 2^53
+  if (!(value <= kLargestExactSlot) || value != std::floor(value)) {
+    rejected_reply = emit_rejection(
+        ctx, prefix + "take_effect_at_slot must be a whole number of at most 2^53");
     return false;
   }
   slot = static_cast<std::uint64_t>(value);

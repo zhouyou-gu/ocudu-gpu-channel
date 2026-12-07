@@ -123,6 +123,25 @@ void reply_names_the_window_of_effect()
   }
 }
 
+// The slot of effect is a window index. A value that is not one is refused,
+// not rounded.
+void slot_of_effect_is_a_window_index()
+{
+  for (const char* slot : {"1e30", "9007199254740994", "2.5"}) {
+    OneLink f;
+    const auto reply = f.send(
+        std::string(R"({"link_id":"l","param":"path_loss_db","value":3,"take_effect_at_slot":)") +
+        slot + "}");
+    check(contains(reply, "\"ok\":false"),
+          "a take_effect_at_slot that is not a window index must be rejected");
+    check(f.link.control.seqno.load() == 0, "a rejected slot must not change the link");
+  }
+  OneLink f;
+  const auto reply = f.send(
+      R"({"link_id":"l","param":"path_loss_db","value":3,"take_effect_at_slot":9007199254740992})");
+  check(contains(reply, "\"ok\":true"), "the largest exact window index is accepted");
+}
+
 // A tap profile on a link that has no leading tdl step can never take effect.
 void profile_needs_a_leading_tdl_step()
 {
@@ -255,6 +274,7 @@ int main()
 {
   correlation_swap_follows_the_request_rules();
   reply_names_the_window_of_effect();
+  slot_of_effect_is_a_window_index();
   profile_needs_a_leading_tdl_step();
   profile_fits_the_taps_of_a_fading_link();
   later_request_reports_that_it_moved_an_earlier_one();
