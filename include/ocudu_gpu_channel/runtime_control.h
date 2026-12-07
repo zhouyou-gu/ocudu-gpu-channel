@@ -259,6 +259,11 @@ struct BrokerLinkControl {
 
   // Whether the link's chain starts with a tdl step. A tap profile needs one.
   bool                       chain_has_leading_tdl = false;
+  // How many taps of the leading tdl step have a fading process: the step's
+  // configured tap count when it fades, and 0 when it does not. The sub-rays
+  // of those taps are drawn when the link is prepared, so a profile on a
+  // fading link may not bring more taps.
+  int                        fading_taps_hint = 0;
   // CUDA host staging cannot apply a matrix profile.
   bool                       matrix_profile_supported = true;
   // The link's dimensions. A profile matrix is Nr x Nt and a correlation is
@@ -297,6 +302,13 @@ inline bool profile_can_take_effect(const BrokerLinkControl& ctl, bool force)
   return ctl.chain_has_leading_tdl || force;
 }
 
+// Whether the link has a fading process for every tap of a profile of
+// `n_taps` taps. Tap k of a profile uses the process of the link's tap k.
+inline bool profile_fits_fading(const BrokerLinkControl& ctl, int n_taps)
+{
+  return ctl.fading_taps_hint == 0 || n_taps <= ctl.fading_taps_hint;
+}
+
 struct LinkUpdateResult {
   std::uint32_t seqno = 0;
   // Slot index of the window in which the update takes effect. Exact, except
@@ -326,7 +338,8 @@ public:
   MutableParams& values;
 
   // Replaces the taps of every lane with one profile. Throws
-  // std::invalid_argument when the profile cannot take effect on the link.
+  // std::invalid_argument when the profile cannot take effect on the link, or
+  // has more taps than a fading link has fading processes.
   void set_profile(const ProfileShadow& profile);
   // Replaces the taps of each lane with that lane's profile. Throws as above;
   // lane 0 carries the force flag of the whole matrix.

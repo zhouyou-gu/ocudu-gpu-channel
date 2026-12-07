@@ -25,6 +25,7 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -263,6 +264,90 @@ std::set<std::string> control_keys(ocg::ChannelProcessor& proc)
     keys.insert(key);
   }
   return keys;
+}
+
+// One fading link, gNB to UE, whose tdl step has the first `n_taps` of three
+// taps. The model keeps one id, so the link keeps one key and one fading seed
+// whatever its tap count.
+ocg::TopologyConfig make_fading_topology(ocg::Backend backend, std::size_t n_taps)
+{
+  ocg::TopologyConfig cfg = make_topology(backend);
+  cfg.runtime.batch_samples = 256;
+  cfg.runtime.queue_samples = 1024;
+  ocg::ModelConfig& m = cfg.models.at("chain");
+  ocg::ModelStep& tdl = m.chain.front();
+  const std::vector<ocg::TapSpec> taps = {
+      {.delay_samples = 0.0, .gain_db = 0.0, .phase_rad = 0.0},
+      {.delay_samples = 2.0, .gain_db = -3.0, .phase_rad = 0.0},
+      {.delay_samples = 5.0, .gain_db = -6.0, .phase_rad = 0.0}};
+  tdl.taps.assign(taps.begin(), taps.begin() + static_cast<std::ptrdiff_t>(n_taps));
+  tdl.fading_enabled = true;
+  tdl.fading_f_d_max_hz = 300.0;
+  tdl.fading_grid_us = 100.0;
+  return cfg;
+}
+
+ocg::ProfileShadow first_taps_profile(const ocg::ModelConfig& model, int n_taps)
+{
+  ocg::ProfileShadow profile;
+  profile.n_taps = n_taps;
+  const auto& taps = model.chain.front().taps;
+  for (int k = 0; k < n_taps; ++k) {
+    profile.taps[k] = k < static_cast<int>(taps.size())
+        ? taps[static_cast<std::size_t>(k)]
+        : ocg::TapSpec{.delay_samples = 7.0 + k, .gain_db = -9.0, .phase_rad = 0.0};
+  }
+  return profile;
+}
+
+// A fading link has a fading process for each tap it was configured with. A
+// profile with fewer taps uses the processes of its first taps, and the output
+// is that of a link configured with those taps. A profile with more taps has
+// no process for the extra taps and is rejected when it is sent.
+void fading_link_takes_a_profile_within_its_taps(ocg::Backend backend, const char* name)
+{
+  std::vector<ocg::IqSample> input(256);
+  for (std::size_t i = 0; i != input.size(); ++i) {
+    const float angle = 0.21F * static_cast<float>(i);
+    input[i] = {std::cos(angle), std::sin(angle)};
+  }
+
+  auto two_cfg = make_fading_topology(backend, 2);
+  auto two = ocg::create_channel_processor(two_cfg);
+  const ocg::ModelConfig& two_model = two_cfg.models.at("chain");
+
+  auto three_cfg = make_fading_topology(backend, 3);
+  auto three = ocg::create_channel_processor(three_cfg);
+  const ocg::ModelConfig& three_model = three_cfg.models.at("chain");
+
+  bool rejected = false;
+  try {
+    ocg::update_link(*lookup_ctl(*three, three_model), 0, [&](ocg::LinkUpdate& update) {
+      update.set_profile(first_taps_profile(three_model, 4));
+    });
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  require(rejected, "a profile with more taps than the fading link has must be rejected");
+
+  ocg::update_link(*lookup_ctl(*three, three_model), 0, [&](ocg::LinkUpdate& update) {
+    update.set_profile(first_taps_profile(three_model, 2));
+  });
+  for (int window = 0; window != 2; ++window) {
+    const auto expected = run_slot(*two, two_model, input);
+    std::vector<ocg::IqSample> got;
+    try {
+      got = run_slot(*three, three_model, input);
+    } catch (const std::exception& e) {
+      std::cerr << name << ": " << e.what() << "\n";
+      require(false, "a fading link must take a profile with fewer taps");
+    }
+    const float diff = max_abs_diff(expected, got);
+    std::cout << name << ": fading link with a 2-tap profile, window " << window
+              << ", max difference to a link configured with 2 taps = " << diff << "\n";
+    require(diff < 1e-6F,
+            "a profile with fewer taps must give the output of a link configured with them");
+  }
 }
 
 } // namespace
@@ -814,6 +899,11 @@ int main()
     require(ctl->force_inert_warnings.load() == 1,
             "v3.1: force_inert_warnings should increment to 1");
   }
+
+  fading_link_takes_a_profile_within_its_taps(ocg::Backend::Cpu, "CPU");
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+  fading_link_takes_a_profile_within_its_taps(ocg::Backend::Cuda, "CUDA");
+#endif
 
   std::cout << "test_runtime_update_parity OK\n";
   return 0;

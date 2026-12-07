@@ -12,6 +12,9 @@ void LinkUpdate::set_profile(const ProfileShadow& profile)
   if (!profile_can_take_effect(ctl_, profile.force)) {
     throw std::invalid_argument("a tap profile needs a leading tdl step on the link, or force");
   }
+  if (!profile_fits_fading(ctl_, profile.n_taps)) {
+    throw std::invalid_argument("a tap profile has more taps than the fading link");
+  }
   ctl_.shadow_profile = profile;
   ctl_.shadow_taps = LinkTaps::Profile;
   ctl_.profile_pending = true;
@@ -22,6 +25,11 @@ void LinkUpdate::set_matrix_profile(const MatrixProfileShadow& profile)
 {
   if (!profile_can_take_effect(ctl_, profile.lanes[0].force)) {
     throw std::invalid_argument("a matrix profile needs a leading tdl step on the link, or force");
+  }
+  for (int lane = 0; lane < profile.lane_count; ++lane) {
+    if (!profile_fits_fading(ctl_, profile.lanes[lane].n_taps)) {
+      throw std::invalid_argument("a matrix profile has more taps than the fading link");
+    }
   }
   ctl_.shadow_matrix_profile = profile;
   ctl_.shadow_taps = LinkTaps::MatrixProfile;

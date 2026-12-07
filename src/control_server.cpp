@@ -867,6 +867,12 @@ std::string handle_profile_swap(
         "profile_swap: link " + link_id + " has no leading tdl step, so a tap profile "
         "cannot take effect on it (send force to store it all the same)");
   }
+  if (!profile_fits_fading(*it_ctl->second, staged.n_taps)) {
+    return emit_rejection(ctx,
+        "profile_swap: link " + link_id + " fades and has a fading process for " +
+        std::to_string(it_ctl->second->fading_taps_hint) + " taps; the profile has " +
+        std::to_string(staged.n_taps));
+  }
 
   // v2.3: optional batch_id. Same staging semantics as scalar updates.
   std::string maybe_reject;
@@ -1032,6 +1038,12 @@ std::string handle_matrix_profile_swap(
     auto& profile = staged.lanes[lane_index];
     profile.n_taps = static_cast<int>(it_taps->second.arr.size());
     profile.force = force;
+    if (!profile_fits_fading(ctl, profile.n_taps)) {
+      return emit_rejection(ctx,
+          "matrix_profile_swap: link " + link_id + " fades and has a fading process for " +
+          std::to_string(ctl.fading_taps_hint) + " taps; a lane profile has " +
+          std::to_string(profile.n_taps));
+    }
     for (std::size_t tap_index = 0; tap_index < it_taps->second.arr.size(); ++tap_index) {
       const auto& tap_value = it_taps->second.arr[tap_index];
       if (tap_value.kind != JsonValue::Kind::Object) {

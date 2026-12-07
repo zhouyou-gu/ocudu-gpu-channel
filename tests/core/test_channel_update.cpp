@@ -142,6 +142,38 @@ void profile_needs_a_leading_tdl_step()
   check(contains(forced, "\"ok\":true"), "force keeps its meaning: the profile is stored");
 }
 
+// A fading link has a fading process for each of its configured taps, so a
+// profile may not bring more taps than that.
+void profile_fits_the_taps_of_a_fading_link()
+{
+  const auto profile_of = [](int n_taps) {
+    std::string taps;
+    for (int k = 0; k < n_taps; ++k) {
+      taps += std::string(k == 0 ? "" : ",") + R"({"delay_samples":)" + std::to_string(k) +
+              R"(,"gain_db":-3})";
+    }
+    return R"("taps":[)" + taps + "]";
+  };
+  OneLink f;
+  f.link.control.fading_taps_hint = 2;
+  const auto more =
+      f.send(R"({"type":"profile_swap","link_id":"l",)" + profile_of(3) + "}");
+  check(contains(more, "\"ok\":false"),
+        "profile_swap with more taps than the fading link has must be rejected");
+  const auto matrix = f.send(
+      R"({"type":"matrix_profile_swap","link_id":"l","nt":1,"nr":1,)"
+      R"("lanes":[{"rx_port":0,"tx_port":0,)" + profile_of(3) + "}]}");
+  check(contains(matrix, "\"ok\":false"),
+        "matrix_profile_swap with more taps than the fading link has must be rejected");
+  check(f.link.control.seqno.load() == 0, "a rejected profile must not change the link");
+  const auto forced = f.send(
+      R"({"type":"profile_swap","link_id":"l","force":true,)" + profile_of(3) + "}");
+  check(contains(forced, "\"ok\":false"), "force does not give the extra taps a fading process");
+  const auto fits =
+      f.send(R"({"type":"profile_swap","link_id":"l",)" + profile_of(2) + "}");
+  check(contains(fits, "\"ok\":true"), "a profile within the link's taps is accepted");
+}
+
 // A link has one time of effect. A request that arrives while an earlier one
 // is still waiting moves the earlier one, and says so.
 void later_request_reports_that_it_moved_an_earlier_one()
@@ -224,6 +256,7 @@ int main()
   correlation_swap_follows_the_request_rules();
   reply_names_the_window_of_effect();
   profile_needs_a_leading_tdl_step();
+  profile_fits_the_taps_of_a_fading_link();
   later_request_reports_that_it_moved_an_earlier_one();
   node_thread_sees_whole_updates();
   if (failures != 0) {

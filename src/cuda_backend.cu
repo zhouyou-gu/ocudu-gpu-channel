@@ -799,6 +799,10 @@ public:
       // step. The control server checks a request against this.
       link.control.chain_has_leading_tdl =
           !model->chain.empty() && model->chain.front().type == ModelStepType::Tdl;
+      link.control.fading_taps_hint =
+          link.control.chain_has_leading_tdl && model->chain.front().fading_enabled
+              ? static_cast<int>(model->chain.front().taps.size())
+              : 0;
 
       // v2.2 follow-on: per-link hints for the control plane's
       // warmup-cap check. delay_line.size() is set by

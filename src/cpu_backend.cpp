@@ -113,6 +113,10 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
     // step. The control server checks a request against this.
     link.control.chain_has_leading_tdl =
         !model.chain.empty() && model.chain.front().type == ModelStepType::Tdl;
+    link.control.fading_taps_hint =
+        link.control.chain_has_leading_tdl && model.chain.front().fading_enabled
+            ? static_cast<int>(model.chain.front().taps.size())
+            : 0;
 
     // v2.2 follow-on: write per-link hints for the control plane's
     // warmup-cap check. dl_size_samples_hint is the leading tdl

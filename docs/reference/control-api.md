@@ -79,6 +79,8 @@ The control plane is a single ZMQ REP socket bound at `tcp://*:5559` when the br
 
 Batch begin/commit/abort use `id`; staged scalar/profile/matrix/correlation messages reference that value with `batch_id`. Every request type rejects a negative `take_effect_at_slot`.
 
+A link whose leading `tdl` step fades has one fading process for each tap it was configured with. On such a link a `profile_swap` or `matrix_profile_swap` may bring at most that many taps, and tap k of the profile fades with the process of tap k. A profile with more taps is rejected. The `fading` object of a `profile_swap` is stored and changes no output.
+
 Seven runtime-mutable scalar params (v1): `path_loss_db`, `awgn_snr_db`, `cfo_hz`, `tap0_delay_samples` (float — fractional supported), `tap0_gain_db`, `tap0_phase_rad`, and `los_k_db`. Validation failures (unknown link, unknown param, out-of-range value, malformed JSON) reply with the typed error and emit `event=control_error`; the data plane is unaffected.
 
 **Telemetry PUB feed (v3.0).** A second optional socket bound at `tcp://*:5560` via `--telemetry-endpoint` publishes one frame per edge per `--telemetry-rate-hz` tick (default 20 Hz). Each frame is a JSON `event=telemetry` body with `link_id, slot, seqno, live{…}, profile_active, warmup_until_slot`; the ZMQ topic prefix is `link_id` so a subscriber can filter via `setsockopt(ZMQ_SUBSCRIBE, "ue0>gnb0:cuda_mvp", …)`. Empty subscription receives every edge. PUB high-water-mark loss can be silent. `telemetry_drops` counts only send-side `EAGAIN` results; it cannot establish subscriber delivery or absence of loss. See the [telemetry contract](telemetry.md).
