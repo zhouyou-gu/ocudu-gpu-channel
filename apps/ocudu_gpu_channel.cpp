@@ -135,6 +135,7 @@ int main(int argc, char** argv)
       }
     }
 
+    const bool pruning = config.runtime.prune_threshold_db.has_value();
     ocg::Broker broker(std::move(config));
     if (!wire_capture_dir.empty() && wire_capture_samples > 0) {
       broker.set_wire_capture({wire_capture_dir, wire_capture_samples, wire_capture_skip});
@@ -169,6 +170,10 @@ int main(int argc, char** argv)
     std::cout << "event=stop tx_pulls=" << stats.tx_pulls << " rx_requests=" << stats.rx_requests
               << " rx_starvations=" << stats.rx_starvations << " tx_queue_overflows=" << stats.tx_queue_overflows
               << " tx_sequence_gaps=" << stats.tx_sequence_gaps << " zmq_errors=" << stats.zmq_errors;
+    if (pruning) {
+      // How far a node went ahead of a source whose edge it did not align.
+      std::cout << " pruned_edge_lead_max_samples=" << stats.pruned_edge_lead_max_samples;
+    }
     if (control_server) {
       const auto cs = control_server->stats();
       std::cout << " control_msgs_received=" << cs.msgs_received

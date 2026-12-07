@@ -61,6 +61,8 @@ struct ProcessorTimings {
 
 // One incoming lane of a superposition: the lane's channel model and the
 // source port's current TX batch. `samples` is borrowed for the call only.
+// A lane that the window does not need (ChannelWindow, WindowLane::needed)
+// carries no samples; every needed lane carries the window's sample count.
 //
 // A lane is the (rx_port, tx_port) pair of one physical link. For a scalar
 // 1x1 link there is exactly one lane and both indices are 0, which is the

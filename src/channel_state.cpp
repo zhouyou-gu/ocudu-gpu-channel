@@ -151,6 +151,7 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
   }
   for (auto& lane : window.lanes) {
     lane.active = window.links[lane.link].active;
+    lane.needed = lane.active || folding();
     if (lane.active) {
       ++window.active_lanes;
     }

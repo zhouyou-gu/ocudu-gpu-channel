@@ -550,7 +550,7 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
 
   for (std::size_t k = 0; k != inputs.size(); ++k) {
     const auto& lane = inputs[k];
-    if (lane.samples.size() != count) {
+    if (window.lanes[k].needed && lane.samples.size() != count) {
       throw std::runtime_error("CPU superposition input is malformed");
     }
     if (!window.lanes[k].active) {

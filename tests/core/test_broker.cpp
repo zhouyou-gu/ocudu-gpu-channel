@@ -15,6 +15,7 @@
 
 #include "ocudu_gpu_channel/broker.h"
 #include "ocudu_gpu_channel/config.h"
+#include "ocudu_gpu_channel/control_server.h"
 #include "ocudu_gpu_channel/iq.h"
 #include "ocudu_gpu_channel/pacing.h"
 #include "ocudu_gpu_channel/runtime_control.h"
@@ -29,7 +30,9 @@
 #include <fstream>
 #include <unistd.h>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <zmq.h>
@@ -280,6 +283,18 @@ void scenario_loopback(std::size_t cpu_threads = 1)
 struct RadioState {
   std::atomic<std::uint64_t> tx_sent{0};
   std::atomic<std::uint64_t> rx_consumed{0};
+  // While set, the radio's TX answers no pull. Its RX keeps consuming.
+  std::atomic<bool> hold{false};
+};
+
+// Counts the samples of one RX stream by the value of their I part, and the
+// number of times that value changed from one sample to the next.
+struct Levels {
+  std::atomic<std::uint64_t> zero{0};
+  std::atomic<std::uint64_t> half{0};
+  std::atomic<std::uint64_t> one{0};
+  std::atomic<std::uint64_t> other{0};
+  std::atomic<std::uint64_t> changes{0};
 };
 
 // Lock-step device TX: a REP server that withholds each sub-batch chunk until
@@ -321,7 +336,8 @@ void run_lockstep_tx(void* context,
       break;
     }
     // Hold the pull until the lock-step budget allows the next chunk.
-    while (!stop.load() && radio.tx_sent.load() + chunk > radio.rx_consumed.load() + tx_offset) {
+    while (!stop.load() &&
+           (radio.hold.load() || radio.tx_sent.load() + chunk > radio.rx_consumed.load() + tx_offset)) {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
     if (stop.load()) {
@@ -337,12 +353,15 @@ void run_lockstep_tx(void* context,
 
 // Lock-step device RX: a REQ client that pulls processed IQ and credits the
 // radio's RX-consumed counter, releasing more of its lock-step TX budget.
-void run_lockstep_rx(void* context,
+// `levels`, when not null, counts the received samples by value.
+void run_counting_rx(void* context,
                      std::string endpoint,
                      RadioState& radio,
                      std::atomic<bool>& stop,
-                     std::atomic<std::uint64_t>& received)
+                     std::atomic<std::uint64_t>& received,
+                     Levels* levels)
 {
+  int last_level = -1;
   void* socket = zmq_socket(context, ZMQ_REQ);
   set_timeouts(socket);
   if (zmq_connect(socket, endpoint.c_str()) != 0) {
@@ -368,12 +387,43 @@ void run_lockstep_rx(void* context,
     awaiting_reply = false;
     if (nbytes > 0) {
       const auto n = static_cast<std::uint64_t>(nbytes) / sizeof(ocg::IqSample);
+      if (levels != nullptr) {
+        const auto* data = static_cast<const ocg::IqSample*>(zmq_msg_data(&msg));
+        std::uint64_t counts[4] = {0, 0, 0, 0};
+        std::uint64_t changes = 0;
+        for (std::uint64_t i = 0; i != n; ++i) {
+          const float v = data[i].i;
+          const int level = std::fabs(v) < 1e-3F          ? 0
+                            : std::fabs(v - 0.5F) < 1e-3F ? 1
+                            : std::fabs(v - 1.0F) < 1e-3F ? 2
+                                                          : 3;
+          ++counts[level];
+          if (last_level != -1 && level != last_level) {
+            ++changes;
+          }
+          last_level = level;
+        }
+        levels->zero.fetch_add(counts[0]);
+        levels->half.fetch_add(counts[1]);
+        levels->one.fetch_add(counts[2]);
+        levels->other.fetch_add(counts[3]);
+        levels->changes.fetch_add(changes);
+      }
       radio.rx_consumed.fetch_add(n);
       received.fetch_add(n);
     }
     zmq_msg_close(&msg);
   }
   zmq_close(socket);
+}
+
+void run_lockstep_rx(void* context,
+                     std::string endpoint,
+                     RadioState& radio,
+                     std::atomic<bool>& stop,
+                     std::atomic<std::uint64_t>& received)
+{
+  run_counting_rx(context, std::move(endpoint), radio, stop, received, nullptr);
 }
 
 // S15 relay-path parity: a 2-port gNB node and a 2-port UE node joined by
@@ -829,6 +879,383 @@ void scenario_multi_ue_lockstep_wedge_fails_fast()
   require(elapsed < std::chrono::milliseconds(4000), "wedge detector did not end the run early");
 }
 
+// ---- Alignment over needed edges --------------------------------------------
+//
+// A node aligns the edges whose samples its window reads. A pruned edge whose
+// power does not go into the noise is not one of them, so its source does not
+// hold the node back. The scenarios below use lock-step radios that can be
+// held: a held radio's TX answers no pull, as a radio that fell behind does.
+
+// One lock-step radio per device of `config`, and the broker on its own thread.
+struct LockstepRelay {
+  static constexpr std::size_t kChunk = 6000;
+  static constexpr std::size_t kTxOffset = 12000;
+
+  ocg::TopologyConfig config;
+  void* context = zmq_ctx_new();
+  std::atomic<bool> stop{false};
+  std::vector<RadioState> radios;
+  std::vector<std::atomic<std::uint64_t>> received;
+  std::vector<Levels> levels;
+  std::vector<std::thread> peers;
+  std::unique_ptr<ocg::Broker> broker;
+  std::thread broker_thread;
+  ocg::BrokerStats stats;
+
+  explicit LockstepRelay(ocg::TopologyConfig c)
+      : config(std::move(c)),
+        radios(config.devices.size()),
+        received(config.devices.size()),
+        levels(config.devices.size())
+  {
+  }
+
+  // `stall_after`: see run_lockstep_tx.
+  void start_radio(std::size_t d, std::size_t stall_after = 0)
+  {
+    peers.emplace_back(run_lockstep_tx, context, config.devices[d].tx_endpoint, kChunk, kTxOffset,
+                       std::ref(radios[d]), std::ref(stop), stall_after);
+    peers.emplace_back([this, d] {
+      run_counting_rx(context, config.devices[d].rx_endpoint, radios[d], stop, received[d], &levels[d]);
+    });
+  }
+
+  // Creates the broker without running it, for a caller that needs the
+  // broker's control links before the run starts.
+  void make_broker() { broker = std::make_unique<ocg::Broker>(config); }
+
+  void start_broker(std::chrono::milliseconds duration)
+  {
+    if (!broker) {
+      make_broker();
+    }
+    broker_thread = std::thread([this, duration] { stats = broker->run(duration); });
+  }
+
+  // Waits until every radio has received at least `samples`. The relay needs
+  // some tens of milliseconds to connect before the first sample flows.
+  void wait_for_flow(std::uint64_t samples)
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (;;) {
+      bool flowing = true;
+      for (const auto& r : received) {
+        flowing = flowing && r.load() >= samples;
+      }
+      if (flowing) {
+        return;
+      }
+      require(std::chrono::steady_clock::now() < deadline, "the relay did not start to flow");
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  // Waits for the broker's run to end, then stops the radios.
+  ocg::BrokerStats finish()
+  {
+    broker_thread.join();
+    stop.store(true);
+    for (auto& peer : peers) {
+      peer.join();
+    }
+    zmq_ctx_shutdown(context);
+    zmq_ctx_destroy(context);
+    return stats;
+  }
+};
+
+void sleep_ms(int ms)
+{
+  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+void print_relay_stats(const char* name, const ocg::BrokerStats& stats)
+{
+  std::cout << name << ": rx_requests=" << stats.rx_requests << " rx_starvations=" << stats.rx_starvations
+            << " tx_queue_overflows=" << stats.tx_queue_overflows << " tx_sequence_gaps=" << stats.tx_sequence_gaps
+            << " zmq_errors=" << stats.zmq_errors << " relay_wedged=" << stats.relay_wedged
+            << " pruned_edge_lead_max_samples=" << stats.pruned_edge_lead_max_samples;
+}
+
+// No IQ was lost, repeated or invented, and no worker failed.
+void require_stream_intact(const ocg::BrokerStats& stats)
+{
+  require(stats.zmq_errors == 0, "broker reported ZMQ errors");
+  require(stats.tx_sequence_gaps == 0, "broker reported TX sequence gaps");
+  require(stats.tx_queue_overflows == 0, "broker reported TX queue overflows");
+}
+
+enum : std::size_t { kGnbA = 0, kUeA = 1, kGnbB = 2, kUeB = 3 };
+
+// Two cells, A and B, each one gNB and one UE, endpoints at base_port..+7.
+// The links inside a cell are "clean" (0 dB). The four links between the cells
+// are "far" (150 dB path loss). With `prune`, the far links are below the
+// threshold and are pruned. With `fold`, their power goes into the RX noise.
+ocg::TopologyConfig make_two_cell_config(unsigned base_port, bool prune, bool fold)
+{
+  const auto ep = [base_port](unsigned k) { return "tcp://127.0.0.1:" + std::to_string(base_port + k); };
+  ocg::TopologyConfig config;
+  config.runtime.backend = ocg::Backend::Cpu;
+  config.runtime.batch_samples_auto = false;
+  config.runtime.batch_samples = 23040;
+  config.runtime.queue_samples = 20 * 23040;
+  if (prune) {
+    config.runtime.prune_threshold_db = -100.0;
+  }
+  config.runtime.prune_fold_to_awgn = fold;
+  const std::string rx_model = fold ? "floor" : "";
+  const char* ids[] = {"gnbA", "ueA", "gnbB", "ueB"};
+  for (unsigned d = 0; d != 4; ++d) {
+    config.devices.push_back({.id = ids[d],
+                              .role = (d % 2 == 0) ? "gnb" : "ue",
+                              .sample_rate_hz = 23040000,
+                              .tx_endpoint = ep(2 * d),
+                              .rx_endpoint = ep(2 * d + 1),
+                              .rx_model = rx_model});
+  }
+  config.links = {{.from = "gnbA", .to = "ueA", .model = "clean"}, {.from = "ueA", .to = "gnbA", .model = "clean"},
+                  {.from = "gnbB", .to = "ueB", .model = "clean"}, {.from = "ueB", .to = "gnbB", .model = "clean"},
+                  {.from = "gnbA", .to = "ueB", .model = "far"},   {.from = "ueA", .to = "gnbB", .model = "far"},
+                  {.from = "gnbB", .to = "ueA", .model = "far"},   {.from = "ueB", .to = "gnbA", .model = "far"}};
+  const ocg::ModelStep tap{.type = ocg::ModelStepType::Tdl,
+                           .params = {},
+                           .taps = {{.delay_samples = 0.0, .gain_db = 0.0, .phase_rad = 0.0}},
+                           .taps_declared = true};
+  ocg::ModelConfig clean;
+  clean.id = "clean";
+  clean.chain.push_back(tap);
+  config.models.emplace(clean.id, clean);
+  ocg::ModelConfig far;
+  far.id = "far";
+  far.chain.push_back(tap);
+  ocg::ModelStep path_loss;
+  path_loss.type = ocg::ModelStepType::PathLoss;
+  path_loss.params["path_loss_db"] = 150.0;
+  far.chain.push_back(path_loss);
+  config.models.emplace(far.id, far);
+  if (fold) {
+    ocg::ModelConfig floor;
+    floor.id = "floor";
+    ocg::ModelStep awgn;
+    awgn.type = ocg::ModelStepType::Awgn;
+    awgn.params["noise_power"] = 1.0e-6;
+    floor.chain.push_back(awgn);
+    config.models.emplace(floor.id, floor);
+  }
+  return config;
+}
+
+struct HoldResult {
+  std::uint64_t advance = 0; // samples UE A received while cell B was held
+  std::int64_t skew = 0;     // samples UE A had received more than UE B at the end of the hold
+  ocg::BrokerStats stats;
+};
+
+// Lets both cells flow, then holds cell B's radios for 150 ms and reports how
+// far cell A went on in that time and how far ahead of cell B it ended.
+HoldResult hold_cell_b(const ocg::TopologyConfig& config)
+{
+  LockstepRelay relay(config);
+  for (std::size_t d = 0; d != 4; ++d) {
+    relay.start_radio(d);
+  }
+  relay.start_broker(std::chrono::milliseconds(1000));
+  relay.wait_for_flow(10 * 23040);
+  relay.radios[kGnbB].hold.store(true);
+  relay.radios[kUeB].hold.store(true);
+  const std::uint64_t before = relay.received[kUeA].load();
+  sleep_ms(150);
+  HoldResult result;
+  const std::uint64_t held_a = relay.received[kUeA].load();
+  const std::uint64_t held_b = relay.received[kUeB].load();
+  result.advance = held_a - before;
+  result.skew = static_cast<std::int64_t>(held_a) - static_cast<std::int64_t>(held_b);
+  relay.radios[kGnbB].hold.store(false);
+  relay.radios[kUeB].hold.store(false);
+  result.stats = relay.finish();
+  require(relay.received[kUeB].load() > held_b, "cell B must flow again after the hold");
+  return result;
+}
+
+// A cell whose links to the other cell are pruned goes on while the other
+// cell's radios are behind, until the buffers between the two cells are full.
+// With noise folding on, or with pruning off, every edge is needed and the
+// cell stops with the other one, as before.
+//
+// The two cells are not in step when the hold starts: each radio's RX connects
+// at its own time, so one cell starts ahead of the other, by up to the same
+// buffers. The checks are therefore on where cell A ends, not on how far it
+// went.
+void scenario_pruned_links_do_not_gate_a_cell()
+{
+  constexpr std::uint64_t batch = 23040;
+  constexpr std::int64_t sbatch = 23040; // for the signed skew
+  {
+    const auto config = make_two_cell_config(25800, /*prune=*/true, /*fold=*/false);
+    const auto queue = static_cast<std::int64_t>(config.runtime.queue_samples);
+    const auto result = hold_cell_b(config);
+    print_relay_stats("two cells, pruned", result.stats);
+    std::cout << " advance=" << result.advance << " skew=" << result.skew << "\n";
+    require_stream_intact(result.stats);
+    require(result.skew >= 10 * sbatch, "a pruned link held its destination cell back");
+    require(result.skew <= queue + 4 * sbatch,
+            "a cell went further ahead than the buffers between the cells allow");
+    require(result.stats.pruned_edge_lead_max_samples >= 10 * batch,
+            "the pruned-edge lead was not reported");
+    require(result.stats.pruned_edge_lead_max_samples <= config.runtime.queue_samples,
+            "the pruned-edge lead exceeded the buffer between the cells");
+  }
+  {
+    const auto result = hold_cell_b(make_two_cell_config(25810, /*prune=*/true, /*fold=*/true));
+    print_relay_stats("two cells, pruned and folded", result.stats);
+    std::cout << " advance=" << result.advance << " skew=" << result.skew << "\n";
+    require_stream_intact(result.stats);
+    require(result.advance <= 3 * batch && std::abs(result.skew) <= 3 * sbatch,
+            "a folded link must still be aligned");
+    require(result.stats.pruned_edge_lead_max_samples == 0, "a folded link must have no lead");
+  }
+  {
+    const auto result = hold_cell_b(make_two_cell_config(25820, /*prune=*/false, /*fold=*/false));
+    print_relay_stats("two cells, pruning off", result.stats);
+    std::cout << " advance=" << result.advance << " skew=" << result.skew << "\n";
+    require_stream_intact(result.stats);
+    require(result.advance <= 3 * batch && std::abs(result.skew) <= 3 * sbatch,
+            "with pruning off every link must still be aligned");
+    require(result.stats.pruned_edge_lead_max_samples == 0, "with pruning off there is no lead");
+  }
+}
+
+// The first window of a node waits for every source, pruned or not: a node
+// does not start before each of its sources has sent something.
+void scenario_first_window_waits_for_every_source()
+{
+  const auto config = make_two_cell_config(25830, /*prune=*/true, /*fold=*/false);
+  LockstepRelay relay(config);
+  relay.start_radio(kGnbA);
+  relay.start_radio(kUeA);
+  relay.start_broker(std::chrono::milliseconds(1200));
+  sleep_ms(600);
+  require(relay.received[kGnbA].load() == 0 && relay.received[kUeA].load() == 0,
+          "cell A flowed before cell B's sources had sent anything");
+  relay.start_radio(kGnbB);
+  relay.start_radio(kUeB);
+  const auto stats = relay.finish();
+  print_relay_stats("two cells, staggered start", stats);
+  std::cout << "\n";
+  require_stream_intact(stats);
+  for (std::size_t d = 0; d != 4; ++d) {
+    require(relay.received[d].load() > 0, "a radio received nothing after the staggered start");
+  }
+  require(stats.pruned_edge_lead_max_samples <= config.runtime.queue_samples,
+          "the pruned-edge lead exceeded the buffer between the cells");
+}
+
+// A pruned link returns while its destination node is ahead of its source.
+// The node waits once for the source. It reads the source's samples of its own
+// time: nothing is skipped, repeated or filled in.
+void scenario_returning_link_waits_for_its_source()
+{
+  constexpr std::uint64_t batch = 23040;
+  const auto config = make_two_cell_config(25840, /*prune=*/true, /*fold=*/false);
+  LockstepRelay relay(config);
+  for (std::size_t d = 0; d != 4; ++d) {
+    relay.start_radio(d);
+  }
+  relay.make_broker();
+  ocg::ControlServerConfig control_config;
+  control_config.logger = [](std::string_view) {};
+  ocg::ControlServer control(control_config, relay.broker->collect_control_links());
+  relay.start_broker(std::chrono::milliseconds(1200));
+  relay.wait_for_flow(10 * batch);
+  // Cell A goes ahead of cell B until the buffers between them are full.
+  relay.radios[kGnbB].hold.store(true);
+  relay.radios[kUeB].hold.store(true);
+  sleep_ms(100);
+  // The link from UE B to gNB A returns: its path loss drops to 0 dB.
+  const auto reply =
+      control.handle_message(R"({"link_id":"ueB>gnbA:far","param":"path_loss_db","value":0})");
+  require(reply.find("\"ok\":true") != std::string::npos, "the channel update was rejected");
+  sleep_ms(50);
+  const std::uint64_t held_a = relay.received[kGnbA].load();
+  relay.radios[kGnbB].hold.store(false);
+  relay.radios[kUeB].hold.store(false);
+  const auto stats = relay.finish();
+  const Levels& heard = relay.levels[kGnbA];
+  print_relay_stats("two cells, link returns", stats);
+  std::cout << " gnbA_half=" << heard.half.load() << " gnbA_one=" << heard.one.load()
+            << " gnbA_other=" << heard.zero.load() + heard.other.load() << " gnbA_changes=" << heard.changes.load()
+            << "\n";
+  require_stream_intact(stats);
+  require(stats.pruned_edge_lead_max_samples >= 10 * batch,
+          "the node was not ahead of the source when the link returned");
+  require(relay.received[kGnbA].load() > held_a + 10 * batch, "gNB A did not flow after the link returned");
+  // gNB A hears UE A alone (0.5), then UE A and UE B together (1.0).
+  require(heard.half.load() > 0 && heard.one.load() >= 10 * batch, "gNB A did not hear the returned link");
+  require(heard.zero.load() + heard.other.load() == 0, "gNB A received samples that no source sent");
+  require(heard.changes.load() == 1, "the returned link must come in once and stay");
+}
+
+// A node whose incoming links are all pruned needs no input. It is paced by
+// its clock and its output room only. Here the link has no reverse link that
+// is aligned, so nothing bounds the lead.
+void scenario_node_with_every_link_pruned()
+{
+  constexpr std::uint64_t batch = 23040;
+  auto config = make_two_cell_config(25850, /*prune=*/true, /*fold=*/false);
+  config.devices.resize(2); // gnbA, ueA
+  config.links = {{.from = "gnbA", .to = "ueA", .model = "far"}, {.from = "ueA", .to = "gnbA", .model = "clean"}};
+  LockstepRelay relay(config);
+  relay.start_radio(kGnbA);
+  relay.start_radio(kUeA);
+  relay.start_broker(std::chrono::milliseconds(1000));
+  relay.wait_for_flow(10 * batch);
+  relay.radios[kGnbA].hold.store(true);
+  const std::uint64_t before = relay.received[kUeA].load();
+  sleep_ms(150);
+  const std::uint64_t advance = relay.received[kUeA].load() - before;
+  relay.radios[kGnbA].hold.store(false);
+  const auto stats = relay.finish();
+  const Levels& heard = relay.levels[kUeA];
+  print_relay_stats("every link pruned", stats);
+  std::cout << " advance=" << advance << " ueA_zero=" << heard.zero.load() << "\n";
+  require_stream_intact(stats);
+  require(advance >= 20 * batch, "a node with every link pruned waited for a source");
+  require(stats.pruned_edge_lead_max_samples >= 20 * batch, "the pruned-edge lead was not reported");
+  require(heard.zero.load() == relay.received[kUeA].load(), "a node with every link pruned must output silence");
+}
+
+// Cell B's gNB stops for good. Cell A goes on until the buffers between the
+// cells are full and then stops too: the lead is bounded, and the wedge
+// detector ends the run.
+void scenario_stalled_cell_stops_the_other_at_the_buffer_bound()
+{
+  constexpr std::uint64_t batch = 23040;
+  const auto config = make_two_cell_config(25860, /*prune=*/true, /*fold=*/false);
+  LockstepRelay relay(config);
+  relay.start_radio(kGnbA);
+  relay.start_radio(kUeA);
+  relay.start_radio(kGnbB, /*stall_after=*/20 * LockstepRelay::kChunk);
+  relay.start_radio(kUeB);
+  setenv("OCG_BROKER_WEDGE_TIMEOUT_MS", "300", 1);
+  const auto t0 = std::chrono::steady_clock::now();
+  relay.start_broker(std::chrono::milliseconds(8000));
+  const auto stats = relay.finish();
+  const auto elapsed = std::chrono::steady_clock::now() - t0;
+  unsetenv("OCG_BROKER_WEDGE_TIMEOUT_MS");
+  const std::uint64_t a = relay.received[kUeA].load();
+  const std::uint64_t b = relay.received[kUeB].load();
+  print_relay_stats("two cells, cell B stalls", stats);
+  std::cout << " ueA_received=" << a << " ueB_received=" << b << "\n";
+  require(stats.relay_wedged == 1, "the wedge detector did not flag the stopped relay");
+  require(elapsed < std::chrono::milliseconds(4000), "the wedge detector did not end the run early");
+  require(stats.tx_sequence_gaps == 0 && stats.tx_queue_overflows == 0, "the stall lost IQ");
+  require(a >= b + 10 * batch, "cell A stopped with cell B instead of at the buffer bound");
+  require(a <= b + config.runtime.queue_samples + 4 * batch,
+          "cell A went further ahead than the buffers between the cells allow");
+  require(stats.pruned_edge_lead_max_samples <= config.runtime.queue_samples,
+          "the pruned-edge lead exceeded the buffer between the cells");
+}
+
 // A delay must remain recoverable without turning into an unrestricted burst.
 // These tests use the actual pacing class and a synthetic clock; no sleeps or
 // OS scheduling thresholds are involved.
@@ -942,18 +1369,33 @@ void scenario_pacer_preserves_fragment_time()
 
 } // namespace
 
-int main()
+// With an argument, runs only the scenarios whose name contains it.
+int main(int argc, char** argv)
 {
-  scenario_nominal_timing_crosses_arbitrary_fragment_boundaries();
-  scenario_relay_knobs_bit_identical();
-  scenario_pacer_recovers_without_unbounded_bursts();
-  scenario_pacer_accounts_for_late_publication();
-  scenario_pacer_preserves_fragment_time();
-  scenario_loopback();
-  scenario_loopback(24);
-  scenario_multi_ue_lockstep();
-  scenario_late_ready_input_is_counted();
-  scenario_multi_ue_lockstep_wedge_fails_fast();
+  const std::string only = argc > 1 ? argv[1] : "";
+  const auto run = [&only](std::string_view name, void (*scenario)()) {
+    if (name.find(only) != std::string_view::npos) {
+      std::cout << "scenario " << name << "\n" << std::flush;
+      scenario();
+    }
+  };
+  run("nominal_timing_crosses_arbitrary_fragment_boundaries",
+      scenario_nominal_timing_crosses_arbitrary_fragment_boundaries);
+  run("relay_knobs_bit_identical", scenario_relay_knobs_bit_identical);
+  run("pacer_recovers_without_unbounded_bursts", scenario_pacer_recovers_without_unbounded_bursts);
+  run("pacer_accounts_for_late_publication", scenario_pacer_accounts_for_late_publication);
+  run("pacer_preserves_fragment_time", scenario_pacer_preserves_fragment_time);
+  run("loopback", [] { scenario_loopback(); });
+  run("loopback_24_threads", [] { scenario_loopback(24); });
+  run("multi_ue_lockstep", scenario_multi_ue_lockstep);
+  run("late_ready_input_is_counted", scenario_late_ready_input_is_counted);
+  run("multi_ue_lockstep_wedge_fails_fast", scenario_multi_ue_lockstep_wedge_fails_fast);
+  run("pruned_links_do_not_gate_a_cell", scenario_pruned_links_do_not_gate_a_cell);
+  run("first_window_waits_for_every_source", scenario_first_window_waits_for_every_source);
+  run("returning_link_waits_for_its_source", scenario_returning_link_waits_for_its_source);
+  run("node_with_every_link_pruned", scenario_node_with_every_link_pruned);
+  run("stalled_cell_stops_the_other_at_the_buffer_bound",
+      scenario_stalled_cell_stops_the_other_at_the_buffer_bound);
   std::cout << "test_broker OK\n";
   return 0;
 }

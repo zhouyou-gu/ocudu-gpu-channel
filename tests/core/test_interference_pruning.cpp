@@ -664,6 +664,76 @@ void test_residual_awgn_folding()
   }
 }
 
+// A window reads the samples of its needed lanes only. A pruned lane whose
+// power does not go into the noise carries no samples, and the output is the
+// same as when it carries them. With noise folding on, every lane is needed.
+void test_window_reads_needed_lanes_only()
+{
+  constexpr std::size_t kCount = 512;
+  const std::vector<std::vector<ocg::IqSample>> signals = {
+      make_signal(kCount, 0.11F, 0.0F), make_signal(kCount, 0.23F, 0.7F),
+      make_signal(kCount, 0.37F, 1.3F), make_signal(kCount, 0.53F, 2.1F)};
+  enum class Samples { All, NeededOnly, NoneForLane0 };
+
+  auto run = [&](ocg::Backend backend, bool fold, Samples samples, std::size_t& needed_out) {
+    auto cfg = make_multicell_1x1(backend, kCount, -60.0, 0.0, fold, fold ? 1.0e-6 : -1.0);
+    auto proc = ocg::create_channel_processor(cfg);
+    std::vector<ocg::SuperpositionInput> inputs = {
+        {.link_key = "gnb0>ue0:serving",   .model = &cfg.models.at("serving"),   .samples = signals[0]},
+        {.link_key = "gnb1>ue0:strong_if", .model = &cfg.models.at("strong_if"), .samples = signals[1]},
+        {.link_key = "gnb2>ue0:far_if",    .model = &cfg.models.at("far_if"),    .samples = signals[2]},
+        {.link_key = "gnb3>ue0:far_if",    .model = &cfg.models.at("far_if"),    .samples = signals[3]},
+    };
+    const ocg::ModelConfig* rx_model = fold ? &cfg.models.at("rx_noise") : nullptr;
+    std::vector<ocg::IqSample> out(kCount);
+    std::span<ocg::IqSample> row(out.data(), out.size());
+
+    ocg::ChannelStateManager& state = proc->channel_state();
+    ocg::ChannelWindow& window = state.begin_window("ue0", inputs, 1);
+    needed_out = 0;
+    for (std::size_t k = 0; k != inputs.size(); ++k) {
+      require(window.lanes[k].needed == (window.lanes[k].active || fold),
+              "a lane is needed when it is active or its power goes into the noise");
+      if (window.lanes[k].needed) {
+        ++needed_out;
+      } else if (samples == Samples::NeededOnly) {
+        inputs[k].samples = {};
+      }
+    }
+    if (samples == Samples::NoneForLane0) {
+      inputs[0].samples = {};
+    }
+    state.fold(window, inputs);
+    proc->process_window("ue0", window, inputs, rx_model, 23040000ULL,
+                         std::span<std::span<ocg::IqSample>>(&row, 1));
+    state.complete_window(window, kCount);
+    return out;
+  };
+
+  auto check_backend = [&](ocg::Backend backend, const char* name) {
+    std::size_t needed = 0;
+    const auto full = run(backend, false, Samples::All, needed);
+    require(needed == 2, "without noise folding only the 2 active lanes are needed");
+    const auto sparse = run(backend, false, Samples::NeededOnly, needed);
+    require(max_abs_diff(full, sparse) == 0.0F,
+            "a pruned lane without samples must give the same output as one with samples");
+    run(backend, true, Samples::All, needed);
+    require(needed == 4, "with noise folding every lane is needed");
+    bool threw = false;
+    try {
+      run(backend, false, Samples::NoneForLane0, needed);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw, "a needed lane without samples must be rejected");
+    std::cout << name << ": window reads needed lanes only\n";
+  };
+  check_backend(ocg::Backend::Cpu, "CPU");
+  if (has_cuda_gpu()) {
+    check_backend(ocg::Backend::Cuda, "CUDA");
+  }
+}
+
 } // namespace
 
 int main()
@@ -673,6 +743,7 @@ int main()
   test_mimo_2x2_pruning_parity();
   test_dynamic_hysteresis_and_reactivation();
   test_residual_awgn_folding();
+  test_window_reads_needed_lanes_only();
   std::cout << "test_interference_pruning passed\n";
   return 0;
 }

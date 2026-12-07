@@ -4,7 +4,7 @@
 
 ## Repository State
 
-- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. Stages 0 to 3 are committed; processor output and the relay stream are bit-identical to `0da9653`.
+- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. Stages 0 to 3 are committed and stage 4 is in the working tree; with pruning off, processor output and the relay stream are bit-identical to `0da9653`.
 
 - Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
 
@@ -98,6 +98,12 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 - Stage 2 control API changes: one `applied_at_slot` rule, `retimed_pending`, `correlation_swap` in batches with a slot check, ineligible profiles rejected on arrival. RTX 5090: CTest 16/16 on CPU, ThreadSanitizer and CUDA; 135 fingerprints equal the baseline.
 - Stage 3: the broker opens the channel window before alignment, folds after the read, and backends implement only `process_window`. RTX 5090: relay hash `29fbe10544e31b0` and 135 fingerprints unchanged, CTest 16/16 three ways, GPU sequence passed.
 - Stage 3 moved warmup sizing and link telemetry to the end of the window. `perf-backend-compare.sh` shows CPU and CUDA still match on eight configurations; no sweep from before the change exists for a p99 comparison.
+- Stage 4 (uncommitted): a node waits only for needed edges; a returning edge waits for its source. Five new broker scenarios failed before and pass now; three mutation probes fail as intended.
+- Stage 4 evidence on RTX 5090: CTest 16/16 on CPU, ThreadSanitizer and CUDA, relay hash and 135 fingerprints unchanged, GPU sequence passed. Spark: 15/16 on both builds (old `cpu_parallel` failure), fingerprints unchanged, GPU sequence passed.
+- Stage 4 live two-cell gate, RTX 5090, 60 s each: default, noise-floor and pruned-folded topologies passed. Pruned without folding failed once (8 ring-full events, lead 2442240 samples) and passed once (lead 783360).
+- Stage 4 finding: with pruned edges not folded, nothing keeps two cells in step; the faster cell runs to the `queue_samples` bound and is throttled there. The user must decide this mode before any merge.
+- The live gate counts starvations with pruning off on `0da9653` too (13 in one run; 5 to 19 after stage 4). The plan's zero-starvation merge condition is not met by the base revision.
+- A base-revision run in the shared remote CUDA build directory leaves newer objects behind; clean that build before the next run of the working tree.
 
 ### Pull-request integration — 2026-12-03
 
@@ -590,7 +596,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-Channel state manager: continue on `feat/channel-state-manager` with stage 4 (alignment over needed lanes in `src/broker.cpp`, new broker scenarios, then the live two-cell gate in three modes; with pruning off the relay stream hash must stay `29fbe10544e31b0`). Current-state docs still describe the old order until stage 6. The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
+Channel state manager: continue on `feat/channel-state-manager` with the user's decision on pruned edges that are not folded (keep, bound the lead at the node, or align every edge again), then stage 5. Evidence is in `validation/channel-state-manager-20261207/logs/stage4-*`. Current-state docs still describe the old order until stage 6. The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 

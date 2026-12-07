@@ -40,10 +40,12 @@
 // `radio_nodes` schema arrives in M1, so a node is currently its port.
 //
 // Three thread roles, nodes + 2 x ports in total. A puller per port drains the
-// peer TX into that port's ring. A producer per node picks one common window
-// across every incoming lane, calls the channel exactly once, advances all
-// source cursors by that same count, throttles to the node sample rate, and
-// pushes each output row into its RX port's ring. A REP worker per port owns
+// peer TX into that port's ring. A producer per node opens the window in the
+// channel state, picks one common window across the incoming lanes whose
+// samples that window reads (all of them unless a link is pruned), calls the
+// channel exactly once, advances all source cursors by that same count,
+// throttles to the node sample rate, and pushes each output row into its RX
+// port's ring. A REP worker per port owns
 // only the socket state machine: receive a request, pop a row, reply.
 //
 // Splitting the window choice away from the request-driven thread is the point:
@@ -588,6 +590,7 @@ struct AtomicStats {
   std::atomic<std::uint64_t> tx_sequence_gaps{0};
   std::atomic<std::uint64_t> zmq_errors{0};
   std::atomic<std::uint64_t> relay_wedged{0};
+  std::atomic<std::uint64_t> pruned_edge_lead_max_samples{0};
 };
 
 // Lock-free live diagnostics for one worker thread. `state` always points at a
@@ -1047,7 +1050,10 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       while (!stop_requested.load()) {
         const auto room_ticket = dev.tx_room_changed.ticket();
         // Release samples consumed by every link reading this device's ring,
-        // then check for room.
+        // then check for room. A lane that its node does not align (a pruned
+        // lane) has a cursor like any other: the ring keeps the samples that
+        // the lane reads when it returns, and a cursor that is ahead of the
+        // ring keeps nothing.
         std::size_t room = 0;
         {
           std::lock_guard<std::mutex> lk(dev.ring_mutex);
@@ -1188,6 +1194,10 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       const std::vector<std::size_t>& incoming = node.incoming;
 
       std::vector<IqBuffer> inputs(incoming.size(), IqBuffer(node.batch));
+      // Per incoming lane: the current window waits for this lane's samples.
+      std::vector<char> aligned(incoming.size(), 1);
+      // Largest pruned-edge lead this node has seen.
+      std::uint64_t lead_max = 0;
       // One output row per RX port. M0 always has exactly one.
       std::vector<IqBuffer> row_storage(node.rx_ports.size(), IqBuffer(node.batch));
       std::vector<std::span<IqSample>> rows(node.rx_ports.size());
@@ -1276,6 +1286,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         // instead would drop whatever head-start IQ the lock-step radios had
         // already buffered; in a multi-device topology that head-start is the
         // radios' only timing slack, and dropping it dead-locks the relay.
+        const bool first_window = !epoch_set;
         if (!epoch_set) {
           for (std::size_t k = 0; k != incoming.size(); ++k) {
             auto& link = links[incoming[k]];
@@ -1291,19 +1302,29 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         // the end of the window.
         ChannelWindow& channel_window =
             channel_state.begin_window(node.id, superposition, node.rx_ports.size());
+        // The window waits for the lanes whose samples it reads. A pruned lane
+        // whose power does not go into the noise is not read, so its source
+        // does not hold this node back. The first window waits for every
+        // lane: a node does not start before each of its sources has sent
+        // something, which is the start condition without pruning.
+        bool any_aligned = false;
+        for (std::size_t k = 0; k != incoming.size(); ++k) {
+          aligned[k] = first_window || channel_window.lanes[k].needed;
+          any_aligned = any_aligned || aligned[k];
+        }
         const auto t_data_start = std::chrono::steady_clock::now();
         const double align_us =
             std::chrono::duration<double, std::micro>(t_data_start - t_align_start).count();
 
         // (C) Common input window: the largest amount simultaneously available
-        // on EVERY incoming lane, capped at the node batch and at the output
+        // on EVERY aligned lane, capped at the node batch and at the output
         // room, instead of blocking until each lane holds a full fixed batch.
         // A fixed-batch serve strands the partial final chunk every lock-step
         // radio leaves on its ring; in a multi-device fan-in/fan-out topology
         // no radio can advance to refill it, so the whole relay dead-locks.
         std::size_t count = 0;
-        if (incoming.empty()) {
-          count = room; // no lanes -> zero-fill, still paced and bounded
+        if (!any_aligned) {
+          count = room; // no lane to wait for: paced and bounded by the output
         } else {
           const auto wait_start = std::chrono::steady_clock::now();
           bool starvation_counted = false;
@@ -1313,6 +1334,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
             const auto ticket = node_progress[n].ticket();
             std::size_t common = node.batch;
             for (std::size_t k = 0; k != incoming.size(); ++k) {
+              if (!aligned[k]) {
+                continue;
+              }
               auto& link = links[incoming[k]];
               PortRuntime& src = *ports[link.src_index];
               std::lock_guard<std::mutex> lk(src.ring_mutex);
@@ -1323,7 +1347,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                 stats.tx_sequence_gaps.fetch_add(1);
                 diag.sequence_gaps.fetch_add(1, std::memory_order_relaxed);
               }
-              const std::uint64_t avail = src.tx_ring.next_sequence() - cur;
+              // A lane that was pruned can be ahead of its source: this node
+              // went on while the source was behind. Nothing is available
+              // then, and the node waits until the source reaches the cursor.
+              const std::uint64_t next = src.tx_ring.next_sequence();
+              const std::uint64_t avail = next > cur ? next - cur : 0;
               common = std::min<std::size_t>(common, static_cast<std::size_t>(avail));
             }
             const auto now = std::chrono::steady_clock::now();
@@ -1365,11 +1393,16 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         const double data_us =
             std::chrono::duration<double, std::micro>(t_read_start - t_data_start).count();
 
-        // (D) Read the window from every incoming lane. Cursors do NOT move
+        // (D) Read the window from every needed lane. Cursors do NOT move
         // here; the window was sized against each ring's live frontier above
         // and this thread is the only one that advances a cursor, so the ring
-        // cannot shift under the read.
+        // cannot shift under the read. A lane that is not needed is not read
+        // and carries no samples.
         for (std::size_t k = 0; k != incoming.size(); ++k) {
+          if (!channel_window.lanes[k].needed) {
+            superposition[k].samples = {};
+            continue;
+          }
           auto& link = links[incoming[k]];
           PortRuntime& src = *ports[link.src_index];
           const std::span<IqSample> window(inputs[k].data(), count);
@@ -1459,9 +1492,30 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
 
         // (F) Commit: advance every lane cursor by the SAME count, in one
         // loop, in the one thread that owns them. This is the statement that
-        // makes sibling-port alignment a structural invariant.
+        // makes sibling-port alignment a structural invariant. A lane the
+        // window did not wait for advances too: its cursor keeps counting this
+        // node's time, so the lane comes back at the right sample. Such a
+        // cursor can pass the newest sample of its ring; that distance is the
+        // pruned-edge lead.
         for (std::size_t k = 0; k != incoming.size(); ++k) {
-          links[incoming[k]].cursor.fetch_add(count);
+          auto& link = links[incoming[k]];
+          const std::uint64_t cur = link.cursor.fetch_add(count) + count;
+          if (aligned[k]) {
+            continue;
+          }
+          PortRuntime& src = *ports[link.src_index];
+          std::uint64_t next = 0;
+          {
+            std::lock_guard<std::mutex> lk(src.ring_mutex);
+            next = src.tx_ring.next_sequence();
+          }
+          if (cur > next && cur - next > lead_max) {
+            lead_max = cur - next;
+            std::uint64_t seen = stats.pruned_edge_lead_max_samples.load();
+            while (seen < lead_max &&
+                   !stats.pruned_edge_lead_max_samples.compare_exchange_weak(seen, lead_max)) {
+            }
+          }
         }
         for (const auto p : node_sources[n]) {
           ports[p]->tx_room_changed.notify();
@@ -1988,6 +2042,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
   result.tx_sequence_gaps = stats.tx_sequence_gaps.load();
   result.zmq_errors = stats.zmq_errors.load();
   result.relay_wedged = stats.relay_wedged.load();
+  result.pruned_edge_lead_max_samples = stats.pruned_edge_lead_max_samples.load();
   return result;
 }
 

@@ -21,9 +21,10 @@
 // the node's producer thread, with the backend's processing call between the
 // last two:
 //
-//   begin_window     takes due channel updates and decides active links.
-//                    It needs no samples, so the broker calls it before it
-//                    aligns the node's inputs.
+//   begin_window     takes due channel updates, decides active links and
+//                    marks the needed lanes. It needs no samples, so the
+//                    broker calls it before it aligns the node's inputs, and
+//                    aligns the needed lanes only.
 //   fold             adds the power of pruned lanes to their RX ports' noise
 //   (ChannelProcessor::process_window shapes and sums the active lanes)
 //   complete_window  sizes warmup, publishes telemetry, advances the clocks
@@ -70,6 +71,10 @@ struct WindowLane {
   std::size_t link = 0; // index into ChannelWindow::links
   int rx_port = 0;
   bool active = true; // false: the lane is pruned in this window
+  // The window reads this lane's samples: the lane is active, or it is pruned
+  // and its power goes into the noise. A caller aligns and reads the needed
+  // lanes only. A lane that is not needed carries no samples.
+  bool needed = true;
 };
 
 // One physical link of a window, with what begin_window decided for it.
@@ -126,8 +131,9 @@ public:
   // Takes due channel updates for every physical link among `inputs`, once
   // per link, copies changed link values to that link's lanes, and decides
   // which links are active by comparing each link's stored gain with the
-  // threshold. Reads the lanes' keys and RX ports, not their samples. `rows`
-  // is the node's RX port count.
+  // threshold. Marks the lanes whose samples the window reads. Reads the
+  // lanes' keys and RX ports, not their samples. `rows` is the node's RX port
+  // count.
   ChannelWindow& begin_window(const std::string& node_key,
                               const std::vector<SuperpositionInput>& inputs,
                               std::size_t rows);

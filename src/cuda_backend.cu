@@ -1301,7 +1301,7 @@ public:
 
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       const auto& edge = inputs[k];
-      if (edge.model == nullptr || edge.samples.size() != count) {
+      if (edge.model == nullptr || (window.lanes[k].needed && edge.samples.size() != count)) {
         throw std::runtime_error("CUDA superposition input is malformed");
       }
       if (edge.model->chain.size() > sp.max_steps) {
