@@ -21,10 +21,6 @@ struct BrokerStats {
   // every radio stopped transmitting and no worker made progress for the
   // timeout. Also counted in zmq_errors so the existing gate checks fail.
   std::uint64_t relay_wedged = 0;
-  // Largest pruned-edge lead seen in the run, in samples: how far a node went
-  // ahead of a source whose edge it did not align. 0 when pruning is off or
-  // noise folding is on, because every edge is then aligned.
-  std::uint64_t pruned_edge_lead_max_samples = 0;
 };
 
 // Bounded wire-boundary capture, off unless a directory is set.

@@ -24,7 +24,7 @@
 //   begin_window     takes due channel updates, decides active links and
 //                    marks the needed lanes. It needs no samples, so the
 //                    broker calls it before it aligns the node's inputs, and
-//                    aligns the needed lanes only.
+//                    then reads the needed lanes only.
 //   fold             adds the power of pruned lanes to their RX ports' noise
 //   (ChannelProcessor::process_window shapes and sums the active lanes)
 //   complete_window  sizes warmup, publishes telemetry, advances the clocks
@@ -72,8 +72,9 @@ struct WindowLane {
   int rx_port = 0;
   bool active = true; // false: the lane is pruned in this window
   // The window reads this lane's samples: the lane is active, or it is pruned
-  // and its power goes into the noise. A caller aligns and reads the needed
-  // lanes only. A lane that is not needed carries no samples.
+  // and its power goes into the noise. A caller reads the needed lanes only;
+  // a lane that is not needed carries no samples. The broker still waits for
+  // every lane, so that a node stays in step with all its sources.
   bool needed = true;
 };
 

@@ -5,9 +5,8 @@
 # threshold: the serving edges (gain -6 dB) stay active and the inter-cell
 # edges (gain -20 dB) are pruned.
 #
-# A pruned edge's samples are not read, so a radio node does not wait for the
-# other cell's radios. The two cells can then differ in time by up to
-# `queue_samples`.
+# A pruned edge is not filtered and its samples are not read. A radio node
+# still waits for every one of its sources, so the two cells stay in step.
 runtime:
   backend: cuda
   gpu_device: 0

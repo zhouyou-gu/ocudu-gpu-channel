@@ -98,7 +98,6 @@ Format: one entry per line, `Word: short description.`
 - active edge: an edge kept in channel calculation and superposition.
 - pruned edge: an edge omitted from channel calculation and superposition.
 - needed edge: an edge whose input samples a window's calculation reads.
-- pruned-edge lead: the number of samples by which a pruned edge's cursor is ahead of the newest sample in its ring.
 - fingerprint: a number calculated from output samples that is equal for equal outputs.
 
 ## Adjectives
