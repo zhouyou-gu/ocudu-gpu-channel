@@ -580,14 +580,13 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
                                               /*receiver_row=*/true);
       PhysicalLinkRuntime& rx_link = *rx_state.channel->link;
       rx_link.fading.begin_slot();
-      const LinkSnapOutcome rx_outcome = snap_physical_link(rx_link, key);
-      if (rx_outcome.values_changed) {
-        rx_state.channel->live = rx_link.live;
-      }
       refresh_lane_grids(rx_state, *rx_model, count, sample_rate_hz);
       apply_chain_to_link(rx_state, *rx_model, summed, row, sample_rate_hz,
                           window.extra_noise_by_row[static_cast<std::size_t>(r)]);
-      complete_physical_link(rx_link, key, rx_outcome, count);
+      // A receiver row is not a physical link: no channel update can name it,
+      // so it has no update to take and no telemetry to publish. Only its
+      // clock moves.
+      rx_link.clock.slot_start_samples += count;
     }
   }
 
