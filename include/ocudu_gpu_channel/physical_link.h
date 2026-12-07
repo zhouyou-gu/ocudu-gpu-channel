@@ -192,7 +192,12 @@ struct PhysicalLinkRuntime {
 // What changed for a link at the start of a window, for the caller to apply to
 // every lane of the link.
 struct LinkSnapOutcome {
+  // An update took effect. The link's values and gain are the new ones.
   bool values_changed = false;
+  // The update changed what the leading tdl step reads: a tap 0 value, the
+  // K-factor, or a profile. A backend that keeps a copy of a lane's taps
+  // rebuilds it; path loss, SNR, CFO and correlation are not part of it.
+  bool taps_changed = false;
   bool profile_activated = false;
   bool matrix_profile_activated = false;
   bool history_reset_required = false;
@@ -223,6 +228,11 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link, const std::
   if (ctl.seqno.load() != link.live_seqno) {
     const std::lock_guard<std::mutex> lock(ctl.mutex);
     if (ctl.take_effect_at_slot <= snap_idx) {
+      outcome.taps_changed = ctl.profile_pending || ctl.matrix_profile_pending ||
+                             ctl.shadow.tap0_delay_samples != link.live.tap0_delay_samples ||
+                             ctl.shadow.tap0_gain_db != link.live.tap0_gain_db ||
+                             ctl.shadow.tap0_phase_rad != link.live.tap0_phase_rad ||
+                             ctl.shadow.los_k_db != link.live.los_k_db;
       link.live = ctl.shadow;
       link.live_seqno = ctl.seqno.load();
       ctl.taken_seqno = link.live_seqno;

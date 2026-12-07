@@ -433,6 +433,28 @@ int main()
         require(!refused(R"({"link_id":"l","param":"path_loss_db","value":3})"),
                 "a link value that is not a tap stays updatable on host staging");
       }
+      // The device holds each lane's taps. A correlation update changes no
+      // tap, so no lane's device state is rebuilt for it; a tap 0 update
+      // rebuilds every lane's.
+      {
+        Fixture f(nt, nr, ocg::Backend::Cuda, false, 5.0, true);
+        f.run();
+        ocg::CorrelationShadow iid;
+        ocg::update_link(*f.control, 0,
+                         [&](ocg::LinkUpdate& update) { update.set_correlation(iid); });
+        f.run();
+        const auto after_correlation = f.processor->last_timings().device_state_refreshes;
+        ocg::update_link(*f.control, 0,
+                         [&](ocg::LinkUpdate& update) { update.values.tap0_gain_db = -3.0F; });
+        f.run();
+        const auto after_tap = f.processor->last_timings().device_state_refreshes;
+        std::cout << "device tap-state refreshes nt=" << nt << " nr=" << nr
+                  << ": after a correlation update " << after_correlation
+                  << ", after a tap 0 update " << after_tap << "\n";
+        require(after_correlation == 0, "a correlation update must not rebuild device tap state");
+        require(after_tap == static_cast<std::size_t>(nt * nr),
+                "a tap 0 update rebuilds the device tap state of every lane");
+      }
 #endif
     }
     check_pending_activation();

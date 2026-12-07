@@ -520,34 +520,41 @@ void test_dynamic_hysteresis_and_reactivation()
     };
 
     std::vector<std::vector<ocg::IqSample>> outputs;
+    // Lanes whose tap state on the device was rebuilt, per slot.
+    std::vector<std::size_t> refreshes;
     // Slot 0: -70 dB -> pruned (1 active).
     auto [o0, t0] = step();
     require(t0.active_lanes == 1, "slot 0: -70 dB pruned");
     outputs.push_back(std::move(o0));
+    refreshes.push_back(t0.device_state_refreshes);
 
     // Slot 1: -58 dB -> inside hysteresis band [-60, -55), stays pruned.
     set_pl(58.0F);
     auto [o1, t1] = step();
     require(t1.active_lanes == 1, "slot 1: -58 dB stays pruned due to hysteresis");
     outputs.push_back(std::move(o1));
+    refreshes.push_back(t1.device_state_refreshes);
 
     // Slot 2: -12 dB -> above -55 dB, re-activates cleanly.
     set_pl(12.0F);
     auto [o2, t2] = step();
     require(t2.active_lanes == 2, "slot 2: -12 dB re-activates");
     outputs.push_back(std::move(o2));
+    refreshes.push_back(t2.device_state_refreshes);
 
     // Slot 3: -58 dB -> now active, above -60 dB threshold, stays active.
     set_pl(58.0F);
     auto [o3, t3] = step();
     require(t3.active_lanes == 2, "slot 3: -58 dB stays active due to hysteresis");
     outputs.push_back(std::move(o3));
+    refreshes.push_back(t3.device_state_refreshes);
 
     // Slot 4: -65 dB -> below -60 dB, pruned again.
     set_pl(65.0F);
     auto [o4, t4] = step();
     require(t4.active_lanes == 1, "slot 4: -65 dB pruned again");
     outputs.push_back(std::move(o4));
+    refreshes.push_back(t4.device_state_refreshes);
 
     // Slot 5: profile_swap to strong 0 dB tap (still path_loss 65 -> -65 dB) then +15 dB tap -> -50 dB active.
     {
@@ -559,7 +566,20 @@ void test_dynamic_hysteresis_and_reactivation()
     auto [o5, t5] = step();
     require(t5.active_lanes == 2, "slot 5: profile_swap raises total gain to -50 dB and re-activates");
     outputs.push_back(std::move(o5));
+    refreshes.push_back(t5.device_state_refreshes);
 
+    if (backend == ocg::Backend::Cuda) {
+      // The device holds a lane's taps. They are rebuilt when the link
+      // returns from pruning (slots 2 and 5), and not for a change of path
+      // loss, nor for any update of a link that stays pruned.
+      std::cout << "device tap-state refreshes per slot:";
+      for (const std::size_t n : refreshes) {
+        std::cout << ' ' << n;
+      }
+      std::cout << "\n";
+      require(refreshes == std::vector<std::size_t>({0, 0, 1, 0, 0, 1}),
+              "device tap state is rebuilt only for a tap change on an active link or a return");
+    }
     return outputs;
   };
 
@@ -827,11 +847,9 @@ void test_update_keeps_fixed_matrix_tap_weights()
             "the two RX ports of the fixed matrix differ in power");
     require(std::fabs(configured.gain_db - row0_gain_db) < 1e-4,
             "the configured link gain is that of the stronger RX port");
-    // Not compared bit for bit: after an update the CUDA backend computes
-    // tap 0 from the single-precision link values, and at prepare from the
-    // double-precision configuration. The two differ in the last bit.
-    require(max_abs_diff(configured.row0, updated.row0) < 1e-6F &&
-                max_abs_diff(configured.row1, updated.row1) < 1e-6F,
+    // Bit for bit: an update of path loss touches no tap on either backend.
+    require(max_abs_diff(configured.row0, updated.row0) == 0.0F &&
+                max_abs_diff(configured.row1, updated.row1) == 0.0F,
             "an update must leave the tap weights of a fixed-matrix link alone");
     require(std::fabs(updated.gain_db - row0_gain_db) < 1e-4,
             "an update must leave the lane weights in the link's power gain");

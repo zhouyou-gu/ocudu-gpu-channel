@@ -1385,6 +1385,7 @@ public:
 
     // Apply per-edge snap refreshes (device link states, correlation groups,
     // and host fallback delay-line resets).
+    std::size_t device_state_refreshes = 0;
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       auto& lms_for_snap = link_slots_.at(inputs[k].link_key).model;
       const WindowLink& window_link = window.links[window.lanes[k].link];
@@ -1392,8 +1393,12 @@ public:
       const LinkSnapOutcome& outcome = window_link.outcome;
       const bool reactivated = window_link.reactivated;
 
-      if ((outcome.values_changed || reactivated) && sp.use_device_channel &&
-          sp.host_link_states[k].has_tdl) {
+      // The device copy of a lane's taps is rebuilt when the taps changed and
+      // when the link returns from pruning. A pruned lane is left alone: its
+      // return rebuilds the copy from the state then in effect.
+      if ((outcome.taps_changed || reactivated) && window.lanes[k].active &&
+          sp.use_device_channel && sp.host_link_states[k].has_tdl) {
+        ++device_state_refreshes;
         DeviceLinkState* d_state = sp.device_link_states + k;
         DeviceLinkState* h_state = &sp.host_link_states[k];
         check(cudaMemcpyAsync(h_state, d_state, sizeof(DeviceLinkState),
@@ -1848,7 +1853,8 @@ public:
     }
     record_timings(sp.h2d_start, sp.h2d_done, sp.kernel_done, sp.d2h_done, call_start, total_start, out_start,
                    sp.use_device_channel, sp.zc_in || sp.zc_out || sp.zc_meta || sp.zc_direct_in,
-                   static_cast<std::size_t>(active_count), inputs.size(), mean_folded_noise);
+                   static_cast<std::size_t>(active_count), inputs.size(), mean_folded_noise,
+                   device_state_refreshes);
   }
 
   ProcessorTimings last_timings() const override
@@ -1877,7 +1883,8 @@ private:
                       bool zero_copy,
                       std::size_t active_lanes,
                       std::size_t total_lanes,
-                      double folded_noise_power)
+                      double folded_noise_power,
+                      std::size_t device_state_refreshes)
   {
     float h2d_ms = 0.0F;
     float kernel_ms = 0.0F;
@@ -1906,6 +1913,7 @@ private:
     last_timings_.active_lanes = active_lanes;
     last_timings_.total_lanes = total_lanes;
     last_timings_.folded_noise_power = folded_noise_power;
+    last_timings_.device_state_refreshes = device_state_refreshes;
   }
 
   // Builds a model chain into `ms`, advancing its per-step CFO phase and AWGN
