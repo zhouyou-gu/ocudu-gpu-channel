@@ -510,8 +510,8 @@ struct CudaSuperposeState {
   // deque, not vector: LinkModelState holds a BrokerLinkControl with a
   // non-movable atomic, so a growing vector could not relocate its elements.
   std::deque<LinkModelState> rx_models;
-  // The values the receiver-model chain reads. They are the defaults of
-  // MutableParams for every node; the node's configured values are not loaded.
+  // The values the receiver-model chain reads: the configured ones, loaded at
+  // prepare. The receiver model is the node's, so its rows share them.
   MutableParams rx_values;
   std::vector<GpuStep> host_steps;
   std::vector<int> host_step_meta;
@@ -941,6 +941,10 @@ public:
       const auto* rx = node.rx_model.empty() ? nullptr : find_model(config, node.rx_model);
       if (rx != nullptr) {
         sp.rx_step_capacity = std::max<std::size_t>(1, rx->chain.size());
+        // The values the receiver chain reads are its configured ones. No
+        // channel update can name a receiver model, so they never change.
+        sp.rx_values = populate_mutable_params_from_yaml(*rx, /*reference_power=*/0.0,
+                                                         node.sample_rate_hz);
         sp.rx_models.clear();
         const int nr = static_cast<int>(sp.rows);
         for (std::size_t r = 0; r != sp.rows; ++r) {

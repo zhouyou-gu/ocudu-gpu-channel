@@ -149,6 +149,12 @@ std::vector<std::string> validate_cuda_support(const TopologyConfig& config)
       } else if (!cuda_step_supported(step.type)) {
         errors.emplace_back("CUDA backend does not support receiver model " + rx->id + " step " +
                             to_string(step.type));
+      } else if (step.type == ModelStepType::Awgn && step.params.count("noise_power") == 0) {
+        // The sum exists only on the device, and the receiver steps are built
+        // on the host before it: the power that snr_db refers to is not known
+        // there, and the step would add no noise.
+        errors.emplace_back("CUDA backend supports an awgn step in receiver model " + rx->id +
+                            " only with an explicit noise_power");
       }
     }
   }

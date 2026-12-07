@@ -350,6 +350,102 @@ void fading_link_takes_a_profile_within_its_taps(ocg::Backend backend, const cha
   }
 }
 
+// A receiver model is a chain like any other: its path loss and its CFO are
+// the configured ones. The expected output is the link's output without a
+// receiver model, scaled and rotated here.
+void receiver_model_reads_its_configured_values(ocg::Backend backend, const char* name)
+{
+  constexpr std::size_t kCount = 256;
+  constexpr double kPathLossDb = 6.0;
+  constexpr double kCfoHz = 20000.0;
+  constexpr double kSampleRate = 23040000.0;
+  std::vector<ocg::IqSample> input(kCount);
+  for (std::size_t i = 0; i != kCount; ++i) {
+    const float angle = 0.21F * static_cast<float>(i);
+    input[i] = {std::cos(angle), std::sin(angle)};
+  }
+
+  const auto make_cfg = [&](bool with_rx_model) {
+    ocg::TopologyConfig cfg = make_topology(backend);
+    cfg.runtime.batch_samples = kCount;
+    cfg.runtime.queue_samples = kCount * 4;
+    if (with_rx_model) {
+      ocg::ModelConfig rx;
+      rx.id = "rx";
+      ocg::ModelStep loss;
+      loss.type = ocg::ModelStepType::PathLoss;
+      loss.params["path_loss_db"] = kPathLossDb;
+      rx.chain.push_back(loss);
+      ocg::ModelStep cfo;
+      cfo.type = ocg::ModelStepType::Cfo;
+      cfo.params["cfo_hz"] = kCfoHz;
+      rx.chain.push_back(cfo);
+      cfg.models.emplace(rx.id, rx);
+      cfg.devices[1].rx_model = "rx";
+    }
+    return cfg;
+  };
+  const auto run = [&](const ocg::TopologyConfig& cfg, const ocg::ModelConfig* rx_model) {
+    auto proc = ocg::create_channel_processor(cfg);
+    const ocg::ModelConfig& model = cfg.models.at("chain");
+    std::vector<ocg::IqSample> output(kCount);
+    std::vector<ocg::SuperpositionInput> edges;
+    edges.push_back({.link_key = test_link_key(model), .model = &model, .samples = input});
+    proc->process_superposition("ue0", edges, rx_model, 23040000ULL,
+                                std::span<ocg::IqSample>(output.data(), output.size()));
+    return output;
+  };
+
+  const auto plain_cfg = make_cfg(false);
+  const auto plain = run(plain_cfg, nullptr);
+  const auto rx_cfg = make_cfg(true);
+  const auto got = run(rx_cfg, &rx_cfg.models.at("rx"));
+
+  const double scale = std::pow(10.0, -kPathLossDb / 20.0);
+  float diff = 0.0F;
+  for (std::size_t n = 0; n != kCount; ++n) {
+    const double phase = 2.0 * 3.14159265358979323846 * kCfoHz * static_cast<double>(n) / kSampleRate;
+    const double c = std::cos(phase);
+    const double sn = std::sin(phase);
+    const double i = scale * (plain[n].i * c - plain[n].q * sn);
+    const double q = scale * (plain[n].i * sn + plain[n].q * c);
+    diff = std::max(diff, static_cast<float>(std::fabs(i - got[n].i)));
+    diff = std::max(diff, static_cast<float>(std::fabs(q - got[n].q)));
+  }
+  std::cout << name << ": receiver model with " << kPathLossDb << " dB path loss and " << kCfoHz
+            << " Hz CFO, max difference to the expected output = " << diff << "\n";
+  require(diff < 1e-4F, "a receiver model must apply its configured path loss and CFO");
+}
+
+// A receiver model's noise can be given relative to the power of the summed
+// signal (awgn with snr_db). The CUDA backend sums on the device and builds
+// the receiver steps on the host before that, so it cannot know that power:
+// it added no noise at all. It must refuse the topology instead.
+ocg::TopologyConfig make_relative_rx_noise_topology(ocg::Backend backend)
+{
+  ocg::TopologyConfig cfg = make_topology(backend);
+  cfg.runtime.batch_samples = 256;
+  cfg.runtime.queue_samples = 1024;
+  ocg::ModelConfig rx;
+  rx.id = "rx";
+  ocg::ModelStep noise;
+  noise.type = ocg::ModelStepType::Awgn;
+  noise.params["snr_db"] = 10.0;
+  rx.chain.push_back(noise);
+  cfg.models.emplace(rx.id, rx);
+  cfg.devices[1].rx_model = "rx";
+  return cfg;
+}
+
+void cuda_rejects_receiver_noise_relative_to_the_sum()
+{
+  const auto cfg = make_relative_rx_noise_topology(ocg::Backend::Cuda);
+  require(!ocg::validate_cuda_support(cfg).empty(),
+          "CUDA must reject receiver noise given relative to the sum's power");
+  require(ocg::validate_cpu_support(make_relative_rx_noise_topology(ocg::Backend::Cpu)).empty(),
+          "the CPU backend takes receiver noise given relative to the sum's power");
+}
+
 } // namespace
 
 int main()
@@ -900,6 +996,11 @@ int main()
             "v3.1: force_inert_warnings should increment to 1");
   }
 
+  receiver_model_reads_its_configured_values(ocg::Backend::Cpu, "CPU");
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+  receiver_model_reads_its_configured_values(ocg::Backend::Cuda, "CUDA");
+#endif
+  cuda_rejects_receiver_noise_relative_to_the_sum();
   fading_link_takes_a_profile_within_its_taps(ocg::Backend::Cpu, "CPU");
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
   fading_link_takes_a_profile_within_its_taps(ocg::Backend::Cuda, "CUDA");
