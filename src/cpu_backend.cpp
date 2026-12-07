@@ -106,7 +106,7 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
     ChannelStateManager::load_lane(
         *state.channel,
         populate_mutable_params_from_yaml(model, /*reference_power=*/0.0, /*sample_rate_hz=*/0),
-        model, identity.rx_port);
+        model, identity.rx_port, identity.fixed_matrix);
 
     PhysicalLinkRuntime& link = *state.channel->link;
     // A tap profile can take effect only on a chain that starts with a tdl
@@ -128,7 +128,6 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
     link.control.nt_hint = identity.nt;
     link.control.nr_hint = identity.nr;
     link.control.correlation_declared = model.spatial_correlation.declared;
-    link.control.fixed_mimo_declared = model.fixed_mimo_declared;
   }
   return state;
 }
@@ -184,18 +183,19 @@ void CpuChannelProcessor::prepare(const TopologyConfig& config)
     }
     const std::size_t count =
         resolve_batch_samples(config.runtime, destination->second->sample_rate_hz);
-    LinkState& prepared = ensure_link_state(
+    // The lane's own model is a clone that no longer declares the matrix, so
+    // the link's model is asked.
+    const auto* link_model = lane.link_index < config.links.size()
+        ? find_model(config, config.links[lane.link_index].model)
+        : nullptr;
+    ensure_link_state(
         lane.key, *model, count,
         LaneIdentity{.physical_link_key = lane.physical_link_key,
                      .rx_port = lane.rx_port,
                      .tx_port = lane.tx_port,
                      .nt = lane.nt,
-                     .nr = lane.nr});
-    if (lane.link_index < config.links.size()) {
-      const auto* base_model = find_model(config, config.links[lane.link_index].model);
-      prepared.channel->link->control.fixed_mimo_declared =
-          base_model != nullptr && base_model->fixed_mimo_declared;
-    }
+                     .nr = lane.nr,
+                     .fixed_matrix = link_model != nullptr && link_model->fixed_mimo_declared});
   }
 
   // M3.4: one mixing matrix per physical link. Built here, from the resolver's

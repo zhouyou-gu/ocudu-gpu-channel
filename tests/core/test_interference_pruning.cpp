@@ -734,6 +734,114 @@ void test_window_reads_needed_lanes_only()
   }
 }
 
+// On a fixed-matrix link each lane's first tap carries that lane's matrix
+// coefficient. An update of a link value must leave it alone: the output and
+// the link's power gain are those of a link configured with the new value.
+void test_update_keeps_fixed_matrix_tap_weights()
+{
+  constexpr std::size_t kCount = 256;
+  const auto tx0 = make_signal(kCount, 0.13F, 0.0F);
+  const auto tx1 = make_signal(kCount, 0.29F, 1.1F);
+
+  auto make_cfg = [&](ocg::Backend backend, double path_loss_db) {
+    ocg::TopologyConfig cfg;
+    cfg.runtime.backend = backend;
+    cfg.runtime.batch_samples_auto = false;
+    cfg.runtime.batch_samples = kCount;
+    cfg.runtime.queue_samples = kCount * 4;
+    cfg.runtime.prune_threshold_db = -60.0; // on, so the link's gain is in use
+    cfg.devices = {
+        {.id = "g_p0", .sample_rate_hz = 23040000, .tx_endpoint = "t0", .rx_endpoint = "r0"},
+        {.id = "g_p1", .sample_rate_hz = 23040000, .tx_endpoint = "t1", .rx_endpoint = "r1"},
+        {.id = "u_p0", .sample_rate_hz = 23040000, .tx_endpoint = "t2", .rx_endpoint = "r2"},
+        {.id = "u_p1", .sample_rate_hz = 23040000, .tx_endpoint = "t3", .rx_endpoint = "r3"},
+    };
+    cfg.radio_nodes = {
+        {.id = "gnb", .tx_ports = {"g_p0", "g_p1"}, .rx_ports = {"g_p0", "g_p1"}},
+        {.id = "ue",  .tx_ports = {"u_p0", "u_p1"}, .rx_ports = {"u_p0", "u_p1"}},
+    };
+    cfg.links = {
+        {.from = "gnb", .to = "ue", .model = "h"},
+        {.from = "ue", .to = "gnb", .model = "back"},
+    };
+    // Four different weights, in magnitude and in phase.
+    ocg::ModelConfig h = make_tdl_pathloss_model("h", path_loss_db);
+    h.fixed_mimo_declared = true;
+    h.fixed_mimo = {{.tap = 0, .rx = 0, .tx = 0, .real = 1.0, .imag = 0.0},
+                    {.tap = 0, .rx = 0, .tx = 1, .real = 0.5, .imag = 0.0},
+                    {.tap = 0, .rx = 1, .tx = 0, .real = 0.0, .imag = 0.25},
+                    {.tap = 0, .rx = 1, .tx = 1, .real = -0.125, .imag = 0.0}};
+    cfg.models.emplace("h", h);
+    cfg.models.emplace("back", make_tdl_pathloss_model("back", 0.0));
+    require(ocg::validate_config(cfg).empty(), "fixed-matrix topology validates");
+    ocg::expand_fixed_mimo_models(cfg);
+    return cfg;
+  };
+
+  struct Result {
+    std::vector<ocg::IqSample> row0, row1;
+    double gain_db = 0.0;
+  };
+  // One window at the UE. With `update_db`, the path loss is first changed to
+  // that value by a channel update.
+  auto run = [&](ocg::Backend backend, double configured_db, std::optional<float> update_db) {
+    const auto cfg = make_cfg(backend, configured_db);
+    auto proc = ocg::create_channel_processor(cfg);
+    const auto resolved = ocg::resolve_topology(cfg);
+    std::vector<ocg::SuperpositionInput> inputs;
+    std::string link_key;
+    for (const auto& lane : resolved.lanes) {
+      if (lane.dst_node != "ue") continue;
+      link_key = lane.physical_link_key;
+      inputs.push_back({.link_key = lane.key,
+                        .model = &cfg.models.at(lane.model_id),
+                        .samples = lane.tx_port == 0 ? tx0 : tx1,
+                        .rx_port = lane.rx_port,
+                        .tx_port = lane.tx_port});
+    }
+    require(inputs.size() == 4, "the fixed-matrix link has four lanes");
+    if (update_db.has_value()) {
+      ocg::update_link(*proc->collect_control_links().at(link_key), 0,
+                       [&](ocg::LinkUpdate& update) { update.values.path_loss_db = *update_db; });
+    }
+    Result result;
+    result.row0.resize(kCount);
+    result.row1.resize(kCount);
+    std::span<ocg::IqSample> rows[2] = {result.row0, result.row1};
+    proc->process_superposition("ue", inputs, nullptr, 23040000ULL,
+                                std::span<std::span<ocg::IqSample>>(rows));
+    result.gain_db = proc->channel_state().link(link_key).gain_db;
+    return result;
+  };
+
+  auto check_backend = [&](ocg::Backend backend, const char* name) {
+    const Result configured = run(backend, 6.0, std::nullopt);
+    const Result updated = run(backend, 0.0, 6.0F);
+    const double row0_gain_db = 10.0 * std::log10(1.0 + 0.25) - 6.0;
+    std::cout << "fixed-matrix update on " << name << ": gain configured=" << configured.gain_db
+              << " dB, updated=" << updated.gain_db << " dB, expected=" << row0_gain_db
+              << " dB, max output difference row0="
+              << max_abs_diff(configured.row0, updated.row0)
+              << " row1=" << max_abs_diff(configured.row1, updated.row1) << "\n";
+    require(avg_power(configured.row0) > 4.0 * avg_power(configured.row1),
+            "the two RX ports of the fixed matrix differ in power");
+    require(std::fabs(configured.gain_db - row0_gain_db) < 1e-4,
+            "the configured link gain is that of the stronger RX port");
+    // Not compared bit for bit: after an update the CUDA backend computes
+    // tap 0 from the single-precision link values, and at prepare from the
+    // double-precision configuration. The two differ in the last bit.
+    require(max_abs_diff(configured.row0, updated.row0) < 1e-6F &&
+                max_abs_diff(configured.row1, updated.row1) < 1e-6F,
+            "an update must leave the tap weights of a fixed-matrix link alone");
+    require(std::fabs(updated.gain_db - row0_gain_db) < 1e-4,
+            "an update must leave the lane weights in the link's power gain");
+  };
+  check_backend(ocg::Backend::Cpu, "CPU");
+  if (has_cuda_gpu()) {
+    check_backend(ocg::Backend::Cuda, "CUDA");
+  }
+}
+
 } // namespace
 
 int main()
@@ -744,6 +852,7 @@ int main()
   test_dynamic_hysteresis_and_reactivation();
   test_residual_awgn_folding();
   test_window_reads_needed_lanes_only();
+  test_update_keeps_fixed_matrix_tap_weights();
   std::cout << "test_interference_pruning passed\n";
   return 0;
 }

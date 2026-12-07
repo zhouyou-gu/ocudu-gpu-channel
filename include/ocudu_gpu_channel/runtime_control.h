@@ -191,6 +191,10 @@ struct LaneGainModel {
   };
   bool present = false;  // the link has a lane at this lane index
   int rx_port = 0;
+  // The lane's first tap is its own and no link value replaces it. True for
+  // the lanes of a fixed-matrix link, where that tap carries the lane's
+  // matrix coefficient.
+  bool own_tap0 = false;
   std::vector<Step> steps;  // the Tdl, Gain and PathLoss steps, in chain order
 };
 
@@ -199,7 +203,8 @@ struct BrokerLinkControl {
   // node thread copies it in snap_physical_link().
   std::mutex                 mutex;
 
-  // The scalar values every lane of the link reads.
+  // The scalar values every lane of the link reads. A lane of a fixed-matrix
+  // link reads its own tap 0 values instead of these.
   MutableParams              shadow;
   // The taps the leading tdl step reads, and the profile for each kind.
   LinkTaps                   shadow_taps = LinkTaps::Configured;
@@ -261,8 +266,9 @@ struct BrokerLinkControl {
   int                        nt_hint = 1;
   int                        nr_hint = 1;
   // Whether the link's model declares a fixed_mimo matrix. A fixed matrix is
-  // folded into each lane's tap weights at load time, so a tap update, which
-  // addresses the link, would write one value over every lane and erase it.
+  // folded into each lane's tap weights at load time, so the taps belong to
+  // the lanes and a tap update, which addresses the link, is rejected. Set
+  // when the link's lanes are loaded.
   bool                       fixed_mimo_declared = false;
   // Whether the link's model declares a spatial_correlation block. Declaring
   // it, even as `kind: iid`, is what allows a correlation update at runtime.
@@ -315,7 +321,8 @@ LinkUpdateResult update_link(BrokerLinkControl& ctl, std::uint64_t take_effect_a
 // function; the caller sets what the update changes and leaves the rest.
 class LinkUpdate {
 public:
-  // The scalar values every lane of the link reads.
+  // The scalar values every lane of the link reads. A lane of a fixed-matrix
+  // link reads its own tap 0 values instead of these.
   MutableParams& values;
 
   // Replaces the taps of every lane with one profile. Throws

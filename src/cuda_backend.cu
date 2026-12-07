@@ -783,12 +783,17 @@ public:
           slot.model, *model,
           lane_fading_seed(physical_link_seed(lane.physical_link_key),
                            lane.rx_port, lane.tx_port, /*step_index=*/0));
-      // The values the chain reads start from the configuration.
+      // The values the chain reads start from the configuration. The lane's
+      // own model is a clone that no longer declares a fixed matrix, so the
+      // link's model is asked.
+      const auto* link_model = lane.link_index < config.links.size()
+          ? find_model(config, config.links[lane.link_index].model)
+          : nullptr;
       ChannelStateManager::load_lane(
           *slot.model.channel,
           populate_mutable_params_from_yaml(*model, /*reference_power=*/0.0,
                                             destination_node.sample_rate_hz),
-          *model, lane.rx_port);
+          *model, lane.rx_port, link_model != nullptr && link_model->fixed_mimo_declared);
       PhysicalLinkRuntime& link = *slot.model.channel->link;
       // A tap profile can take effect only on a chain that starts with a tdl
       // step. The control server checks a request against this.
@@ -805,11 +810,6 @@ public:
       link.control.nt_hint = lane.nt;
       link.control.nr_hint = lane.nr;
       link.control.correlation_declared = model->spatial_correlation.declared;
-      const auto* base_model = lane.link_index < config.links.size()
-          ? find_model(config, config.links[lane.link_index].model)
-          : nullptr;
-      link.control.fixed_mimo_declared =
-          base_model != nullptr && base_model->fixed_mimo_declared;
       link.control.slot_count_hint =
           static_cast<int>(resolve_batch_samples(config.runtime, destination_node.sample_rate_hz));
     }

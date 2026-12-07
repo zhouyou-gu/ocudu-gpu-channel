@@ -37,8 +37,8 @@ void LinkUpdate::set_correlation(const CorrelationShadow& correlation)
 
 void refresh_shadow_gain(BrokerLinkControl& ctl)
 {
-  // An update writes the link's scalar values to every lane, so every lane's
-  // gain is computed from the same values.
+  // Every lane's gain is computed from the link's pending values and the
+  // lane's own gain model.
   for (std::size_t l = 0; l != ctl.lane_gain_models.size(); ++l) {
     if (!ctl.lane_gain_models[l].present) {
       continue;

@@ -31,12 +31,14 @@ LaneChannelState& ChannelStateManager::register_lane(const std::string& lane_key
 }
 
 void ChannelStateManager::load_lane(LaneChannelState& lane, const MutableParams& configured,
-                                    const ModelConfig& model, int rx_port)
+                                    const ModelConfig& model, int rx_port, bool fixed_matrix)
 {
   lane.live = configured;
+  lane.own_tap0 = fixed_matrix;
   PhysicalLinkRuntime& link = *lane.link;
   BrokerLinkControl& ctl = link.control;
   const std::lock_guard<std::mutex> lock(ctl.mutex);
+  ctl.fixed_mimo_declared = fixed_matrix;
   if (ctl.seqno.load() == 0) {
     link.live = configured;
     ctl.shadow = configured;
@@ -51,6 +53,7 @@ void ChannelStateManager::load_lane(LaneChannelState& lane, const MutableParams&
     link.lane_gain.resize(lanes, 0.0);
   }
   ctl.lane_gain_models[index] = lane_gain_model(model, rx_port);
+  ctl.lane_gain_models[index].own_tap0 = fixed_matrix;
   // The lane's gain in effect, from its own configured values: lanes of one
   // link can start with different tap weights.
   const LinkTaps live_taps = link.live_matrix_profile_active ? LinkTaps::MatrixProfile
@@ -105,7 +108,7 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
       load_lane(register_lane(input.link_key, input.link_key, 0, 1),
                 populate_mutable_params_from_yaml(*input.model, /*reference_power=*/0.0,
                                                   /*sample_rate_hz=*/0),
-                *input.model, /*rx_port=*/0);
+                *input.model, /*rx_port=*/0, /*fixed_matrix=*/false);
       lane_it = lanes_.find(input.link_key);
     }
     LaneChannelState& lane = lane_it->second;
@@ -126,9 +129,18 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
                                       .active = true});
   }
   for (auto& lane : window.lanes) {
-    if (window.links[lane.link].outcome.values_changed) {
-      lane.state->live = window.links[lane.link].runtime->live;
+    if (!window.links[lane.link].outcome.values_changed) {
+      continue;
     }
+    // The link's values replace the lane's, except the tap 0 values of a lane
+    // that owns them.
+    MutableParams values = window.links[lane.link].runtime->live;
+    if (lane.state->own_tap0) {
+      values.tap0_delay_samples = lane.state->live.tap0_delay_samples;
+      values.tap0_gain_db = lane.state->live.tap0_gain_db;
+      values.tap0_phase_rad = lane.state->live.tap0_phase_rad;
+    }
+    lane.state->live = values;
   }
 
   if (pruning()) {

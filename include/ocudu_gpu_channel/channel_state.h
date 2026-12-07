@@ -60,6 +60,9 @@ struct SuperpositionInput;
 // per lane, because a fixed matrix gives each lane its own tap weights.
 struct LaneChannelState {
   MutableParams live;
+  // The lane's tap 0 values are its own: an update of the link does not
+  // replace them. True for the lanes of a fixed-matrix link.
+  bool own_tap0 = false;
   PhysicalLinkRuntime* link = nullptr;
   int lane_index = 0;
   int lane_count = 1;
@@ -116,11 +119,13 @@ public:
                                   int lane_index, int lane_count);
 
   // Loads a lane's configured values and, from its model, what sets its power
-  // gain. `rx_port` is the lane's RX port within its link. While the link has
-  // had no channel update, the lane also loads the link's values and its
-  // pending values, so the first window finds no update.
+  // gain. `rx_port` is the lane's RX port within its link. `fixed_matrix`
+  // says that the link declares a fixed matrix, so the lane keeps its own
+  // tap 0 values through every update. While the link has had no channel
+  // update, the lane also loads the link's values and its pending values, so
+  // the first window finds no update.
   static void load_lane(LaneChannelState& lane, const MutableParams& configured,
-                        const ModelConfig& model, int rx_port);
+                        const ModelConfig& model, int rx_port, bool fixed_matrix);
 
   // Returns the physical link, creating it on first use.
   PhysicalLinkRuntime& link(const std::string& physical_link_key);
@@ -130,7 +135,8 @@ public:
   void register_node(const std::string& node_key);
 
   // Takes due channel updates for every physical link among `inputs`, once
-  // per link, copies changed link values to that link's lanes, and decides
+  // per link, copies changed link values to that link's lanes (a lane that
+  // owns its tap 0 keeps it), and decides
   // which links are active by comparing each link's stored gain with the
   // threshold. Marks the lanes whose samples the window reads. Reads the
   // lanes' keys and RX ports, not their samples. `rows` is the node's RX port

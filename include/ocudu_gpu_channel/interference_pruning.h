@@ -77,7 +77,9 @@ inline const ProfileShadow* lane_profile(LinkTaps taps, const ProfileShadow& pro
 
 // Linear power gain of one lane: the energy of its tdl taps, times its fixed
 // Gain steps (which include the folded `tx_scale_db`), times its path loss.
-// `profile` replaces the configured taps when it is not null.
+// `profile` replaces the configured taps when it is not null. Without a
+// profile the first tap's gain is the link value `tap0_gain_db`, except on a
+// lane that owns its first tap.
 //
 // This is the one function behind the decision to prune a physical link and
 // behind the noise a pruned lane adds, on both backends.
@@ -95,8 +97,9 @@ inline double lane_power_gain(const LaneGainModel& lane, const MutableParams& va
           }
         } else {
           for (std::size_t t = 0; t != step.tap_gain_db.size(); ++t) {
-            const double tap_db = (t == 0) ? static_cast<double>(values.tap0_gain_db)
-                                           : step.tap_gain_db[t];
+            const double tap_db = (t == 0 && !lane.own_tap0)
+                                      ? static_cast<double>(values.tap0_gain_db)
+                                      : step.tap_gain_db[t];
             tap_energy += db_to_power(tap_db);
           }
         }
