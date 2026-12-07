@@ -1,4 +1,5 @@
 #include "ocudu_gpu_channel/backend.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/cuda_backend.h"
 #include "ocudu_gpu_channel/delay.h"
 #include "ocudu_gpu_channel/correlation.h"
@@ -193,11 +194,11 @@ struct LinkModelState {
   // case. The seed is derived from the link key + step index so the CPU and
   // CUDA backends draw the same Jakes sub-ray angles.
   TdlFadingState tdl_fading;
-  // The lane's materialised view of the runtime-mutable params, read by
-  // build_steps. The DECISION to change them belongs to the link (M4.2); the
-  // values stay per lane so a fixed_mimo matrix, whose per-lane weights are
-  // folded into per-lane model clones, is not flattened by sharing one copy.
-  MutableParams live;
+  // The lane's channel state, held by the channel state manager: the values
+  // build_steps reads, the lane's index in its link's matrix, and the physical
+  // link with its clock and control block. Null for a receiver-model row,
+  // which is not a lane.
+  LaneChannelState* channel = nullptr;
 
   // M3.5: this lane's LOS-matrix entry, used by the host fallback. The device
   // path carries its own copy in DeviceLinkState.
@@ -205,10 +206,6 @@ struct LinkModelState {
   // M3.3: scratch grid for the HOST fallback path (stage_link). The device
   // path gets its grids from generate_fading_grid_kernel instead.
   FadingGrid fallback_grid;
-  // The physical link this lane belongs to: its clock (M2.3), its lanes' grids
-  // (M3.3) and its control block (M4.2). Borrowed from the processor's table.
-  PhysicalLinkRuntime* link = nullptr;
-  int lane_index = 0;
 };
 
 void init_model_state(LinkModelState& state, std::size_t steps, const std::string& seed_prefix)
@@ -513,6 +510,9 @@ struct CudaSuperposeState {
   // deque, not vector: LinkModelState holds a BrokerLinkControl with a
   // non-movable atomic, so a growing vector could not relocate its elements.
   std::deque<LinkModelState> rx_models;
+  // The values the receiver-model chain reads. They are the defaults of
+  // MutableParams for every node; the node's configured values are not loaded.
+  MutableParams rx_values;
   std::vector<GpuStep> host_steps;
   std::vector<int> host_step_meta;
   // Interference pruning compaction tables (allocated only when
@@ -746,9 +746,9 @@ public:
                          : nullptr;
     zc_parts_ = resolve_zero_copy_parts(resolve_zero_copy(config.runtime.cuda_host_memory, device_), device_);
     stream_priority_ = config.runtime.cuda_stream_priority;
-    prune_threshold_db_ = config.runtime.prune_threshold_db;
-    prune_hysteresis_db_ = config.runtime.prune_hysteresis_db;
-    prune_fold_to_awgn_ = config.runtime.prune_fold_to_awgn;
+    channel_state_.configure_pruning(config.runtime.prune_threshold_db,
+                                     config.runtime.prune_hysteresis_db,
+                                     config.runtime.prune_fold_to_awgn);
     {
       const char* multirow = std::getenv("OCG_ZC_MULTIROW_DIRECT");
       zc_multirow_direct_ = multirow == nullptr || std::string(multirow) != "0";
@@ -760,6 +760,7 @@ public:
     std::unordered_map<std::string, const ResolvedNode*> node_by_id;
     for (const auto& node : resolved.nodes) {
       node_by_id.emplace(node.id, &node);
+      channel_state_.register_node(node.id);
     }
 
     // Per-lane model state (chain phase / AWGN counter / delay_line). One slot
@@ -772,10 +773,12 @@ public:
       }
       const ResolvedNode& destination_node = *dst_it->second;
       auto& slot = link_slots_[lane.key];
-      // M2.3 / M4.2: time, grids and control all belong to the physical link,
-      // so sibling lanes borrow one runtime rather than each keeping a copy.
-      slot.model.link = &links_[lane.physical_link_key];
-      slot.model.lane_index = lane.rx_port * lane.nt + lane.tx_port;
+      // Time, grids, control and the values the chain reads are channel state:
+      // the channel state manager holds them, one runtime per physical link,
+      // and sibling lanes borrow it rather than each keeping a copy.
+      slot.model.channel = &channel_state_.register_lane(
+          lane.key, lane.physical_link_key, lane.rx_port * lane.nt + lane.tx_port,
+          lane.nt * lane.nr);
       init_model_state(slot.model, model->chain.size(), lane.key);
       // The leading tdl is chain step 0 by construction (validate_cuda_support
       // rejects a non-leading one), so the lane's step-0 seed is the one this
@@ -784,40 +787,34 @@ public:
           slot.model, *model,
           lane_fading_seed(physical_link_seed(lane.physical_link_key),
                            lane.rx_port, lane.tx_port, /*step_index=*/0));
-      // Phase 3 v1: populate runtime-mutable params from YAML. build_steps
-      // (post-C2a) reads path_loss_db + cfo_hz from `live`. The control
-      // plane (C3+) writes to `ctl.shadow` and bumps `ctl.seqno`;
-      // snap_mutable_params() in process_superposition picks up shadow → live
-      // transitions per slot. Initialise shadow == live so the first serve's
-      // snap is a no-op.
-      slot.model.live = populate_mutable_params_from_yaml(
-          *model, /*reference_power=*/0.0, destination_node.sample_rate_hz);
-      if (slot.model.link->control.seqno.load(std::memory_order_relaxed) == 0 &&
-          slot.model.link->live_seqno == 0) {
-        slot.model.link->live = slot.model.live;
-        init_broker_link_control(slot.model.link->control, slot.model.link->live);
-      }
+      // The values the chain reads start from the configuration. The first
+      // lane of a link also loads the link's values and its pending values, so
+      // the first window finds no update.
+      ChannelStateManager::load_lane_values(
+          *slot.model.channel,
+          populate_mutable_params_from_yaml(*model, /*reference_power=*/0.0,
+                                            destination_node.sample_rate_hz));
+      PhysicalLinkRuntime& link = *slot.model.channel->link;
       // v2.0-F3b: eligibility flag for the snap path's profile_swap check.
-      slot.model.link->chain_has_leading_tdl =
+      link.chain_has_leading_tdl =
           !model->chain.empty() && model->chain.front().type == ModelStepType::Tdl;
 
       // v2.2 follow-on: per-link hints for the control plane's
       // warmup-cap check. delay_line.size() is set by
       // configure_leading_propagation when has_leading_tdl is true.
-      if (slot.model.link->chain_has_leading_tdl) {
-        slot.model.link->control.dl_size_samples_hint =
-            static_cast<int>(slot.model.delay_line.size());
+      if (link.chain_has_leading_tdl) {
+        link.control.dl_size_samples_hint = static_cast<int>(slot.model.delay_line.size());
       }
       // M4.4: dimensions the control thread validates a swap against.
-      slot.model.link->control.nt_hint = lane.nt;
-      slot.model.link->control.nr_hint = lane.nr;
-      slot.model.link->control.correlation_declared = model->spatial_correlation.declared;
+      link.control.nt_hint = lane.nt;
+      link.control.nr_hint = lane.nr;
+      link.control.correlation_declared = model->spatial_correlation.declared;
       const auto* base_model = lane.link_index < config.links.size()
           ? find_model(config, config.links[lane.link_index].model)
           : nullptr;
-      slot.model.link->control.fixed_mimo_declared =
+      link.control.fixed_mimo_declared =
           base_model != nullptr && base_model->fixed_mimo_declared;
-      slot.model.link->control.slot_count_hint =
+      link.control.slot_count_hint =
           static_cast<int>(resolve_batch_samples(config.runtime, destination_node.sample_rate_hz));
     }
 
@@ -1090,7 +1087,7 @@ public:
         // Phase 3 v1: mirror the host-side initial mutable state into this
         // edge's DeviceLinkState so the device path's `live` matches the
         // host fallback's `live` on slot 0.
-        sp.host_link_states[k_idx].live = lms.live;
+        sp.host_link_states[k_idx].live = lms.channel->live;
         // M3.5: this edge's LOS-matrix entry, on both paths.
         {
           const auto los = lane_los_coefficients(model->los_matrix, lane.nt, lane.nr);
@@ -1108,7 +1105,7 @@ public:
         throw std::runtime_error("CUDA device channel capacity exceeded for " + device_capacity_error);
       }
       for (const auto* lane : per_edge_lane) {
-        link_slots_.at(lane->key).model.link->control.matrix_profile_supported =
+        link_slots_.at(lane->key).model.channel->link->control.matrix_profile_supported =
             sp.use_device_channel;
       }
 
@@ -1148,7 +1145,7 @@ public:
             if (!lane_mixing_matrix(model->spatial_correlation, lane.nt, lane.nr, mixing, error)) {
               throw std::runtime_error("link " + lane.physical_link_key + ": " + error);
             }
-            sp.correlation_group_owner.push_back(&links_[lane.physical_link_key]);
+            sp.correlation_group_owner.push_back(&channel_state_.link(lane.physical_link_key));
             const int n = group.n_lanes;
             for (int r0 = 0; r0 != n; ++r0) {
               for (int c0 = 0; c0 != n; ++c0) {
@@ -1184,7 +1181,7 @@ public:
                               sp.stream),
               "cudaMemcpyAsync correlation groups H2D");
       }
-      if (prune_threshold_db_.has_value()) {
+      if (channel_state_.pruning()) {
         check(cudaMalloc(reinterpret_cast<void**>(&sp.device_active_edges),
                          incoming * sizeof(int)),
               "cudaMalloc superpose active_edges");
@@ -1301,26 +1298,11 @@ public:
     //       estimate (a small semantic shift from the host path which read
     //       the shaped output; explicit noise_power AWGN is unaffected).
     const int link_count = static_cast<int>(inputs.size());
-    const bool pruning = prune_threshold_db_.has_value();
+    const bool pruning = channel_state_.pruning();
     const std::size_t sample_bytes = count * sizeof(IqSample);
     const std::size_t prep_threads = prep_executor_ ? prep_executor_->thread_count() : 1;
 
-    // Validate inputs and snap every touched physical link once per slot
-    // before packing sources, so pruned sources are never copied.
-    std::vector<PhysicalLinkRuntime*> touched_links;
-    std::vector<LinkSnapOutcome> link_outcomes;
-    std::vector<bool> link_reactivated;
-    touched_links.reserve(inputs.size());
-    link_outcomes.reserve(inputs.size());
-    link_reactivated.reserve(inputs.size());
-    const auto link_index_of = [&](const PhysicalLinkRuntime* link) -> std::size_t {
-      for (std::size_t i = 0; i != touched_links.size(); ++i) {
-        if (touched_links[i] == link) {
-          return i;
-        }
-      }
-      return touched_links.size();
-    };
+    // Validate the inputs before the channel state manager looks at the window.
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       const auto& edge = inputs[k];
       if (edge.model == nullptr || edge.samples.size() != count) {
@@ -1330,57 +1312,20 @@ public:
         throw std::runtime_error("CUDA superposition model chain exceeds preallocated capacity");
       }
       auto ls_it = link_slots_.find(edge.link_key);
-      if (ls_it == link_slots_.end() || ls_it->second.model.link == nullptr) {
+      if (ls_it == link_slots_.end() || ls_it->second.model.channel == nullptr) {
         throw std::runtime_error("CUDA link state was not preallocated: " + edge.link_key);
-      }
-      PhysicalLinkRuntime* link = ls_it->second.model.link;
-      std::size_t li = link_index_of(link);
-      if (li == touched_links.size()) {
-        touched_links.push_back(link);
-        link_outcomes.push_back(snap_physical_link(*link, edge.link_key, count));
-        link_reactivated.push_back(false);
-      }
-      if (link_outcomes[li].values_changed) {
-        ls_it->second.model.live = link->live;
       }
     }
 
+    // Channel state for this window: due channel updates are applied once per
+    // physical link, before packing sources, so pruned sources are never
+    // copied. Each link is active or pruned for all of its lanes.
+    ChannelWindow& window = channel_state_.begin_window(dst_key, inputs, sp.rows, count);
+
     if (pruning) {
-      for (std::size_t li = 0; li != touched_links.size(); ++li) {
-        PhysicalLinkRuntime* link = touched_links[li];
-        const LinkSnapOutcome& outcome = link_outcomes[li];
-        const bool link_changed =
-            outcome.values_changed || outcome.profile_activated || outcome.matrix_profile_activated;
-        if (!link->prune_initialized || link_changed) {
-          std::vector<double> row_gain(sp.rows, 0.0);
-          for (std::size_t k = 0; k != inputs.size(); ++k) {
-            auto& slot_model = link_slots_.at(inputs[k].link_key).model;
-            if (slot_model.link != link) {
-              continue;
-            }
-            const int r = inputs[k].rx_port;
-            if (r >= 0 && static_cast<std::size_t>(r) < sp.rows) {
-              row_gain[static_cast<std::size_t>(r)] += lane_effective_power_gain(
-                  *inputs[k].model, slot_model.live, *link, slot_model.lane_index);
-            }
-          }
-          double max_row_gain = 0.0;
-          for (double g : row_gain) {
-            max_row_gain = std::max(max_row_gain, g);
-          }
-          const double gain_db = power_to_db(max_row_gain);
-          const bool was_active = link->prune_active;
-          const bool now_active = evaluate_pruning_active(
-              was_active, link->prune_initialized, gain_db, *prune_threshold_db_,
-              prune_hysteresis_db_);
-          const bool reactivated = link->prune_initialized && !was_active && now_active;
-          if (!link->prune_initialized || was_active != now_active) {
-            sp.active_layout_dirty = true;
-          }
-          link->prune_initialized = true;
-          link->prune_active = now_active;
-          link->last_effective_gain_db = gain_db;
-          link_reactivated[li] = reactivated;
+      for (const auto& link : window.links) {
+        if (link.active_changed) {
+          sp.active_layout_dirty = true;
         }
       }
 
@@ -1394,8 +1339,7 @@ public:
         for (std::size_t r = 0; r != sp.rows; ++r) {
           sp.host_active_row_begin[r] = static_cast<int>(sp.host_active_edges.size());
           for (int k = sp.host_row_begin[r]; k != sp.host_row_begin[r + 1]; ++k) {
-            auto& slot_model = link_slots_.at(inputs[static_cast<std::size_t>(k)].link_key).model;
-            if (!slot_model.link->prune_active) {
+            if (!window.lanes[static_cast<std::size_t>(k)].active) {
               continue;
             }
             const int orig_src = sp.host_link_states[static_cast<std::size_t>(k)].src_index;
@@ -1441,10 +1385,10 @@ public:
     // and host fallback delay-line resets).
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       auto& lms_for_snap = link_slots_.at(inputs[k].link_key).model;
-      PhysicalLinkRuntime& link = *lms_for_snap.link;
-      const std::size_t li = link_index_of(&link);
-      const LinkSnapOutcome& outcome = link_outcomes[li];
-      const bool reactivated = link_reactivated[li];
+      const WindowLink& window_link = window.links[window.lanes[k].link];
+      PhysicalLinkRuntime& link = *window_link.runtime;
+      const LinkSnapOutcome& outcome = window_link.outcome;
+      const bool reactivated = window_link.reactivated;
 
       if ((outcome.values_changed || reactivated) && sp.use_device_channel &&
           sp.host_link_states[k].has_tdl) {
@@ -1454,10 +1398,10 @@ public:
                               cudaMemcpyDeviceToHost, sp.stream),
               "snap-refresh D2H");
         check(cudaStreamSynchronize(sp.stream), "snap-refresh D2H sync");
-        h_state->live = lms_for_snap.live;
+        h_state->live = lms_for_snap.channel->live;
         if (link.live_matrix_profile_active) {
           const auto& matrix = link.live_matrix_profile;
-          const int lane_index = lms_for_snap.lane_index;
+          const int lane_index = lms_for_snap.channel->lane_index;
           if (lane_index < 0 || lane_index >= matrix.lane_count) {
             throw std::runtime_error("matrix profile lane index is outside the active matrix");
           }
@@ -1657,7 +1601,7 @@ public:
       const int k = pruning ? sp.host_active_edges[static_cast<std::size_t>(a)] : a;
       const auto& edge = inputs[static_cast<std::size_t>(k)];
       auto& lms = link_slots_.at(edge.link_key).model;
-      PhysicalLinkRuntime& link = *lms.link;
+      PhysicalLinkRuntime& link = *lms.channel->link;
       sp.host_next_slot_start[a] =
           link.clock.slot_start_samples + static_cast<unsigned long long>(count);
       const int nsteps = static_cast<int>(edge.model->chain.size());
@@ -1672,7 +1616,8 @@ public:
             pruning ? sp.host_active_src_index[static_cast<std::size_t>(a)]
                     : sp.host_link_states[static_cast<std::size_t>(k)].src_index);
         const double pre_power = source_needs_power(src_idx) ? sp.host_source_power[src_idx] : 0.0;
-        build_steps(lms, *edge.model, nullptr, count, sample_rate_hz, 0.0, pre_power);
+        build_steps(lms, lms.channel->live, *edge.model, nullptr, count, sample_rate_hz, 0.0,
+                    pre_power);
         std::copy(lms.host_steps.begin(), lms.host_steps.begin() + nsteps,
                   sp.host_steps.begin() + total_steps);
       }
@@ -1689,8 +1634,8 @@ public:
         LinkModelState& lms = *sp.host_edge_models[a];
         IqSample* slot = sp.host_staged + a * count;
         stage_link(lms, edge.samples.data(), slot, count, sample_rate_hz,
-                   lms.link->clock.slot_start_samples);
-        build_steps(lms, *edge.model, slot, count, sample_rate_hz);
+                   lms.channel->link->clock.slot_start_samples);
+        build_steps(lms, lms.channel->live, *edge.model, slot, count, sample_rate_hz);
         const int nsteps = static_cast<int>(edge.model->chain.size());
         const int offset = sp.host_edge_step_offsets[a];
         std::copy(lms.host_steps.begin(), lms.host_steps.begin() + nsteps,
@@ -1706,26 +1651,18 @@ public:
       }
     }
 
-    std::vector<double> extra_noise_by_row(sp.rows, 0.0);
-    if (pruning && prune_fold_to_awgn_) {
-      for (std::size_t k = 0; k != inputs.size(); ++k) {
-        const auto& edge = inputs[k];
-        auto& lms = link_slots_.at(edge.link_key).model;
-        if (lms.link->prune_active) {
-          continue;
-        }
-        const double tx_power = estimate_tx_power_subsampled(edge.samples);
-        const double lane_gain =
-            lane_effective_power_gain(*edge.model, lms.live, *lms.link, lms.lane_index);
-        extra_noise_by_row[static_cast<std::size_t>(edge.rx_port)] += tx_power * lane_gain;
+    // Pruned lanes add their power to the noise of the RX port they end at.
+    for (std::size_t k = 0; k != inputs.size(); ++k) {
+      if (!window.lanes[k].active) {
+        channel_state_.fold(window, k, inputs[k].samples);
       }
     }
+    const std::vector<double>& extra_noise_by_row = window.extra_noise_by_row;
 
-    // Advance every touched physical link's clock once per slot (including
-    // pruned links, so re-activation stays aligned to the shared time origin).
-    for (auto* link : touched_links) {
-      link->clock.slot_start_samples += count;
-    }
+    // Every lane's time for this window has been read above. Advance each
+    // link's clock once per window, pruned links included, so a link that
+    // returns stays on the shared time origin.
+    channel_state_.complete_window(window, count);
 
     // Build the receiver model (applied once to the sum).
     int rx_steps = 0;
@@ -1735,7 +1672,7 @@ public:
         throw std::runtime_error("CUDA superposition rx_model chain exceeds preallocated capacity");
       }
       for (std::size_t r = 0; r != sp.rows; ++r) {
-        build_steps(sp.rx_models[r], *rx_model, nullptr, count, sample_rate_hz,
+        build_steps(sp.rx_models[r], sp.rx_values, *rx_model, nullptr, count, sample_rate_hz,
                     extra_noise_by_row[r]);
       }
       rx_steps = static_cast<int>(rx_model->chain.size());
@@ -1931,21 +1868,10 @@ public:
 
   std::unordered_map<std::string, BrokerLinkControl*> collect_control_links() override
   {
-    // Walk every per-link CudaLinkSlot and expose its host-side
-    // BrokerLinkControl by link key. Pointers stay stable for the
-    // lifetime of `link_slots_`; the broker calls this once after
-    // prepare() and hands the map to ControlServer.
-    // M4.2: one entry per PHYSICAL LINK, keyed by the link's identity -- a 2x2
-    // link is one control endpoint, not four, and the address carries no lane
-    // suffix. At Nt = Nr = 1 the two strings are identical, so existing 1x1
-    // deployments keep their link_id.
-    std::unordered_map<std::string, BrokerLinkControl*> out;
-    out.reserve(links_.size());
-    for (auto& [key, link] : links_) {
-      out.emplace(key, &link.control);
-    }
-    return out;
+    return channel_state_.control_links();
   }
+
+  ChannelStateManager& channel_state() override { return channel_state_; }
 
 private:
   void record_timings(cudaEvent_t h2d_start,
@@ -1991,9 +1917,11 @@ private:
   }
 
   // Builds a model chain into `ms`, advancing its per-step CFO phase and AWGN
-  // counters. `input` (may be null) feeds the analytic power tracking that
-  // sizes an snr_db AWGN step without a device-side reduction.
+  // counters. `live` holds the values the chain reads in this window. `input`
+  // (may be null) feeds the analytic power tracking that sizes an snr_db AWGN
+  // step without a device-side reduction.
   void build_steps(LinkModelState& ms,
+                   const MutableParams& live,
                    const ModelConfig& model,
                    const IqSample* input,
                    std::size_t sample_count,
@@ -2022,7 +1950,7 @@ private:
           // Phase 3 C2a: path_loss_db sourced from per-link `live` (populated
           // from YAML at prepare; will be overwritten by snap-from-shadow in
           // C2b once the control plane is wired).
-          const float factor = static_cast<float>(std::pow(10.0, -ms.live.path_loss_db / 20.0));
+          const float factor = static_cast<float>(std::pow(10.0, -live.path_loss_db / 20.0));
           gpu_step = make_step(Scale, factor, 0.0F);
           running_power *= static_cast<double>(factor) * factor;
           break;
@@ -2046,7 +1974,7 @@ private:
           // shared increment used to apply the CFO twice in phase+cfo chains).
           const double fixed_phase = param_or(step, "phase_rad", 0.0);
           const double cfo_hz =
-              step.type == ModelStepType::Cfo ? static_cast<double>(ms.live.cfo_hz) : 0.0;
+              step.type == ModelStepType::Cfo ? static_cast<double>(live.cfo_hz) : 0.0;
           const double phase_increment =
               sample_rate_hz == 0 ? 0.0 : 2.0 * kPi * cfo_hz / static_cast<double>(sample_rate_hz);
           gpu_step = make_step(Rotate, static_cast<float>(fixed_phase + ms.phase_rad[step_index]),
@@ -2062,7 +1990,7 @@ private:
           //     `live.awgn_snr_db`, derived per slot against running_power.
           double noise_power = param_or(step, "noise_power", -1.0);
           if (noise_power < 0.0) {
-            const double snr_db = static_cast<double>(ms.live.awgn_snr_db);
+            const double snr_db = static_cast<double>(live.awgn_snr_db);
             noise_power = running_power / std::pow(10.0, snr_db / 10.0);
           } else if (extra_awgn_noise_power > 0.0) {
             noise_power += extra_awgn_noise_power;
@@ -2094,17 +2022,13 @@ private:
   ZeroCopyParts zc_parts_;
   bool zc_multirow_direct_ = false;
   CudaStreamPriority stream_priority_ = CudaStreamPriority::Default;
-  std::optional<double> prune_threshold_db_;
-  double prune_hysteresis_db_ = 0.0;
-  bool prune_fold_to_awgn_ = false;
+  // Channel state of every physical link and lane: values, clocks, pending
+  // channel updates and the active or pruned decision.
+  ChannelStateManager channel_state_;
   mutable std::mutex timings_mutex_;
   ProcessorTimings last_timings_;
   std::unordered_map<std::string, CudaLinkSlot> link_slots_;
   std::unordered_map<std::string, CudaSuperposeState> superpose_states_;
-  // M2.3: absolute time, one entry per physical link, keyed by
-  // LaneConfig::physical_link_key. Node-based storage, so the pointers the
-  // lanes hold stay valid as the table grows.
-  std::unordered_map<std::string, PhysicalLinkRuntime> links_;
   // Declared after superpose_states_ so workers join before GPU/host buffers free.
   std::unique_ptr<PrepExecutor> prep_executor_;
 };

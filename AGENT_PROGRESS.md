@@ -4,7 +4,7 @@
 
 ## Repository State
 
-- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. Stage 0 tooling and baselines are done; library code is unchanged so far.
+- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. Stages 0 and 1 are committed; output is bit-identical to `0da9653`.
 
 - Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
 
@@ -92,6 +92,7 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 
 - Started `feat/channel-state-manager` under a user-approved plan: one channel state manager, activation before alignment, alignment over needed edges, and review fixes. Merge requires a passing live two-cell gate; nothing is pushed.
 - Added `ocudu-channel-fingerprint`, `scripts/remote/fingerprint.sh`, `scripts/remote/cpu-ctest.sh`, a relay stream hash and a two-cell noise-floor topology. RTX 5090 baselines at `0da9653`: 135 fingerprints, CTest 15/15 on CPU and CUDA, GPU sequence passed (`validation/channel-state-manager-20261207/`).
+- Stage 1: `ChannelStateManager` now holds link clocks, values, control blocks and the pruning decision for both backends. RTX 5090: 135 fingerprints and the relay stream hash equal the baseline, CTest 15/15 on CPU and CUDA, GPU sequence passed.
 - Baseline runs exposed two defects, both queued for a failing test first: a `profile_swap` with a different tap count throws on a CPU fading link, and a `path_loss_db` update alters fixed-matrix output without a path-loss step.
 
 ### Pull-request integration — 2026-12-03
@@ -585,7 +586,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-Channel state manager: continue on `feat/channel-state-manager` with stage 1 (move channel state from both backends into `ChannelStateManager`, fingerprints identical to `validation/channel-state-manager-20261207/fingerprints/stage0-baseline.txt`). The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
+Channel state manager: continue on `feat/channel-state-manager` with stage 2 (one update entry under a per-link lock, pruning gain computed on the update thread; fingerprints must stay equal to `validation/channel-state-manager-20261207/fingerprints/stage0-baseline.txt`). The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 

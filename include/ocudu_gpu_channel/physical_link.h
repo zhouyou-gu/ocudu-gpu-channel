@@ -24,8 +24,9 @@
 //
 // Ownership and threading: a physical link has exactly one destination node, so
 // all of its lanes are processed by that node's producer thread. One writer per
-// clock, no lock needed. The processor that owns the clocks advances each
-// touched clock exactly once per slot, after the slot's lanes have been shaped.
+// clock, no lock needed. The channel state manager (channel_state.h) holds the
+// clocks and advances each clock of a window exactly once, after the window's
+// lanes have read it.
 
 #include "ocudu_gpu_channel/delay.h"
 #include "ocudu_gpu_channel/mutable_params.h"
@@ -206,9 +207,10 @@ struct LinkSnapOutcome {
 // Moves a pending control update into the link's `live` at a slot boundary.
 // Runs ONCE per link per slot, before any of its lanes is shaped.
 //
-// Shared by both backends deliberately: this is the rule for when an update
-// takes effect, and two copies of it would eventually disagree about which slot
-// that is -- on a control plane whose whole promise is deterministic timing.
+// Called by the channel state manager, so both backends see one rule for when
+// an update takes effect: two copies of it would eventually disagree about
+// which slot that is -- on a control plane whose whole promise is deterministic
+// timing.
 inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
                                           const std::string& link_id,
                                           std::size_t count)

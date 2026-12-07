@@ -29,6 +29,7 @@ endif()
 add_library(ocudu_gpu_channel_lib
   src/backend.cpp
   src/broker.cpp
+  src/channel_state.cpp
   src/config.cpp
   src/control_server.cpp
   src/correlation.cpp

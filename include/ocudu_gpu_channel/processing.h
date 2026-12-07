@@ -8,7 +8,10 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ocg { struct BrokerLinkControl; }
+namespace ocg {
+struct BrokerLinkControl;
+class ChannelStateManager;
+} // namespace ocg
 
 // Channel-processing backend interface and selection.
 //
@@ -127,14 +130,17 @@ public:
   virtual ProcessorTimings last_timings() const = 0;
   virtual const char* backend_name() const = 0;
 
-  // Phase 3 C3: return a non-owning map from link_id (e.g. "ue0-gnb0") to
-  // the BrokerLinkControl the backend allocated for that link. The broker
-  // hands this to the ControlServer so REQs can find the right shadow.
-  // Pointers stay valid for the life of the processor; map is built by
-  // walking the backend's per-link state after prepare(). Default impl
-  // returns an empty map for backends that have not yet wired it.
+  // Returns a non-owning map from link_id (e.g. "ue0-gnb0") to the
+  // BrokerLinkControl the channel state manager holds for that physical link.
+  // The broker hands this to the ControlServer so REQs can find the right
+  // shadow. Pointers stay valid for the life of the processor.
   virtual std::unordered_map<std::string, BrokerLinkControl*>
-  collect_control_links() { return {}; }
+  collect_control_links() = 0;
+
+  // The channel state manager this processor reads its channel state from:
+  // every physical link's values, pending channel updates, and the decision
+  // which links are active. See channel_state.h.
+  virtual ChannelStateManager& channel_state() = 0;
 };
 
 // Returns the model steps in `config` the CUDA backend cannot run; empty when

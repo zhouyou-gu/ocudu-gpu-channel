@@ -1,0 +1,135 @@
+#pragma once
+// Channel state manager.
+//
+// The channel state is the set of channel model values of every physical link
+// at a stated time. One object holds it for the whole processor, so both
+// backends read the same values and take the same decisions:
+//
+//   - which values each lane's model chain reads in this window,
+//   - whether a pending channel update takes effect in this window,
+//   - which physical links are active and which are pruned,
+//   - the noise power that pruned lanes add to each RX port.
+//
+// A backend keeps only what its own signal path needs: delay lines, phase and
+// noise counters, and on CUDA the device copies of those.
+//
+// One window of one radio node goes through three calls, in this order and on
+// the node's producer thread:
+//
+//   begin_window     applies due channel updates and decides active links
+//   fold             adds one pruned lane's power to its RX port's noise
+//   complete_window  advances the clock of every link of the window
+//
+// Threading: a physical link has one destination node, so one producer thread
+// reads and writes a link's state. The control thread writes only the pending
+// values in BrokerLinkControl, published by its sequence number.
+
+#include "ocudu_gpu_channel/iq.h"
+#include "ocudu_gpu_channel/mutable_params.h"
+#include "ocudu_gpu_channel/physical_link.h"
+
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace ocg {
+
+struct SuperpositionInput;
+
+// The channel state of one lane: the values its model chain reads, and its
+// place in its physical link.
+//
+// The decision to change the values is the link's. The values themselves stay
+// per lane, because a fixed matrix gives each lane its own tap weights.
+struct LaneChannelState {
+  MutableParams live;
+  PhysicalLinkRuntime* link = nullptr;
+  int lane_index = 0;
+  int lane_count = 1;
+};
+
+// One input lane of a window, at the same index as the caller's input.
+struct WindowLane {
+  LaneChannelState* state = nullptr;
+  const ModelConfig* model = nullptr;
+  std::size_t link = 0; // index into ChannelWindow::links
+  int rx_port = 0;
+  bool active = true; // false: the lane is pruned in this window
+};
+
+// One physical link of a window, with what begin_window decided for it.
+struct WindowLink {
+  PhysicalLinkRuntime* runtime = nullptr;
+  LinkSnapOutcome outcome;
+  bool active = true;
+  // The link was pruned in the previous window and is active in this one. Its
+  // lanes' delay lines hold samples from before the gap and must be cleared.
+  bool reactivated = false;
+  // First decision for the link, or a change of its active flag.
+  bool active_changed = false;
+};
+
+// Everything one window of one radio node uses from the channel state.
+struct ChannelWindow {
+  std::vector<WindowLane> lanes;
+  std::vector<WindowLink> links;
+  // Noise power that pruned lanes add to each RX port, filled by fold().
+  std::vector<double> extra_noise_by_row;
+  std::size_t active_lanes = 0;
+};
+
+class ChannelStateManager {
+public:
+  void configure_pruning(std::optional<double> threshold_db, double hysteresis_db,
+                         bool fold_to_awgn);
+  bool pruning() const { return prune_threshold_db_.has_value(); }
+  bool folding() const { return pruning() && prune_fold_to_awgn_; }
+
+  // Returns the lane's state, creating the lane and its physical link on first
+  // use. A lane keeps the link it was first registered under.
+  LaneChannelState& register_lane(const std::string& lane_key,
+                                  const std::string& physical_link_key,
+                                  int lane_index, int lane_count);
+
+  // Loads a lane's configured values. The first lane of a link also loads the
+  // link's values and its pending values, so the first window finds no update.
+  static void load_lane_values(LaneChannelState& lane, const MutableParams& configured);
+
+  // Returns the physical link, creating it on first use.
+  PhysicalLinkRuntime& link(const std::string& physical_link_key);
+
+  // Creates the node's window storage. Called for every node before producer
+  // threads start, so begin_window never inserts while another thread reads.
+  void register_node(const std::string& node_key);
+
+  // Applies due channel updates to every physical link among `inputs`, once
+  // per link, copies changed link values to that link's lanes, and decides
+  // which links are active. `count` is the window's sample count.
+  ChannelWindow& begin_window(const std::string& node_key,
+                              const std::vector<SuperpositionInput>& inputs,
+                              std::size_t rows, std::size_t count);
+
+  // Adds the power of pruned lane `lane` to its RX port's noise, when noise
+  // folding is on. `samples` is the lane's input for this window.
+  void fold(ChannelWindow& window, std::size_t lane, std::span<const IqSample> samples) const;
+
+  // Advances the clock of every physical link of the window by `count`.
+  void complete_window(ChannelWindow& window, std::size_t count) const;
+
+  // Link id to the control block of each physical link, for the control server.
+  std::unordered_map<std::string, BrokerLinkControl*> control_links();
+
+private:
+  std::optional<double> prune_threshold_db_;
+  double prune_hysteresis_db_ = 0.0;
+  bool prune_fold_to_awgn_ = false;
+  // Node-based maps: pointers into them stay valid while the tables grow.
+  std::unordered_map<std::string, PhysicalLinkRuntime> links_;
+  std::unordered_map<std::string, LaneChannelState> lanes_;
+  std::unordered_map<std::string, ChannelWindow> windows_;
+};
+
+} // namespace ocg

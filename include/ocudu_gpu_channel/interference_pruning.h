@@ -33,8 +33,8 @@ inline double power_to_db(double power)
 
 // Effective linear power gain of one lane, combining its active TDL tap
 // energies, fixed Gain steps (including folded `tx_scale_db`), and live
-// PathLoss step. Shared by the CPU and CUDA backends so both evaluate the
-// exact same gain before deciding whether to prune a physical link.
+// PathLoss step. Used by the channel state manager, so both backends see the
+// exact same gain behind the decision whether to prune a physical link.
 inline double lane_effective_power_gain(const ModelConfig& model,
                                         const MutableParams& live,
                                         const PhysicalLinkRuntime& link,
