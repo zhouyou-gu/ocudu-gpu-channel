@@ -623,6 +623,11 @@ struct WorkerDiag {
   // Atomically stored as bit-cast uint64 so the heartbeat thread can read them
   // lock-free.
   std::array<std::atomic<std::uint64_t>, 8> stage_us_bits{};
+  // A producer's pruning result for its node's last window: active lanes, all
+  // lanes, and the mean noise power that pruned lanes add to an RX port.
+  std::atomic<std::uint64_t> active_lanes{0};
+  std::atomic<std::uint64_t> total_lanes{0};
+  std::atomic<std::uint64_t> folded_noise_bits{0};
 
   // Per-slot histogram of the producer's process stage.
   //
@@ -1409,6 +1414,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         // Pruned lanes are not shaped. With noise folding on, their power in
         // this window goes into the noise of the RX port they end at.
         channel_state.fold(channel_window, superposition);
+        if (channel_state.pruning()) {
+          diag.active_lanes.store(channel_window.active_lanes, std::memory_order_relaxed);
+          diag.total_lanes.store(channel_window.lanes.size(), std::memory_order_relaxed);
+          store_us(diag.folded_noise_bits, channel_window.mean_extra_noise());
+        }
 
         // (E) One channel call per node per slot, producing every row. On the
         // CUDA backend the per-lane shaping, the summation, and the receiver
@@ -1772,6 +1782,17 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                 << " process_us=" << load_us(s.stage_us_bits[kProducerStageProcess])
                 << " throttle_us=" << load_us(s.stage_us_bits[kProducerStageThrottle])
                 << " push_us=" << load_us(s.stage_us_bits[kProducerStagePush]) << "\n";
+    }
+    // Per-node pruning result of the node's last window. Printed only when
+    // pruning is on, so a default run's output is unchanged.
+    if (processor_->channel_state().pruning()) {
+      for (std::size_t n = 0; n != nodes.size(); ++n) {
+        const WorkerDiag& s = producer_diag[n];
+        std::cout << "event=pruning t=" << elapsed_s << " node=" << nodes[n].id
+                  << " active_lanes=" << s.active_lanes.load(std::memory_order_relaxed)
+                  << " total_lanes=" << s.total_lanes.load(std::memory_order_relaxed)
+                  << " folded_noise_power=" << load_us(s.folded_noise_bits) << "\n";
+      }
     }
     // RX output-ring occupancy translated into the latency it adds. This ring
     // is the only buffer the pre-MIMO broker did not have, so its steady-state

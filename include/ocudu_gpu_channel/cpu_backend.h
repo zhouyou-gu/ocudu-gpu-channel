@@ -37,11 +37,8 @@ public:
                       std::uint64_t sample_rate_hz,
                       std::span<std::span<IqSample>> outputs) override;
 
-  ProcessorTimings last_timings() const override
-  {
-    std::lock_guard<std::mutex> lock(timings_mutex_);
-    return last_timings_;
-  }
+  // The CPU backend measures none of the GPU phases: every field is zero.
+  ProcessorTimings last_timings() const override { return {}; }
   const char* backend_name() const override { return "cpu"; }
 
   std::unordered_map<std::string, BrokerLinkControl*> collect_control_links() override;
@@ -140,8 +137,6 @@ private:
                            double extra_awgn_noise_power = 0.0);
 
   ChannelStateManager channel_state_;
-  mutable std::mutex timings_mutex_;
-  ProcessorTimings last_timings_;
   std::unordered_map<std::string, LinkState> states_;
   // Channel-like state of the receiver-model rows, keyed like `states_`.
   // Node-based storage, so a LinkState may hold a pointer into it.

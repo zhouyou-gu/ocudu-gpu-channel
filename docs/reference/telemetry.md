@@ -12,6 +12,7 @@ Enable the broker's `--control-endpoint` and `--telemetry-endpoint` together. `-
 | `slot`, `seqno` | Last observed processing slot and applied live sequence |
 | `live` | Seven runtime scalar values, using the units and ranges in the control reference |
 | `profile_active`, `matrix_profile_active`, `array.nt`, `array.nr` | Applied profile state and prepared antenna dimensions |
+| `pruning.active`, `pruning.gain_db` | Whether the link is calculated in this window, and the power gain in dB that interference pruning compares with `prune_threshold_db`. `active` is always `true` when pruning is off; `gain_db` is `null` for a link with no gain at all |
 | `warmup_event_seq`, `warmup_profile_seqno`, `warmup_begin_slot`, `warmup_end_slot`, `warmup_begin_unix_ns`, `warmup_end_unix_ns` | Observed warmup event identity, profile sequence, slot bounds and timestamps |
 | `warmup_until_slot` | Backend-reported history warmup boundary; zero must not be replaced by an inferred warmup |
 | `slot_processing` | Processing-call timing, nominal-slot estimates and fragmentation accounting |

@@ -56,11 +56,6 @@ struct ProcessorTimings {
   // call. Each costs a copy from the device, a stream synchronisation and a
   // copy back.
   std::size_t device_state_refreshes = 0;
-  // Interference pruning accounting for the most recent process_superposition
-  // call: active_lanes <= total_lanes, and folded_noise_power >= 0.0.
-  std::size_t active_lanes = 0;
-  std::size_t total_lanes = 0;
-  double folded_noise_power = 0.0;
 };
 
 // One incoming lane of a superposition: the lane's channel model and the

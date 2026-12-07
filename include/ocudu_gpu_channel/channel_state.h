@@ -96,13 +96,26 @@ struct WindowLink {
   bool active_changed = false;
 };
 
-// Everything one window of one radio node uses from the channel state.
+// Everything one window of one radio node uses from the channel state. It is
+// also the node's pruning result: how many of its lanes are active, and the
+// noise the pruned ones add.
 struct ChannelWindow {
   std::vector<WindowLane> lanes;
   std::vector<WindowLink> links;
   // Noise power that pruned lanes add to each RX port, filled by fold().
   std::vector<double> extra_noise_by_row;
   std::size_t active_lanes = 0;
+
+  // Mean over the node's RX ports of the noise power that pruned lanes add.
+  double mean_extra_noise() const
+  {
+    double sum = 0.0;
+    for (const double extra : extra_noise_by_row) {
+      sum += extra;
+    }
+    return extra_noise_by_row.empty() ? 0.0
+                                      : sum / static_cast<double>(extra_noise_by_row.size());
+  }
 };
 
 class ChannelStateManager {
@@ -149,6 +162,10 @@ public:
   // folding is on. `inputs` are the inputs given to begin_window, now with
   // each pruned lane's samples for this window.
   void fold(ChannelWindow& window, const std::vector<SuperpositionInput>& inputs) const;
+
+  // The node's last window. Read it on the node's thread, or when no window
+  // of the node is open. Throws std::out_of_range for an unknown node.
+  const ChannelWindow& window(const std::string& node_key) const { return windows_.at(node_key); }
 
   // Completes every physical link of the window, whose sample count is
   // `count`: sizes warmup, publishes telemetry and advances the link's clock.

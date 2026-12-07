@@ -45,6 +45,11 @@ struct TelemetrySnapshot {
   bool          matrix_profile_active = false;
   int           nt = 1;
   int           nr = 1;
+  // Interference pruning: whether the link is calculated in this window, and
+  // the power gain of the state in effect, which the decision compares with
+  // the threshold. `active` is always true when pruning is off.
+  bool          active  = true;
+  double        gain_db = 0.0;
   std::uint64_t warmup_until_slot = 0;
 
   // Latched boundaries for the most recent profile warmup cycle. Unlike

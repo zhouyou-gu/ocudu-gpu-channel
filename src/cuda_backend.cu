@@ -1865,16 +1865,8 @@ public:
       }
     }
 
-    double mean_folded_noise = 0.0;
-    for (double extra : extra_noise_by_row) {
-      mean_folded_noise += extra;
-    }
-    if (!extra_noise_by_row.empty()) {
-      mean_folded_noise /= static_cast<double>(extra_noise_by_row.size());
-    }
     record_timings(sp.h2d_start, sp.h2d_done, sp.kernel_done, sp.d2h_done, call_start, total_start, out_start,
                    sp.use_device_channel, sp.zc_in || sp.zc_out || sp.zc_meta || sp.zc_direct_in,
-                   static_cast<std::size_t>(active_count), inputs.size(), mean_folded_noise,
                    device_state_refreshes);
   }
 
@@ -1902,9 +1894,6 @@ private:
                       std::chrono::steady_clock::time_point out_start,
                       bool used_device_channel,
                       bool zero_copy,
-                      std::size_t active_lanes,
-                      std::size_t total_lanes,
-                      double folded_noise_power,
                       std::size_t device_state_refreshes)
   {
     float h2d_ms = 0.0F;
@@ -1931,9 +1920,6 @@ private:
     last_timings_.host_prep_us = us(total_start - call_start);
     last_timings_.host_out_us = us(end - out_start);
     last_timings_.call_us = us(end - call_start);
-    last_timings_.active_lanes = active_lanes;
-    last_timings_.total_lanes = total_lanes;
-    last_timings_.folded_noise_power = folded_noise_power;
     last_timings_.device_state_refreshes = device_state_refreshes;
   }
 

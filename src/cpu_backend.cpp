@@ -605,20 +605,6 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
       rx_link.clock.slot_start_samples += count;
     }
   }
-
-  double mean_folded_noise = 0.0;
-  for (double extra : window.extra_noise_by_row) {
-    mean_folded_noise += extra;
-  }
-  if (!window.extra_noise_by_row.empty()) {
-    mean_folded_noise /= static_cast<double>(window.extra_noise_by_row.size());
-  }
-  {
-    std::lock_guard<std::mutex> lock(timings_mutex_);
-    last_timings_.active_lanes = window.active_lanes;
-    last_timings_.total_lanes = inputs.size();
-    last_timings_.folded_noise_power = mean_folded_noise;
-  }
 }
 
 std::unordered_map<std::string, BrokerLinkControl*>

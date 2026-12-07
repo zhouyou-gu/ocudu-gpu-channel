@@ -354,6 +354,8 @@ inline void complete_physical_link(PhysicalLinkRuntime& link, const std::string&
     ts.matrix_profile_active = link.live_matrix_profile_active;
     ts.nt = link.control.nt_hint;
     ts.nr = link.control.nr_hint;
+    ts.active = link.prune_active;
+    ts.gain_db = link.gain_db;
     ts.warmup_until_slot = link.warmup_until_slot;
     if (warmup_begin_unix_ns != 0) {
       ++ts.warmup_event_seq;

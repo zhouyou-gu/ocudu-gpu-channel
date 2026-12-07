@@ -1451,6 +1451,15 @@ void ControlServer::run_telemetry_loop()
         << "\"matrix_profile_active\":"
         <<   (ts.matrix_profile_active ? "true" : "false") << ","
         << "\"array\":{\"nt\":" << ts.nt << ",\"nr\":" << ts.nr << "},"
+        << "\"pruning\":{\"active\":" << (ts.active ? "true" : "false") << ",\"gain_db\":";
+      // A link with no gain at all has a gain of minus infinity in dB, which
+      // JSON cannot carry.
+      if (std::isfinite(ts.gain_db)) {
+        f << ts.gain_db;
+      } else {
+        f << "null";
+      }
+      f << "},"
         << "\"warmup_until_slot\":" << ts.warmup_until_slot << ","
         << "\"warmup_event_seq\":" << ts.warmup_event_seq << ","
         << "\"warmup_profile_seqno\":" << ts.warmup_profile_seqno << ","
