@@ -1,0 +1,7 @@
+# Channel updates for use_cases/configs/topologies/basic/topology.graph.cuda.yaml.
+# Format: <window> <JSON request>. With prune=-10 the desired links (gain -3 dB)
+# start active and the crosstalk links (gain -40 dB) start pruned.
+2 {"link_id":"ue0>ue1:crosstalk","param":"path_loss_db","value":2}
+5 {"link_id":"ue0>ue1:crosstalk","param":"path_loss_db","value":40}
+7 {"link_id":"gnb0>ue0:desired","param":"tap0_gain_db","value":-20}
+9 {"link_id":"gnb0>ue0:desired","param":"tap0_gain_db","value":-3}

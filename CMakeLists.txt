@@ -96,6 +96,12 @@ target_link_libraries(ocudu-zmq-sink PRIVATE ocudu_gpu_channel_lib)
 add_executable(ocudu-control-req apps/ocudu_control_req.cpp)
 target_link_libraries(ocudu-control-req PRIVATE ocudu_gpu_channel_lib)
 
+# Prints a fingerprint of the processor's output for one topology, so a change
+# that must not alter the output can be compared with the revision before it.
+# See scripts/remote/fingerprint.sh.
+add_executable(ocudu-channel-fingerprint apps/ocudu_channel_fingerprint.cpp)
+target_link_libraries(ocudu-channel-fingerprint PRIVATE ocudu_gpu_channel_lib)
+
 # M5.2: the multi-port test peer the mission's success criterion names. It owns
 # BOTH ports in one process -- two independent single-port peers would not be
 # one radio, which is the property the multi-port gate exists to check.

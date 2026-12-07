@@ -1,0 +1,5 @@
+# Channel updates for use_cases/configs/topologies/ocudu_native/topology.ocudu.oai-2x2.cuda.yaml.
+# Format: <window> <JSON request>. The link declares a fixed matrix, so only
+# link-scope values can change.
+2 {"link_id":"gnb0>ue0:dl_2x2","param":"path_loss_db","value":3}
+5 {"link_id":"ue0>gnb0:ul_2x2","param":"cfo_hz","value":80}

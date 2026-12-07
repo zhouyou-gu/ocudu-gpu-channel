@@ -92,6 +92,14 @@ Format: one entry per line, `Word: short description.`
 - starvation: a wait for required samples that lasts beyond the stated limit.
 - overflow: an attempt to put more data into a buffer than it has room to hold.
 - underflow: an attempt to read more data from a buffer than it holds.
+- channel state: the channel model values of every physical link at a stated time.
+- channel update: a request to change the channel state of one physical link from a stated time.
+- channel state manager: the part of the broker that holds the channel state, applies channel updates, and decides which edges are omitted from calculation.
+- active edge: an edge kept in channel calculation and superposition.
+- pruned edge: an edge omitted from channel calculation and superposition.
+- needed edge: an edge whose input samples a window's calculation reads.
+- pruned-edge lead: the number of samples by which a pruned edge's cursor is ahead of the newest sample in its ring.
+- fingerprint: a number calculated from output samples that is equal for equal outputs.
 
 ## Adjectives
 

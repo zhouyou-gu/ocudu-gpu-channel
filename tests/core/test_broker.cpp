@@ -558,6 +558,23 @@ std::vector<ocg::IqBuffer> run_parity_relay(const ocg::TopologyConfig& config)
   return records;
 }
 
+// FNV-1a hash of the first `count` samples of every recorded port, in port
+// order. The relay's output is fixed by the topology and the peers' ramps, so
+// this value stays the same across runs and across changes that must not alter
+// the relayed stream.
+std::uint64_t relay_stream_hash(const std::vector<ocg::IqBuffer>& records, std::size_t count)
+{
+  std::uint64_t hash = 1469598103934665603ULL;
+  for (const auto& record : records) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(record.data());
+    for (std::size_t i = 0; i != count * sizeof(ocg::IqSample); ++i) {
+      hash ^= bytes[i];
+      hash *= 1099511628211ULL;
+    }
+  }
+  return hash;
+}
+
 void scenario_relay_knobs_bit_identical()
 {
   const std::string path = "/tmp/ocg-test-relay-parity-" + std::to_string(::getpid()) + ".yaml";
@@ -598,6 +615,8 @@ void scenario_relay_knobs_bit_identical()
     compared += n;
   }
   std::cout << "notified/spin/polled relay parity: " << compared << " samples bit-identical across 4 ports\n";
+  std::cout << "relay stream hash=" << std::hex << relay_stream_hash(base, 23040) << std::dec
+            << " (first 23040 samples of each of 4 ports)\n";
 }
 
 // One gNB + two UEs on the CPU backend, endpoints at base_port.. base_port+5.

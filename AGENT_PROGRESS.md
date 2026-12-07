@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. Stage 0 tooling and baselines are done; library code is unchanged so far.
+
 - Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
 
 - The reviewed demo and dashboard changes are published in `44deafd` on `origin/main`. Review also fixed chart canvases being cleared by status-card rebuilds; the functional regression and existing frontend checks pass on RTX.
@@ -85,6 +87,12 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### Channel state manager — 2026-12-07
+
+- Started `feat/channel-state-manager` under a user-approved plan: one channel state manager, activation before alignment, alignment over needed edges, and review fixes. Merge requires a passing live two-cell gate; nothing is pushed.
+- Added `ocudu-channel-fingerprint`, `scripts/remote/fingerprint.sh`, `scripts/remote/cpu-ctest.sh`, a relay stream hash and a two-cell noise-floor topology. RTX 5090 baselines at `0da9653`: 135 fingerprints, CTest 15/15 on CPU and CUDA, GPU sequence passed (`validation/channel-state-manager-20261207/`).
+- Baseline runs exposed two defects, both queued for a failing test first: a `profile_swap` with a different tap count throws on a CPU fading link, and a `path_loss_db` update alters fixed-matrix output without a path-loss step.
 
 ### Pull-request integration — 2026-12-03
 
@@ -576,6 +584,8 @@ Historical ledgers:
 - [Sionna contributor at 066a702](archive/progress/AGENT_PROGRESS-ehs0-066a702.md).
 
 ## Next Resume Point
+
+Channel state manager: continue on `feat/channel-state-manager` with stage 1 (move channel state from both backends into `ChannelStateManager`, fingerprints identical to `validation/channel-state-manager-20261207/fingerprints/stage0-baseline.txt`). The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 

@@ -1,6 +1,8 @@
 # Applications
 
-The C++ entrypoints here build the broker, benchmark, control client and synthetic IQ tools through the root CMake project.
+The C++ entrypoints here build the broker, benchmark, control client, fingerprint tool and synthetic IQ tools through the root CMake project.
+
+`ocudu-channel-fingerprint` prints a fingerprint of the channel processor's output for one topology. It can replay channel updates from a file, one `<window> <JSON request>` per line; [`scripts/remote/fingerprint.sh`](../scripts/remote/fingerprint.sh) runs it over the cases in [`tests/fingerprint/`](../tests/fingerprint/).
 
 | Component | Source entrypoint | Installed command |
 |---|---|---|
