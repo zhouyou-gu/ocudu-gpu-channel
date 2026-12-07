@@ -5,6 +5,7 @@ Proposals are not shipping contracts. Buffered Sionna CIR and the original in-pr
 ```{toctree}
 :maxdepth: 1
 
+channel-state-manager
 sionna-live-channel
 cmx500-x310-srsue-feasibility
 scope-history

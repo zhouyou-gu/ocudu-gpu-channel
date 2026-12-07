@@ -1771,7 +1771,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     // subset is reported separately by event=gpu_timings above. room_us and
     // data_us are the two waits the producer can block on (output headroom and
     // a common input window); throttle_us is the real-time pacing sleep;
-    // align_us is non-zero only on the first slot.
+    // align_us is the epoch selection of the first slot and, in every slot,
+    // the opening of the channel window (due channel updates, pruning).
     for (std::size_t n = 0; n != nodes.size(); ++n) {
       const WorkerDiag& s = producer_diag[n];
       std::cout << "event=cpu_stage_timings t=" << elapsed_s << " node=" << nodes[n].id

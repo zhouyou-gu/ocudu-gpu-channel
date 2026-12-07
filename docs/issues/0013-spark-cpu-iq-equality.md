@@ -24,6 +24,8 @@ cpu_backend.cpp, sample_executor.cpp and test_cpu_parallel.cpp have identical ha
 
 The numerical or execution mechanism behind the equality failure has not been isolated. No tolerance was relaxed and the failing check remains enabled.
 
+2026-12-08: built with `-ffp-contract=off`, `test_cpu_parallel` passes on the Spark for `0da9653` and for the local branch `feat/channel-state-manager`, with equal fingerprints in all three cases. The default build therefore fails because GCC joins a multiply and an add into one operation differently in the serial and the parallel path. The expression and the first differing sample are not identified. With default flags the base revision passes in the CUDA build and fails in the CPU-only build; the branch fails in both. See the [channel state manager validation](../reports/validation/channel-state-manager-20261208.md). This finding is not posted to GitHub.
+
 ## Closure checks
 
 Identify the first differing sample and its cause, implement the correction, and pass the unchanged equality test and relevant CPU/CUDA checks on ARM and x86. Preserve deterministic channel/control behavior.

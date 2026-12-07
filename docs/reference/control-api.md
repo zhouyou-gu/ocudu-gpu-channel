@@ -12,7 +12,7 @@ For the tutorial topology, a scalar request is:
 {"type":"scalar","link_id":"gnb0>ue0:cuda_mvp","param":"cfo_hz","value":125}
 ```
 
-An illustrative success reply is `{"ok":true,"seqno":2,"applied_at_slot":10,"retimed_pending":false}`. Sequence and slot numbers depend on the running broker. The reply acknowledges that the link's pending state changed, not that IQ was processed with it: the link's node thread takes the pending state at the start of a window. `take_effect_at_slot` defaults to zero, which means the link's next window.
+An illustrative success reply is `{"ok":true,"seqno":2,"applied_at_slot":10,"retimed_pending":false}`. Sequence and slot numbers depend on the running broker. The reply acknowledges that the link's pending state changed, not that IQ was processed with it: the link's node thread takes the pending state at the start of a window. A window starts before the node waits for its samples, so an update that arrives while the node is waiting takes effect in the window after that one. `take_effect_at_slot` defaults to zero, which means the link's next window.
 
 `applied_at_slot` is the slot index of the window in which the update takes effect: `take_effect_at_slot`, or the link's next window when that is later. Single requests and batches use this one rule. The value is exact, except when the request arrives while the node thread opens a window; the update can then take effect one window earlier than reported, never later. Use matching fresh telemetry to observe that an update is in effect.
 
@@ -57,7 +57,7 @@ Three reasons this exists rather than relying on a YAML reload. **(1) Latency.*
 
 ### Architecture — two planes that meet at the snap
 
-Every physical link has one `BrokerLinkControl`. It holds the link's pending state: the scalar values, the tap profile, the correlation factor, the time of effect, and the power gain of that state. Every change goes through one function, `update_link()`, which holds the link's mutex for the whole change and raises the atomic `seqno` once. The link's node thread compares `seqno` at the start of every window, in `snap_physical_link()`. When it has not moved, that is one atomic load and nothing else. When it has moved and the time of effect is reached, the node thread takes the mutex and copies the pending state into the state in effect, so it takes all of an update or none of it.
+Every physical link has one `BrokerLinkControl`. It holds the link's pending state: the scalar values, the tap profile, the correlation factor, the time of effect, and the power gain of that state. Every change goes through one function, `update_link()`, which holds the link's mutex for the whole change and raises the atomic `seqno` once. The control blocks are held by the channel state manager, which also decides which links are active (see [Processor backends](backends.md)). The link's node thread compares `seqno` at the start of every window, when the manager's `begin_window()` calls `snap_physical_link()`; that is before the node waits for the window's samples. When it has not moved, that is one atomic load and nothing else. When it has moved and the time of effect is reached, the node thread takes the mutex and copies the pending state into the state in effect, so it takes all of an update or none of it.
 
 Control is snapped once per physical link before its antenna lanes are processed. An accepted update and a history reset are separate outcomes: `history_reset_required` governs history clearing and warmup. Coefficient-only matrix updates refresh host/device coefficients while retaining the input-sample history. The shared fractional-filter helper supports numerical comparisons; it does not imply bitwise CPU/CUDA equality. Scalar parameter and scalar `profile_swap` behavior remain unchanged.
 
@@ -77,7 +77,7 @@ The control plane is a single ZMQ REP socket bound at `tcp://*:5559` when the br
 | `batch_commit` | Flush every staged op with a single `take_effect_at_slot` shared across every edge touched (per-edge slot-index atomicity). | `id, take_effect_at_slot?` | `apply_at_slot, link_count, links[{link_id, seqno, applied_at_slot, retimed_pending, warmup_until_slot?}]` |
 | `batch_abort` | Discard the staged batch; no shadows touched, data plane unaffected. | `id` | `dropped_ops` |
 
-Batch begin/commit/abort use `id`; staged scalar/profile/matrix/correlation messages reference that value with `batch_id`. Every request type rejects a negative `take_effect_at_slot`.
+Batch begin/commit/abort use `id`; staged scalar/profile/matrix/correlation messages reference that value with `batch_id`. `take_effect_at_slot` is a window index: a whole number from 0 to 2^53. Every request type rejects any other value.
 
 A link whose leading `tdl` step fades has one fading process for each tap it was configured with. On such a link a `profile_swap` or `matrix_profile_swap` may bring at most that many taps, and tap k of the profile fades with the process of tap k. A profile with more taps is rejected. The `fading` object of a `profile_swap` is stored and changes no output.
 

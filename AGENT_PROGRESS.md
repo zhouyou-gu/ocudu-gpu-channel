@@ -4,7 +4,7 @@
 
 ## Repository State
 
-- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. Stages 0 to 4 are committed; with pruning off, processor output and the relay stream are bit-identical to `0da9653`. A node still waits for every edge.
+- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. All seven stages are committed; nothing is merged or pushed. With pruning off, the relay stream and processor output are bit-identical to `0da9653`, except after an update on a fixed-matrix link, which `6509d6d` corrects. A node still waits for every edge.
 
 - Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
 
@@ -110,7 +110,15 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 - Stage 5 (2026-12-08), committed locally: `449619c` gives the puller its port's outgoing lanes. `6509d6d` keeps each lane's own tap 0 when a fixed-matrix link takes an update; before, the link gain read -21.05 dB for -5.03 dB.
 - `66e2d41`: a tap profile with more taps than a fading link is rejected (`fading_taps_hint`); one with fewer now runs on CPU as on CUDA. Before, CPU stopped and CUDA ran extra taps without sub-ray state.
 - `e672fa1`: CPU receiver rows no longer open a channel-update window. `a6ac428`: the CUDA receiver model loads its configured values (error 1.02 before), and CUDA refuses receiver `awgn` with `snr_db`, which added no noise.
-- Each stage 5 commit passed CTest 16/16 on the RTX 5090 in the CPU and CUDA builds with the relay hash unchanged. Logs are `validation/channel-state-manager-20261207/logs/stage5-*`.
+- `e358b99`: tap updates are refused on links the CUDA backend stages on the host (`taps_updatable`); a -20 dB tap update changed no output there. `6b72828`: device tap state is rebuilt only for a tap change or a return (`taps_changed`).
+- `1fcb25d`: a pruned lane's CFO phase keeps running (difference 0.25 before, 0 after). `4c51821`: pruning is reported per node (`ChannelStateManager::window`, `event=pruning`) and per link in telemetry; the last-call counters are removed.
+- Stage 5 on the RTX 5090: CTest 16/16 in the CPU, TSan and CUDA builds, relay hash unchanged, GPU sequence passed, pruned live gate passed (9 starvations, no overflow, gap or ZMQ error).
+- Stage 5 fingerprints: 90 of 135 lines equal the baseline. The 45 changed lines are the nine update cases touched by `6509d6d`, `1fcb25d` and `6b72828`; with those three switched off all 135 are identical.
+- Stage 5 logs are `validation/channel-state-manager-20261207/logs/stage5-*`; listings are `fingerprints/stage5*.txt`.
+- Stage 5 on the Spark: the same nine fingerprint cases change (45 lines), and the relay stages pass. `cpu_parallel` fails in both builds; the base fails it only in the CPU build.
+- Spark `cpu_parallel` (#13) passes for base and branch when built with `-ffp-contract=off`, so the cause is fused multiply-add in one path. Recorded in `docs/issues/0013-spark-cpu-iq-equality.md`; not posted to GitHub.
+- `7e6fe2e`: `take_effect_at_slot` must be a whole number from 0 to 2^53; `1e30` and `2.5` were accepted before. RTX 5090: CTest 16/16 in the CPU, TSan and CUDA builds, GPU sequence passed.
+- Stage 6: current-state pages follow the new order (backends, broker loop, control API, device pipeline, configuration, profiling, testing, glossary). Added a design page and a validation report; the docs site builds and `check_site.py` reports no error.
 
 ### Pull-request integration — 2026-12-03
 
@@ -603,7 +611,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-Channel state manager: continue on `feat/channel-state-manager` with the rest of stage 5 (I6, R7, I7, I9: one commit each, failing test first), then fingerprints, TSan and the Spark check for stage 5, then stage 6 documentation. Stage 4 evidence is in `validation/channel-state-manager-20261207/logs/stage4*`. The plan's zero-starvation merge condition needs the user's ruling. Current-state docs still describe the old order until stage 6. The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
+Channel state manager: all stages of the approved plan are committed on local `feat/channel-state-manager`. Open for the user: merge and push, the plan's zero-starvation merge condition (base counts 13), posting the #13 finding, and the `nsys` failure of `perf-fanin-sweep.sh`. Evidence: `docs/reports/validation/channel-state-manager-20261208.md`. The paper repo's Section IV, Algorithm 1 and Fig. 3 still describe the old order.
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 
