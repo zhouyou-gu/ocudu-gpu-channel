@@ -107,6 +107,10 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 - `perf-fanin-sweep.sh 5` ran its bench for 23 configurations, but its `nsys` tracing step failed on every one. The cause is not investigated.
 - The live gate counts starvations with pruning off on `0da9653` too (13 in one run; 5 to 19 after stage 4). The plan's zero-starvation merge condition is not met by the base revision.
 - A base-revision run in the shared remote CUDA build directory leaves newer objects behind; clean that build before the next run of the working tree.
+- Stage 5 (2026-12-08), committed locally: `449619c` gives the puller its port's outgoing lanes. `6509d6d` keeps each lane's own tap 0 when a fixed-matrix link takes an update; before, the link gain read -21.05 dB for -5.03 dB.
+- `66e2d41`: a tap profile with more taps than a fading link is rejected (`fading_taps_hint`); one with fewer now runs on CPU as on CUDA. Before, CPU stopped and CUDA ran extra taps without sub-ray state.
+- `e672fa1`: CPU receiver rows no longer open a channel-update window. `a6ac428`: the CUDA receiver model loads its configured values (error 1.02 before), and CUDA refuses receiver `awgn` with `snr_db`, which added no noise.
+- Each stage 5 commit passed CTest 16/16 on the RTX 5090 in the CPU and CUDA builds with the relay hash unchanged. Logs are `validation/channel-state-manager-20261207/logs/stage5-*`.
 
 ### Pull-request integration — 2026-12-03
 
@@ -599,7 +603,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-Channel state manager: continue on `feat/channel-state-manager` with stage 5 (I5, I6, I7, N1, N3, R7, I8, I9, I10, R6: one commit each, failing test first), then stage 6 documentation. Stage 4 evidence is in `validation/channel-state-manager-20261207/logs/stage4*`. The plan's zero-starvation merge condition needs the user's ruling. Current-state docs still describe the old order until stage 6. The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
+Channel state manager: continue on `feat/channel-state-manager` with the rest of stage 5 (I6, R7, I7, I9: one commit each, failing test first), then fingerprints, TSan and the Spark check for stage 5, then stage 6 documentation. Stage 4 evidence is in `validation/channel-state-manager-20261207/logs/stage4*`. The plan's zero-starvation merge condition needs the user's ruling. Current-state docs still describe the old order until stage 6. The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 

@@ -237,7 +237,7 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link, const std::
         link.live_matrix_profile_active = false;
         outcome.profile_activated = true;
         outcome.history_reset_required = true;
-        profile_is_inert = !ctl.chain_has_leading_tdl;
+        profile_is_inert = !profile_can_take_effect(ctl, /*force=*/false);
       }
       if (ctl.matrix_profile_pending) {
         // A change of gains and phases only keeps the delay lines.
@@ -271,10 +271,12 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link, const std::
     }
   }
   if (profile_is_inert) {
-    // Accepted with force on a chain without a leading tdl step: the profile
+    // Accepted with force on a link where it cannot take effect: the profile
     // is stored, and no step reads it.
-    std::cout << "event=control_force_warning link_id=" << link_id
-              << " reason=\"chain has no leading tdl; profile stored but inert\"\n";
+    std::cout << "event=control_force_warning link_id=" << link_id << " reason=\""
+              << (ctl.chain_has_leading_tdl ? "link is staged on the host"
+                                            : "chain has no leading tdl")
+              << "; profile stored but inert\"\n";
     ctl.force_inert_warnings.fetch_add(1, std::memory_order_relaxed);
   }
   return outcome;

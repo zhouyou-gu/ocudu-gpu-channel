@@ -787,7 +787,7 @@ int main()
       "lanes":[{"rx_port":0,"tx_port":0,"taps":[{"delay_samples":5}]}]})";
     const auto before = ctl_b->seqno.load();
     const bool pending = ctl_b->matrix_profile_pending;
-    ctl_b->matrix_profile_supported = false;
+    ctl_b->taps_updatable = false;
     const auto reply = server.handle_message(request);
     require(contains(reply, "host staging"), "unsupported route rejected explicitly");
     require(ctl_b->seqno.load() == before && ctl_b->matrix_profile_pending == pending,
@@ -796,7 +796,7 @@ int main()
     require(contains(server.handle_message(request), "host staging"), "batch rejects unsupported route");
     server.handle_message(R"({"type":"batch_abort","batch_id":"unsupported"})");
     require(ctl_b->seqno.load() == before, "aborted batch cannot advance sequence");
-    ctl_b->matrix_profile_supported = true;
+    ctl_b->taps_updatable = true;
     require(contains(server.handle_message(request), "\"ok\":true"), "control recovers after rejected batch");
   }
 

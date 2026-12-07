@@ -1109,7 +1109,7 @@ public:
         throw std::runtime_error("CUDA device channel capacity exceeded for " + device_capacity_error);
       }
       for (const auto* lane : per_edge_lane) {
-        link_slots_.at(lane->key).model.channel->link->control.matrix_profile_supported =
+        link_slots_.at(lane->key).model.channel->link->control.taps_updatable =
             sp.use_device_channel;
       }
 

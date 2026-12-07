@@ -13,6 +13,8 @@
 #include <memory>
 #include <numbers>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -407,10 +409,30 @@ int main()
       check_unrelated_updates(nt, nr, ocg::Backend::Cuda);
       check_echoes(nt, nr, ocg::Backend::Cuda);
       Fixture mixed(nt, nr, ocg::Backend::Cuda, true);
-      require(!mixed.control->matrix_profile_supported, "mixed CUDA receiver must reject matrix control");
+      require(!mixed.control->taps_updatable, "mixed CUDA receiver must reject matrix control");
       mixed.inputs[0][0] = {1,0};
       const auto static_output = mixed.run();
       require(ocg::power(static_output[0][5]) > 0.9, "static mixed topology must still work");
+      // Host staging reads the configured taps of the leading tdl step, so no
+      // tap update can take effect on this link. Each one must be refused when
+      // it is sent. A value of the link that is not a tap stays updatable.
+      {
+        ocg::ControlServerConfig quiet;
+        quiet.logger = [](std::string_view) {};
+        quiet.warmup_cap_slots = 0;
+        ocg::ControlServer server(quiet, ocg::ControlServer::LinkMap{{"l", mixed.control}});
+        const auto refused = [&](const std::string& request) {
+          return server.handle_message(request).find("\"ok\":false") != std::string::npos;
+        };
+        require(refused(R"({"link_id":"l","param":"tap0_gain_db","value":-20})"),
+                "a tap 0 update on a host-staged link must be refused");
+        require(refused(R"({"link_id":"l","param":"los_k_db","value":3})"),
+                "a K-factor update on a host-staged link must be refused");
+        require(refused(R"({"type":"profile_swap","link_id":"l","taps":[{"delay_samples":2,"gain_db":-20}]})"),
+                "a tap profile on a host-staged link must be refused");
+        require(!refused(R"({"link_id":"l","param":"path_loss_db","value":3})"),
+                "a link value that is not a tap stays updatable on host staging");
+      }
 #endif
     }
     check_pending_activation();

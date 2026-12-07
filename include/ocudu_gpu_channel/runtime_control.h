@@ -264,8 +264,11 @@ struct BrokerLinkControl {
   // of those taps are drawn when the link is prepared, so a profile on a
   // fading link may not bring more taps.
   int                        fading_taps_hint = 0;
-  // CUDA host staging cannot apply a matrix profile.
-  bool                       matrix_profile_supported = true;
+  // Whether the taps of the leading tdl step can change at runtime. False on
+  // a CUDA node that stages its lanes on the host: that path reads the
+  // configured taps, so a tap 0 value, a K-factor, a profile or a matrix
+  // profile would change no output there.
+  bool                       taps_updatable = true;
   // The link's dimensions. A profile matrix is Nr x Nt and a correlation is
   // Nr x Nr and Nt x Nt; neither may change at runtime.
   int                        nt_hint = 1;
@@ -295,11 +298,12 @@ struct BrokerLinkControl {
 };
 
 // Whether a tap profile can take effect on the link. A profile replaces the
-// taps of the leading tdl step, so a chain without one has nothing to replace.
-// `force` stores the profile all the same; it then changes no output.
+// taps of the leading tdl step, so a chain without one has nothing to replace,
+// and neither has a link whose taps cannot change at runtime. `force` stores
+// the profile all the same; it then changes no output.
 inline bool profile_can_take_effect(const BrokerLinkControl& ctl, bool force)
 {
-  return ctl.chain_has_leading_tdl || force;
+  return (ctl.chain_has_leading_tdl && ctl.taps_updatable) || force;
 }
 
 // Whether the link has a fading process for every tap of a profile of

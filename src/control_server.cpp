@@ -522,6 +522,14 @@ std::string handle_scalar_update(
         "matrix; a tap-scope update would erase it (scalar params like path_loss_db are fine)");
   }
 
+  // The CUDA backend stages this link's lanes on the host from the configured
+  // taps, so a tap value sent here would change no output.
+  if (!it_ctl->second->taps_updatable && (param.rfind("tap0_", 0) == 0 || param == "los_k_db")) {
+    return emit_rejection(ctx,
+        "link " + link_id + " is staged on the host, which reads the configured taps; " +
+        param + " cannot take effect on it");
+  }
+
   const ParamSpec* spec = find_param_spec(param);
   if (spec == nullptr) {
     return emit_rejection(ctx, "unknown param: " + param);
@@ -862,6 +870,12 @@ std::string handle_profile_swap(
   } catch (const std::exception& e) {
     return emit_rejection(ctx, e.what());
   }
+  if (!it_ctl->second->taps_updatable && !staged.force) {
+    return emit_rejection(ctx,
+        "profile_swap: link " + link_id + " is staged on the host, which reads the "
+        "configured taps; a tap profile cannot take effect on it (send force to store it "
+        "all the same)");
+  }
   if (!profile_can_take_effect(*it_ctl->second, staged.force)) {
     return emit_rejection(ctx,
         "profile_swap: link " + link_id + " has no leading tdl step, so a tap profile "
@@ -929,7 +943,7 @@ std::string handle_matrix_profile_swap(
     return emit_rejection(ctx, "unknown link_id: " + link_id);
   }
   BrokerLinkControl& ctl = *it_ctl->second;
-  if (!ctl.matrix_profile_supported) {
+  if (!ctl.taps_updatable) {
     return emit_rejection(ctx,
         "matrix_profile_swap: dynamic matrices require the CUDA device-channel route; "
         "this link uses unsupported host staging");
