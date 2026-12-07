@@ -939,6 +939,13 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     }
   }
 
+  // The lanes that read each port's TX ring. The puller frees ring samples up
+  // to the slowest of their cursors.
+  std::vector<std::vector<std::size_t>> port_outgoing(ports.size());
+  for (std::size_t l = 0; l != links.size(); ++l) {
+    port_outgoing[links[l].src_index].push_back(l);
+  }
+
   // Resolve each destination node to the unique physical-link controls that
   // feed it. Multi-port lanes share one control block and therefore receive
   // one receiver-scoped timing update per completed superposition.
@@ -1054,12 +1061,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           std::lock_guard<std::mutex> lk(dev.ring_mutex);
           std::uint64_t min_cursor = dev.tx_ring.next_sequence();
           bool has_consumer = false;
-          bool has_outgoing = false;
-          for (const auto& link : links) {
-            if (link.src_index != d) {
-              continue;
-            }
-            has_outgoing = true;
+          const bool has_outgoing = !port_outgoing[d].empty();
+          for (const std::size_t l : port_outgoing[d]) {
+            const auto& link = links[l];
             if (!link.cursor_init.load()) {
               min_cursor = dev.tx_ring.earliest_sequence();
               continue;
