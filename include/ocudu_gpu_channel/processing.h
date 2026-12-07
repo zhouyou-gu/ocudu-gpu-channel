@@ -10,6 +10,7 @@
 
 namespace ocg {
 struct BrokerLinkControl;
+struct ChannelWindow;
 class ChannelStateManager;
 } // namespace ocg
 
@@ -81,11 +82,11 @@ class ChannelProcessor {
 public:
   virtual ~ChannelProcessor() = default;
 
-  // prepare() must be called once for the whole topology before
-  // process_superposition(). It preallocates all per-link and per-node state,
-  // so process_superposition() can then be called concurrently from different
-  // threads as long as each thread uses a distinct dst_key (one server thread
-  // per destination device, in the broker).
+  // prepare() must be called once for the whole topology before the first
+  // window. It preallocates all per-link and per-node state, so windows can
+  // then be processed concurrently from different threads as long as each
+  // thread uses a distinct dst_key (one producer thread per destination node,
+  // in the broker).
   virtual void prepare(const TopologyConfig& config) = 0;
 
   // Processes every incoming lane of destination node `dst_key` through its
@@ -104,18 +105,31 @@ public:
   //
   // Single-lane processing is just the N=1 case: pass a one-element inputs
   // list with rx_model = nullptr.
-  virtual void process_superposition(const std::string& dst_key,
-                                     const std::vector<SuperpositionInput>& inputs,
-                                     const ModelConfig* rx_model,
-                                     std::uint64_t sample_rate_hz,
-                                     std::span<std::span<IqSample>> outputs) = 0;
+  //
+  // This is one whole window for a caller that already holds the samples. It
+  // makes the four calls of a window in order: the channel state manager's
+  // begin_window and fold, then process_window, then complete_window. The
+  // broker makes the same four calls itself, because it opens the window
+  // before it has aligned the samples.
+  void process_superposition(const std::string& dst_key,
+                             const std::vector<SuperpositionInput>& inputs,
+                             const ModelConfig* rx_model,
+                             std::uint64_t sample_rate_hz,
+                             std::span<std::span<IqSample>> outputs);
 
-  // Single-row adapter for scalar destinations. This is a non-virtual
-  // convenience wrapper over the row-vector entry point above, not a second
-  // processing path: it forwards to the same virtual call with Nr = 1.
-  // Derived classes must pull it back into scope with
-  //   using ChannelProcessor::process_superposition;
-  // because overriding the virtual otherwise hides this overload.
+  // The backend's part of a window: shapes every active lane of `window`
+  // through its model, sums the lanes per RX port, and applies the receiver
+  // model with the noise that pruned lanes added. `window` is what the channel
+  // state manager's begin_window returned for `inputs`, after fold. The
+  // backend changes no channel state.
+  virtual void process_window(const std::string& dst_key,
+                              ChannelWindow& window,
+                              const std::vector<SuperpositionInput>& inputs,
+                              const ModelConfig* rx_model,
+                              std::uint64_t sample_rate_hz,
+                              std::span<std::span<IqSample>> outputs) = 0;
+
+  // Single-row adapter for scalar destinations: the same window with Nr = 1.
   void process_superposition(const std::string& dst_key,
                              const std::vector<SuperpositionInput>& inputs,
                              const ModelConfig* rx_model,

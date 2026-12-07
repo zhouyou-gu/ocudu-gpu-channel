@@ -18,11 +18,18 @@
 // of that state.
 //
 // One window of one radio node goes through three calls, in this order and on
-// the node's producer thread:
+// the node's producer thread, with the backend's processing call between the
+// last two:
 //
-//   begin_window     takes due channel updates and decides active links
-//   fold             adds one pruned lane's power to its RX port's noise
-//   complete_window  advances the clock of every link of the window
+//   begin_window     takes due channel updates and decides active links.
+//                    It needs no samples, so the broker calls it before it
+//                    aligns the node's inputs.
+//   fold             adds the power of pruned lanes to their RX ports' noise
+//   (ChannelProcessor::process_window shapes and sums the active lanes)
+//   complete_window  sizes warmup, publishes telemetry, advances the clocks
+//
+// ChannelProcessor::process_superposition makes the four calls in one, for a
+// caller that already holds the samples.
 //
 // Threading: a physical link has one destination node, so one producer thread
 // reads and writes a link's state in effect. The update thread writes only the
@@ -68,6 +75,9 @@ struct WindowLane {
 // One physical link of a window, with what begin_window decided for it.
 struct WindowLink {
   PhysicalLinkRuntime* runtime = nullptr;
+  // The key of the link's first lane in the window, which names the link in
+  // log lines.
+  const std::string* id = nullptr;
   LinkSnapOutcome outcome;
   bool active = true;
   // The link was pruned in the previous window and is active in this one. Its
@@ -116,16 +126,19 @@ public:
   // Takes due channel updates for every physical link among `inputs`, once
   // per link, copies changed link values to that link's lanes, and decides
   // which links are active by comparing each link's stored gain with the
-  // threshold. `count` is the window's sample count.
+  // threshold. Reads the lanes' keys and RX ports, not their samples. `rows`
+  // is the node's RX port count.
   ChannelWindow& begin_window(const std::string& node_key,
                               const std::vector<SuperpositionInput>& inputs,
-                              std::size_t rows, std::size_t count);
+                              std::size_t rows);
 
-  // Adds the power of pruned lane `lane` to its RX port's noise, when noise
-  // folding is on. `samples` is the lane's input for this window.
-  void fold(ChannelWindow& window, std::size_t lane, std::span<const IqSample> samples) const;
+  // Adds the power of every pruned lane to its RX port's noise, when noise
+  // folding is on. `inputs` are the inputs given to begin_window, now with
+  // each pruned lane's samples for this window.
+  void fold(ChannelWindow& window, const std::vector<SuperpositionInput>& inputs) const;
 
-  // Advances the clock of every physical link of the window by `count`.
+  // Completes every physical link of the window, whose sample count is
+  // `count`: sizes warmup, publishes telemetry and advances the link's clock.
   void complete_window(ChannelWindow& window, std::size_t count) const;
 
   // Link id to the control block of each physical link, for the control server.

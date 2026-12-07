@@ -1,4 +1,5 @@
 #include "ocudu_gpu_channel/processing.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/cpu_backend.h"
 #include "ocudu_gpu_channel/cuda_backend.h"
 #include <memory>
@@ -10,6 +11,24 @@
 // build, but contains no channel-processing code itself.
 
 namespace ocg {
+
+void ChannelProcessor::process_superposition(const std::string& dst_key,
+                                             const std::vector<SuperpositionInput>& inputs,
+                                             const ModelConfig* rx_model,
+                                             std::uint64_t sample_rate_hz,
+                                             std::span<std::span<IqSample>> outputs)
+{
+  // A call with no rows or no samples is not a window: it changes nothing.
+  if (outputs.empty() || outputs[0].empty()) {
+    return;
+  }
+  ChannelStateManager& state = channel_state();
+  ChannelWindow& window = state.begin_window(dst_key, inputs, outputs.size());
+  state.fold(window, inputs);
+  process_window(dst_key, window, inputs, rx_model, sample_rate_hz, outputs);
+  state.complete_window(window, outputs[0].size());
+}
+
 namespace {
 
 // Per-sample steps the GPU runs unconditionally, anywhere in a chain. The

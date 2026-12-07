@@ -202,13 +202,12 @@ struct LinkSnapOutcome {
 };
 
 // Opens a window for one link: takes the pending update when it is due.
-// Runs once per link per window, before any of its lanes is shaped.
+// Runs once per link per window, before any of its lanes is shaped, and before
+// the window's sample count is known.
 //
 // Called by the channel state manager, so both backends see one rule for when
 // an update takes effect.
-inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
-                                          const std::string& link_id,
-                                          std::size_t count)
+inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link, const std::string& link_id)
 {
   BrokerLinkControl& ctl = link.control;
   const std::uint64_t snap_idx = link.next_slot;
@@ -216,11 +215,7 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
   // Written before the sequence number is read: see update_link().
   ctl.next_slot.store(snap_idx + 1);
 
-  bool values_changed = false;
-  bool profile_activated = false;
-  bool matrix_profile_activated = false;
-  bool history_reset_required = false;
-  bool correlation_changed = false;
+  LinkSnapOutcome outcome;
   bool profile_is_inert = false;
   // With no update this is one atomic load. The mutex is taken only when the
   // sequence number has moved, and held while the pending state is copied, so
@@ -233,15 +228,15 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
       ctl.taken_seqno = link.live_seqno;
       link.lane_gain = ctl.shadow_lane_gain; // same size: no allocation
       link.gain_db = ctl.shadow_gain_db;
-      values_changed = true;
+      outcome.values_changed = true;
 
       if (ctl.profile_pending) {
         link.live_profile = ctl.shadow_profile;
         ctl.profile_pending = false;
         link.live_profile_active = true;
         link.live_matrix_profile_active = false;
-        profile_activated = true;
-        history_reset_required = true;
+        outcome.profile_activated = true;
+        outcome.history_reset_required = true;
         profile_is_inert = !ctl.chain_has_leading_tdl;
       }
       if (ctl.matrix_profile_pending) {
@@ -254,8 +249,8 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
         // A matrix profile replaces a single profile: one of the two is in
         // effect, never both.
         link.live_profile_active = false;
-        matrix_profile_activated = true;
-        history_reset_required = !preserve_history;
+        outcome.matrix_profile_activated = true;
+        outcome.history_reset_required = !preserve_history;
       }
       // A correlation has no warmup: it is a linear map applied to the grids
       // after they are generated, so it carries no state from window to window.
@@ -271,7 +266,7 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
           }
         }
         ctl.correlation_pending = false;
-        correlation_changed = true;
+        outcome.correlation_changed = true;
       }
     }
   }
@@ -282,16 +277,27 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
               << " reason=\"chain has no leading tdl; profile stored but inert\"\n";
     ctl.force_inert_warnings.fetch_add(1, std::memory_order_relaxed);
   }
+  return outcome;
+}
 
+// Completes the window that snap_physical_link() opened, once its sample count
+// is known: sizes the warmup that a cleared delay line needs, publishes the
+// link's telemetry, and advances the link's clock by `count`.
+//
+// `outcome` is what snap_physical_link() returned for this window.
+inline void complete_physical_link(PhysicalLinkRuntime& link, const std::string& link_id,
+                                   const LinkSnapOutcome& outcome, std::size_t count)
+{
+  const std::uint64_t snap_idx = link.next_slot - 1;
   std::uint64_t warmup_begin_unix_ns = 0;
   std::uint64_t warmup_end_unix_ns = 0;
   const auto wall_clock_unix_ns = [] {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
   };
-  if (history_reset_required) {
+  if (outcome.history_reset_required) {
     // Size the warmup window from the leading tdl's delay line. The delay
-    // lines are cleared by the caller, one per lane.
+    // lines were cleared by the backend, one per lane.
     std::size_t dl_size = static_cast<std::size_t>(
         std::max(0, link.control.dl_size_samples_hint));
     const auto include_profile_delay = [&](const ProfileShadow& profile) {
@@ -302,7 +308,7 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
                 static_cast<std::size_t>(kTdlFracFilterTaps));
       }
     };
-    if (matrix_profile_activated) {
+    if (outcome.matrix_profile_activated) {
       for (int lane = 0; lane < link.live_matrix_profile.lane_count; ++lane) {
         include_profile_delay(link.live_matrix_profile.lanes[lane]);
       }
@@ -316,7 +322,7 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
               << " warmup_slots=" << warmup_slots << '\n';
   }
 
-  // v2.2 W2: this slot closes the warmup window.
+  // This window closes the warmup.
   if (link.warmup_until_slot != 0 && snap_idx >= link.warmup_until_slot) {
     warmup_end_unix_ns = wall_clock_unix_ns();
     std::cout << "event=control_warmup_end slot=" << snap_idx
@@ -324,13 +330,10 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
     link.warmup_until_slot = 0;
   }
 
-  // v3.0 TM1: one telemetry frame per LINK per slot -- a 2x2 used to publish
-  // four frames saying the same thing.
+  // One telemetry frame per link per window.
   {
-    // Keep the broker's most recently completed receiver timing while the
-    // backend publishes this slot's control state. The broker runs directly
-    // around this call on the same producer thread, so these two writers are
-    // ordered without an extra lock.
+    // The broker writes its timing of the last completed call into the same
+    // snapshot, on this thread, so the two writers are ordered without a lock.
     TelemetrySnapshot ts = read_telemetry_snapshot(link.control);
     ts.slot = snap_idx;
     ts.live_seqno = link.live_seqno;
@@ -354,11 +357,9 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
     }
     publish_telemetry_snapshot(link.control, ts);
   }
-  return LinkSnapOutcome{.values_changed = values_changed,
-                         .profile_activated = profile_activated,
-                         .matrix_profile_activated = matrix_profile_activated,
-                         .history_reset_required = history_reset_required,
-                         .correlation_changed = correlation_changed};
+
+  // Once per link, not once per lane: the lanes of a link share one time.
+  link.clock.slot_start_samples += count;
 }
 
 } // namespace ocg

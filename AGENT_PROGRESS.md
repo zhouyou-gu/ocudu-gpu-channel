@@ -4,7 +4,7 @@
 
 ## Repository State
 
-- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. Stages 0 to 2 are committed; processor output is bit-identical to `0da9653`.
+- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. Stages 0 to 3 are committed; processor output and the relay stream are bit-identical to `0da9653`.
 
 - Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
 
@@ -96,6 +96,8 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 - Baseline runs exposed two defects, both queued for a failing test first: a `profile_swap` with a different tap count throws on a CPU fading link, and a `path_loss_db` update alters fixed-matrix output without a path-loss step.
 - Stage 2: every channel update goes through `update_link()` under a per-link mutex, which also computes the link gain. `tests/core/test_channel_update.cpp` failed 15 checks and a ThreadSanitizer race before, and passes now.
 - Stage 2 control API changes: one `applied_at_slot` rule, `retimed_pending`, `correlation_swap` in batches with a slot check, ineligible profiles rejected on arrival. RTX 5090: CTest 16/16 on CPU, ThreadSanitizer and CUDA; 135 fingerprints equal the baseline.
+- Stage 3: the broker opens the channel window before alignment, folds after the read, and backends implement only `process_window`. RTX 5090: relay hash `29fbe10544e31b0` and 135 fingerprints unchanged, CTest 16/16 three ways, GPU sequence passed.
+- Stage 3 moved warmup sizing and link telemetry to the end of the window. `perf-backend-compare.sh` shows CPU and CUDA still match on eight configurations; no sweep from before the change exists for a p99 comparison.
 
 ### Pull-request integration — 2026-12-03
 
@@ -588,7 +590,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-Channel state manager: continue on `feat/channel-state-manager` with stage 3 (the broker calls `begin_window` before alignment with all lanes still aligned; the relay stream hash must stay `29fbe10544e31b0` and fingerprints equal to `validation/channel-state-manager-20261207/fingerprints/stage0-baseline.txt`). The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
+Channel state manager: continue on `feat/channel-state-manager` with stage 4 (alignment over needed lanes in `src/broker.cpp`, new broker scenarios, then the live two-cell gate in three modes; with pruning off the relay stream hash must stay `29fbe10544e31b0`). Current-state docs still describe the old order until stage 6. The stage list is in the approved plan summarized under “Channel state manager — 2026-12-07”.
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 

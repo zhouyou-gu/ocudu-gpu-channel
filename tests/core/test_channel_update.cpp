@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <thread>
 
@@ -48,7 +47,7 @@ struct OneLink {
   }
 
   std::string send(const std::string& request) { return server.handle_message(request); }
-  ocg::LinkSnapOutcome window() { return ocg::snap_physical_link(link, "l", 8); }
+  ocg::LinkSnapOutcome window() { return ocg::snap_physical_link(link, "l"); }
 
   static ocg::ControlServerConfig config()
   {
@@ -174,10 +173,6 @@ void node_thread_sees_whole_updates()
   long split_profile = 0;
   long windows = 0;
 
-  // snap_physical_link() prints one line per profile activation.
-  std::ostringstream sink;
-  std::streambuf* const saved = std::cout.rdbuf(sink.rdbuf());
-
   std::thread node([&] {
     while (!stop.load(std::memory_order_relaxed)) {
       f.window();
@@ -209,7 +204,6 @@ void node_thread_sees_whole_updates()
   node.join();
   f.window();
   f.window();
-  std::cout.rdbuf(saved);
 
   std::cout << "node thread opened " << windows << " windows against " << kBatches
             << " batches\n";

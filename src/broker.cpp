@@ -1,4 +1,5 @@
 #include "ocudu_gpu_channel/broker.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/timing_metrics.h"
 #include "ocudu_gpu_channel/pacing.h"
 #include "ocudu_gpu_channel/ring.h"
@@ -1193,9 +1194,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       std::vector<char> row_in_ring(node.rx_ports.size(), 0);
 
       // Fixed description of this node's incoming lanes; the `samples` span is
-      // repointed at the freshly read ring data each slot. process_superposition
-      // shapes every lane through its model and accumulates it into the row its
-      // rx_port names = the node's RX signal.
+      // repointed at the freshly read ring data each window. The processor
+      // shapes every active lane through its model and accumulates it into the
+      // row its rx_port names = the node's RX signal.
       std::vector<SuperpositionInput> superposition(incoming.size());
       for (std::size_t k = 0; k != incoming.size(); ++k) {
         superposition[k].link_key = links[incoming[k]].key;
@@ -1206,6 +1207,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
 
       // Optional receiver model (thermal-noise floor) applied once per row.
       const ModelConfig* rx_model = node.rx_model;
+
+      // The channel state of this node's links: which update is in effect and
+      // which links are active. Decided per window, before the inputs are
+      // aligned, because it needs no samples.
+      ChannelStateManager& channel_state = processor_->channel_state();
 
       const std::uint64_t rate = std::max<std::uint64_t>(1, node.sample_rate_hz);
       bool epoch_set = false;
@@ -1280,6 +1286,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           }
           epoch_set = true;
         }
+        // Open the window in the channel state: due channel updates take
+        // effect here, and each incoming link is active or pruned from here to
+        // the end of the window.
+        ChannelWindow& channel_window =
+            channel_state.begin_window(node.id, superposition, node.rx_ports.size());
         const auto t_data_start = std::chrono::steady_clock::now();
         const double align_us =
             std::chrono::duration<double, std::micro>(t_data_start - t_align_start).count();
@@ -1378,6 +1389,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           superposition[k].samples =
               in_place.empty() ? std::span<const IqSample>(window.data(), window.size()) : in_place;
         }
+        // Pruned lanes are not shaped. With noise folding on, their power in
+        // this window goes into the noise of the RX port they end at.
+        channel_state.fold(channel_window, superposition);
 
         // (E) One channel call per node per slot, producing every row. On the
         // CUDA backend the per-lane shaping, the summation, and the receiver
@@ -1400,11 +1414,13 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         const auto t_process_start = std::chrono::steady_clock::now();
         const double read_us =
             std::chrono::duration<double, std::micro>(t_process_start - t_read_start).count();
-        processor_->process_superposition(node.id, superposition, rx_model, node.sample_rate_hz,
-                                          std::span<std::span<IqSample>>(rows));
+        processor_->process_window(node.id, channel_window, superposition, rx_model,
+                                   node.sample_rate_hz, std::span<std::span<IqSample>>(rows));
         const auto t_commit_start = std::chrono::steady_clock::now();
         const double process_us =
             std::chrono::duration<double, std::micro>(t_commit_start - t_process_start).count();
+        // The window's sample count is now part of every link's time.
+        channel_state.complete_window(channel_window, count);
 
         // The backend shapes and sums every incoming lane in one call, so the
         // truthful execution measurement is receiver-scoped. Publish the same

@@ -139,7 +139,7 @@ int main()
     link.live.path_loss_db = 10.0F;
     link.live.cfo_hz = 100.0F;
     link.control.shadow = link.live;
-    const auto window = [&] { return ocg::snap_physical_link(link, "link", 8).values_changed; };
+    const auto window = [&] { return ocg::snap_physical_link(link, "link").values_changed; };
 
     require(!window(), "a window with no update changes nothing");
     require(nearly(link.live.path_loss_db, 10.0F), "values untouched with no update");

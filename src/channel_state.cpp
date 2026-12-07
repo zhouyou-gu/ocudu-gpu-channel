@@ -75,7 +75,7 @@ void ChannelStateManager::register_node(const std::string& node_key)
 
 ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
                                                  const std::vector<SuperpositionInput>& inputs,
-                                                 std::size_t rows, std::size_t count)
+                                                 std::size_t rows)
 {
   auto window_it = windows_.find(node_key);
   if (window_it == windows_.end()) {
@@ -92,9 +92,21 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
   // One pass per link, at the link's first lane: a pending update takes effect
   // for every lane of the link in the same window, or for none of them.
   for (const auto& input : inputs) {
-    const auto lane_it = lanes_.find(input.link_key);
-    if (lane_it == lanes_.end() || lane_it->second.link == nullptr) {
-      throw std::runtime_error("channel state was not registered for lane: " + input.link_key);
+    if (input.rx_port < 0 || static_cast<std::size_t>(input.rx_port) >= rows) {
+      throw std::runtime_error("lane rx_port is out of range: " + input.link_key);
+    }
+    auto lane_it = lanes_.find(input.link_key);
+    if (lane_it == lanes_.end()) {
+      // Only a caller that skipped prepare() gets here, and such a caller runs
+      // on one thread. The lane is its own physical link.
+      if (input.model == nullptr) {
+        throw std::runtime_error("channel state was not registered for lane: " + input.link_key);
+      }
+      load_lane(register_lane(input.link_key, input.link_key, 0, 1),
+                populate_mutable_params_from_yaml(*input.model, /*reference_power=*/0.0,
+                                                  /*sample_rate_hz=*/0),
+                *input.model, /*rx_port=*/0);
+      lane_it = lanes_.find(input.link_key);
     }
     LaneChannelState& lane = lane_it->second;
     std::size_t li = 0;
@@ -104,7 +116,8 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
     if (li == window.links.size()) {
       WindowLink link;
       link.runtime = lane.link;
-      link.outcome = snap_physical_link(*lane.link, input.link_key, count);
+      link.id = &lane_it->first;
+      link.outcome = snap_physical_link(*lane.link, *link.id);
       window.links.push_back(link);
     }
     window.lanes.push_back(WindowLane{.state = &lane,
@@ -145,27 +158,28 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
   return window;
 }
 
-void ChannelStateManager::fold(ChannelWindow& window, std::size_t lane_index,
-                               std::span<const IqSample> samples) const
+void ChannelStateManager::fold(ChannelWindow& window,
+                               const std::vector<SuperpositionInput>& inputs) const
 {
   if (!folding()) {
     return;
   }
-  const WindowLane& lane = window.lanes[lane_index];
-  if (lane.active) {
-    return;
+  for (std::size_t k = 0; k != window.lanes.size(); ++k) {
+    const WindowLane& lane = window.lanes[k];
+    if (lane.active) {
+      continue;
+    }
+    const double tx_power = estimate_tx_power_subsampled(inputs[k].samples);
+    const double lane_gain =
+        lane.state->link->lane_gain[static_cast<std::size_t>(lane.state->lane_index)];
+    window.extra_noise_by_row[static_cast<std::size_t>(lane.rx_port)] += tx_power * lane_gain;
   }
-  const double tx_power = estimate_tx_power_subsampled(samples);
-  const double lane_gain =
-      lane.state->link->lane_gain[static_cast<std::size_t>(lane.state->lane_index)];
-  window.extra_noise_by_row[static_cast<std::size_t>(lane.rx_port)] += tx_power * lane_gain;
 }
 
 void ChannelStateManager::complete_window(ChannelWindow& window, std::size_t count) const
 {
-  // Once per link, not once per lane: the lanes of a link share one time.
   for (auto& link : window.links) {
-    link.runtime->clock.slot_start_samples += count;
+    complete_physical_link(*link.runtime, *link.id, link.outcome, count);
   }
 }
 

@@ -334,19 +334,19 @@ void check_pending_activation()
       }
     });
     for (int slot = 0; slot < 2; ++slot) {
-      require(!ocg::snap_physical_link(*link, "scheduled", 8).values_changed,
+      require(!ocg::snap_physical_link(*link, "scheduled").values_changed,
               "scheduled profile must wait for its eligible call");
       require(matrix ? ctl.matrix_profile_pending : ctl.profile_pending,
               "deferred profile must remain pending");
     }
-    const auto activation = ocg::snap_physical_link(*link, "scheduled", 8);
+    const auto activation = ocg::snap_physical_link(*link, "scheduled");
     require(activation.history_reset_required &&
                 (matrix ? activation.matrix_profile_activated : activation.profile_activated),
             "first eligible profile activation must reset");
     require(!ctl.profile_pending && !ctl.matrix_profile_pending,
             "activation must consume its pending profile");
     ocg::update_link(ctl, 0, [](ocg::LinkUpdate& update) { update.values.path_loss_db = 6; });
-    const auto scalar = ocg::snap_physical_link(*link, "scheduled", 8);
+    const auto scalar = ocg::snap_physical_link(*link, "scheduled");
     require(scalar.values_changed && !scalar.profile_activated &&
                 !scalar.matrix_profile_activated && !scalar.history_reset_required,
             "scalar version change must not reactivate either profile type");
@@ -370,7 +370,7 @@ void check_settings()
     const auto apply = [&] {
       ocg::update_link(link->control, 0,
                        [&](ocg::LinkUpdate& update) { update.set_matrix_profile(matrix); });
-      ocg::snap_physical_link(*link, "test", 8);
+      ocg::complete_physical_link(*link, "test", ocg::snap_physical_link(*link, "test"), 8);
     };
     apply();
     mutate(matrix);

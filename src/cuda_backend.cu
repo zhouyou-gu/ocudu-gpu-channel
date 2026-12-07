@@ -723,10 +723,6 @@ public:
     check(cudaSetDevice(device_), "cudaSetDevice");
   }
 
-  // Keep the base class's single-row convenience overload visible; overriding
-  // the row-vector virtual below would otherwise hide it.
-  using ChannelProcessor::process_superposition;
-
   ~CudaChannelProcessor() override
   {
     for (auto& [_, sp] : superpose_states_) {
@@ -1221,11 +1217,12 @@ public:
     }
   }
 
-  void process_superposition(const std::string& dst_key,
-                             const std::vector<SuperpositionInput>& inputs,
-                             const ModelConfig* rx_model,
-                             std::uint64_t sample_rate_hz,
-                             std::span<std::span<IqSample>> outputs) override
+  void process_window(const std::string& dst_key,
+                      ChannelWindow& window,
+                      const std::vector<SuperpositionInput>& inputs,
+                      const ModelConfig* rx_model,
+                      std::uint64_t sample_rate_hz,
+                      std::span<std::span<IqSample>> outputs) override
   {
     const auto call_start = std::chrono::steady_clock::now();
     if (outputs.empty()) {
@@ -1302,7 +1299,6 @@ public:
     const std::size_t sample_bytes = count * sizeof(IqSample);
     const std::size_t prep_threads = prep_executor_ ? prep_executor_->thread_count() : 1;
 
-    // Validate the inputs before the channel state manager looks at the window.
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       const auto& edge = inputs[k];
       if (edge.model == nullptr || edge.samples.size() != count) {
@@ -1317,11 +1313,9 @@ public:
       }
     }
 
-    // Channel state for this window: due channel updates are applied once per
-    // physical link, before packing sources, so pruned sources are never
-    // copied. Each link is active or pruned for all of its lanes.
-    ChannelWindow& window = channel_state_.begin_window(dst_key, inputs, sp.rows, count);
-
+    // `window` holds what the channel state manager decided before this call:
+    // each link is active or pruned for all of its lanes, so pruned sources
+    // are never copied.
     if (pruning) {
       for (const auto& link : window.links) {
         if (link.active_changed) {
@@ -1651,18 +1645,8 @@ public:
       }
     }
 
-    // Pruned lanes add their power to the noise of the RX port they end at.
-    for (std::size_t k = 0; k != inputs.size(); ++k) {
-      if (!window.lanes[k].active) {
-        channel_state_.fold(window, k, inputs[k].samples);
-      }
-    }
+    // The noise that pruned lanes add to the RX port they end at.
     const std::vector<double>& extra_noise_by_row = window.extra_noise_by_row;
-
-    // Every lane's time for this window has been read above. Advance each
-    // link's clock once per window, pruned links included, so a link that
-    // returns stays on the shared time origin.
-    channel_state_.complete_window(window, count);
 
     // Build the receiver model (applied once to the sum).
     int rx_steps = 0;

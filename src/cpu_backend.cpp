@@ -448,11 +448,12 @@ void CpuChannelProcessor::apply_chain_to_link(LinkState& state,
   std::copy(current.begin(), current.end(), output.begin());
 }
 
-void CpuChannelProcessor::process_superposition(const std::string& dst_key,
-                                                const std::vector<SuperpositionInput>& inputs,
-                                                const ModelConfig* rx_model,
-                                                std::uint64_t sample_rate_hz,
-                                                std::span<std::span<IqSample>> outputs)
+void CpuChannelProcessor::process_window(const std::string& dst_key,
+                                         ChannelWindow& window,
+                                         const std::vector<SuperpositionInput>& inputs,
+                                         const ModelConfig* rx_model,
+                                         std::uint64_t sample_rate_hz,
+                                         std::span<std::span<IqSample>> outputs)
 {
   // Reference superposition: shape each incoming lane through its own model,
   // then sum it into the output row its `rx_port` names. The CUDA backend
@@ -480,9 +481,9 @@ void CpuChannelProcessor::process_superposition(const std::string& dst_key,
   }
   const std::span<IqSample> shaped(scratch.data(), count);
 
-  // Every lane needs its signal-path state before the channel state manager
-  // looks at the window. prepare() created them all for the broker; a caller
-  // that skipped prepare() gets them here, each lane as its own physical link.
+  // Every lane needs its signal-path state. prepare() created them all for the
+  // broker; a caller that skipped prepare() gets them here, each lane as its
+  // own physical link, which is how the channel state manager registered it.
   thread_local std::vector<LinkState*> lane_states;
   lane_states.clear();
   for (const auto& lane : inputs) {
@@ -492,10 +493,6 @@ void CpuChannelProcessor::process_superposition(const std::string& dst_key,
     lane_states.push_back(&ensure_link_state(lane.link_key, *lane.model, count,
                                              LaneIdentity{.physical_link_key = lane.link_key}));
   }
-
-  // Channel state for this window: due channel updates are applied once per
-  // physical link, and each link is active or pruned for all of its lanes.
-  ChannelWindow& window = channel_state_.begin_window(dst_key, inputs, outputs.size(), count);
 
   // What a link's update means for this backend's signal-path state, applied
   // to EVERY lane of the link in this window. The delay lines are per lane,
@@ -556,14 +553,8 @@ void CpuChannelProcessor::process_superposition(const std::string& dst_key,
     if (lane.samples.size() != count) {
       throw std::runtime_error("CPU superposition input is malformed");
     }
-    if (lane.rx_port < 0 ||
-        static_cast<std::size_t>(lane.rx_port) >= outputs.size()) {
-      throw std::runtime_error("CPU superposition lane rx_port is out of range: " +
-                               lane.link_key);
-    }
     if (!window.lanes[k].active) {
-      channel_state_.fold(window, k, lane.samples);
-      continue;
+      continue; // pruned: its power is already in the row's noise
     }
     apply_chain_to_link(*lane_states[k], *lane.model, lane.samples, shaped, sample_rate_hz);
     const std::span<IqSample> row = outputs[static_cast<std::size_t>(lane.rx_port)];
@@ -585,18 +576,16 @@ void CpuChannelProcessor::process_superposition(const std::string& dst_key,
                                               /*receiver_row=*/true);
       PhysicalLinkRuntime& rx_link = *rx_state.channel->link;
       rx_link.fading.begin_slot();
-      if (snap_physical_link(rx_link, key, count).values_changed) {
+      const LinkSnapOutcome rx_outcome = snap_physical_link(rx_link, key);
+      if (rx_outcome.values_changed) {
         rx_state.channel->live = rx_link.live;
       }
       refresh_lane_grids(rx_state, *rx_model, count, sample_rate_hz);
       apply_chain_to_link(rx_state, *rx_model, summed, row, sample_rate_hz,
                           window.extra_noise_by_row[static_cast<std::size_t>(r)]);
-      rx_link.clock.slot_start_samples += count;
+      complete_physical_link(rx_link, key, rx_outcome, count);
     }
   }
-  // The window is complete: every lane of a link has now been shaped against
-  // the same time origin, so each link's clock moves on by exactly one window.
-  channel_state_.complete_window(window, count);
 
   double mean_folded_noise = 0.0;
   for (double extra : window.extra_noise_by_row) {

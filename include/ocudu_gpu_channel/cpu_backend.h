@@ -30,15 +30,12 @@ class CpuChannelProcessor final : public ChannelProcessor {
 public:
   void prepare(const TopologyConfig& config) override;
 
-  // Keep the base class's single-row convenience overload visible; overriding
-  // the row-vector virtual below would otherwise hide it.
-  using ChannelProcessor::process_superposition;
-
-  void process_superposition(const std::string& dst_key,
-                             const std::vector<SuperpositionInput>& inputs,
-                             const ModelConfig* rx_model,
-                             std::uint64_t sample_rate_hz,
-                             std::span<std::span<IqSample>> outputs) override;
+  void process_window(const std::string& dst_key,
+                      ChannelWindow& window,
+                      const std::vector<SuperpositionInput>& inputs,
+                      const ModelConfig* rx_model,
+                      std::uint64_t sample_rate_hz,
+                      std::span<std::span<IqSample>> outputs) override;
 
   ProcessorTimings last_timings() const override
   {
@@ -132,7 +129,7 @@ private:
   static void prepare_tdl_step(StepState& state, const ModelStep& step,
                                std::uint64_t fading_seed);
 
-  // Internal helper used by process_superposition() to shape one lane's or
+  // Internal helper used by process_window() to shape one lane's or
   // one receiver row's input through its model chain into the provided output
   // span. It reads the state's time and values and does not advance the clock.
   void apply_chain_to_link(LinkState& state,
