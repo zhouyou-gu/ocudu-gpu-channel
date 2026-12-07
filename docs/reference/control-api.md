@@ -12,7 +12,11 @@ For the tutorial topology, a scalar request is:
 {"type":"scalar","link_id":"gnb0>ue0:cuda_mvp","param":"cfo_hz","value":125}
 ```
 
-An illustrative success reply is `{"ok":true,"seqno":2,"applied_at_slot":10}`. Sequence and slot numbers depend on the running broker. This acknowledges the shadow update, not completed IQ processing: the data plane snaps it at a serve boundary. `take_effect_at_slot` defaults to zero (as soon as the consumer reaches it). The ACK's slot is an estimate and can differ from actual application by a slot. Use matching fresh telemetry to observe application.
+An illustrative success reply is `{"ok":true,"seqno":2,"applied_at_slot":10,"retimed_pending":false}`. Sequence and slot numbers depend on the running broker. The reply acknowledges that the link's pending state changed, not that IQ was processed with it: the link's node thread takes the pending state at the start of a window. `take_effect_at_slot` defaults to zero, which means the link's next window.
+
+`applied_at_slot` is the slot index of the window in which the update takes effect: `take_effect_at_slot`, or the link's next window when that is later. Single requests and batches use this one rule. The value is exact, except when the request arrives while the node thread opens a window; the update can then take effect one window earlier than reported, never later. Use matching fresh telemetry to observe that an update is in effect.
+
+A link has one time of effect. A request that arrives while an earlier update on the same link is still waiting moves the earlier update: both take effect at the newer request's time. The reply then carries `"retimed_pending":true`, and the `event=stop` line counts such requests in `control_updates_retimed`.
 
 An unknown message type returns, for example, `{"ok":false,"error":"unknown message type: invalid"}`. Malformed JSON, unknown links/parameters, invalid ranges and unsupported prepared paths return `ok:false` with an error string and emit `control_error`. Do not retry a rejected shape as a different mechanism without changing the requested configuration explicitly.
 
@@ -22,9 +26,9 @@ All scalar values must be finite. `path_loss_db` accepts [-200,50] dB, `awgn_snr
 
 ## Batches
 
-Send `{"type":"batch_begin","id":"scene-1"}`, then scalar/profile/matrix requests with `"batch_id":"scene-1"`. Staged updates acknowledge `{"ok":true,"staged":true}` and have not reached live state. Commit with `{"type":"batch_commit","id":"scene-1","take_effect_at_slot":100}`; the response reports `apply_at_slot` and `link_count`. The commit slot overrides individual staged slots. Abort with `{"type":"batch_abort","id":"scene-1"}` to discard staged operations and receive `dropped_ops`.
+Send `{"type":"batch_begin","id":"scene-1"}`, then scalar/profile/matrix/correlation requests with `"batch_id":"scene-1"`. Staged updates acknowledge `{"ok":true,"staged":true}` and have not reached live state. Commit with `{"type":"batch_commit","id":"scene-1","take_effect_at_slot":100}`; the response reports the requested `apply_at_slot`, the number of links in `link_count`, and one entry per link with `seqno`, `applied_at_slot` and `retimed_pending` (plus `warmup_until_slot` when the batch replaced that link's tap profile). The commit slot overrides individual staged slots. Abort with `{"type":"batch_abort","id":"scene-1"}` to discard staged operations and receive `dropped_ops`.
 
-Atomicity is per-edge slot-index application, not simultaneous wall-clock execution across radios or broker processes. `correlation_swap` does not participate in batch staging. A rejected request does not implicitly abort other valid operations already staged; abort explicitly when abandoning the intended scene update.
+All staged operations of one physical link are applied as one update: the link's sequence number rises once, and the link's node thread takes all of them in one window or none. Across links, atomicity is application at the same slot index, not simultaneous wall-clock execution across radios or broker processes; set a `take_effect_at_slot` that every link has not reached yet. A rejected request does not implicitly abort other valid operations already staged; abort explicitly when abandoning the intended scene update.
 
 (matrix-history)=
 ## Matrix profiles and history
@@ -53,7 +57,7 @@ Three reasons this exists rather than relying on a YAML reload. **(1) Latency.*
 
 ### Architecture — two planes that meet at the snap
 
-Every edge gets a `BrokerLinkControl` on the broker side: a `shadow` POD that the control thread writes, a `live` POD that the data plane reads, and a per-edge atomic `seqno` that publishes one to the other. The invariant is **single‑writer‑per‑link**: only the `ControlServer` thread (one per broker process) writes `shadow`; only the per-destination server thread reads it via `snap_mutable_params()` at the very top of every serve. `seqno` is bumped by the writer with release semantics and acquire-loaded by the reader; the snap on a steady-state slot is one acquire-load + early-return.
+Every physical link has one `BrokerLinkControl`. It holds the link's pending state: the scalar values, the tap profile, the correlation factor, the time of effect, and the power gain of that state. Every change goes through one function, `update_link()`, which holds the link's mutex for the whole change and raises the atomic `seqno` once. The link's node thread compares `seqno` at the start of every window, in `snap_physical_link()`. When it has not moved, that is one atomic load and nothing else. When it has moved and the time of effect is reached, the node thread takes the mutex and copies the pending state into the state in effect, so it takes all of an update or none of it.
 
 Control is snapped once per physical link before its antenna lanes are processed. An accepted update and a history reset are separate outcomes: `history_reset_required` governs history clearing and warmup. Coefficient-only matrix updates refresh host/device coefficients while retaining the input-sample history. The shared fractional-filter helper supports numerical comparisons; it does not imply bitwise CPU/CUDA equality. Scalar parameter and scalar `profile_swap` behavior remain unchanged.
 
@@ -65,15 +69,15 @@ The control plane is a single ZMQ REP socket bound at `tcp://*:5559` when the br
 
 | Message type | Purpose | Key REQ fields | Key REP fields |
 |----|----|----|----|
-| `scalar` | Mutate one of seven runtime params on one edge (v1). | `link_id, param, value, take_effect_at_slot?, batch_id?` | `applied_at_slot` |
-| `profile_swap` | Replace the entire per-edge tap layout at runtime — up to `kDeviceMaxTaps = 32` taps plus an optional fading sub-config (v2.0). | `link_id, taps[], fading?, take_effect_at_slot?, batch_id?, force?` | `applied_at_slot, warmup_until_slot` |
-| `matrix_profile_swap` | Replace all antenna-pair tap profiles on a prepared physical link. | `link_id, nt, nr, lanes[{rx_port, tx_port, taps[]}], take_effect_at_slot?, batch_id?` | `applied_at_slot, warmup_until_slot, seqno` |
-| `correlation_swap` | Update spatial correlation on an eligible prepared link. | `link_id, kind, rx?, tx?, take_effect_at_slot?` | `seqno` |
-| `batch_begin` | Open a caller-keyed staging slot; subsequent `scalar`, `profile_swap` or `matrix_profile_swap` REQs carrying the matching `batch_id` stage instead of apply (v2.3). | `id` | `batch_id` |
-| `batch_commit` | Flush every staged op with a single `take_effect_at_slot` shared across every edge touched (per-edge slot-index atomicity). | `id, take_effect_at_slot?` | `apply_at_slot, link_count` |
+| `scalar` | Mutate one of seven runtime params on one edge (v1). | `link_id, param, value, take_effect_at_slot?, batch_id?` | `seqno, applied_at_slot, retimed_pending` |
+| `profile_swap` | Replace the entire per-edge tap layout at runtime — up to `kDeviceMaxTaps = 32` taps plus an optional fading sub-config (v2.0). | `link_id, taps[], fading?, take_effect_at_slot?, batch_id?, force?` | `seqno, applied_at_slot, retimed_pending, warmup_until_slot` |
+| `matrix_profile_swap` | Replace all antenna-pair tap profiles on a prepared physical link. | `link_id, nt, nr, lanes[{rx_port, tx_port, taps[]}], take_effect_at_slot?, batch_id?, force?` | `seqno, applied_at_slot, retimed_pending, warmup_until_slot` |
+| `correlation_swap` | Update spatial correlation on an eligible prepared link. | `link_id, kind, rx?, tx?, take_effect_at_slot?, batch_id?` | `seqno, applied_at_slot, retimed_pending` |
+| `batch_begin` | Open a caller-keyed staging slot; subsequent `scalar`, `profile_swap`, `matrix_profile_swap` or `correlation_swap` REQs carrying the matching `batch_id` stage instead of apply (v2.3). | `id` | `batch_id` |
+| `batch_commit` | Flush every staged op with a single `take_effect_at_slot` shared across every edge touched (per-edge slot-index atomicity). | `id, take_effect_at_slot?` | `apply_at_slot, link_count, links[{link_id, seqno, applied_at_slot, retimed_pending, warmup_until_slot?}]` |
 | `batch_abort` | Discard the staged batch; no shadows touched, data plane unaffected. | `id` | `dropped_ops` |
 
-`correlation_swap` is a direct update; it does not participate in batch staging. Batch begin/commit/abort use `id`; staged scalar/profile/matrix messages reference that value with `batch_id`.
+Batch begin/commit/abort use `id`; staged scalar/profile/matrix/correlation messages reference that value with `batch_id`. Every request type rejects a negative `take_effect_at_slot`.
 
 Seven runtime-mutable scalar params (v1): `path_loss_db`, `awgn_snr_db`, `cfo_hz`, `tap0_delay_samples` (float — fractional supported), `tap0_gain_db`, `tap0_phase_rad`, and `los_k_db`. Validation failures (unknown link, unknown param, out-of-range value, malformed JSON) reply with the typed error and emit `event=control_error`; the data plane is unaffected.
 
@@ -101,7 +105,7 @@ Control ACKs estimate application/warmup timing. The dashboard uses observed bac
 
 ### The force flag — visibility on inert chains
 
-A `profile_swap` is rejected by default on edges whose chain doesn't start with `tdl` — the new profile would have nowhere to land. `force: true` in the REQ overrides this: the snap stores and activates the profile, but the per-sample chain has no Tdl branch to read it, so kernel output is unchanged. The broker emits `event=control_force_warning link_id=L reason="chain has no leading tdl; profile stored but inert"` and bumps a per-edge `force_inert_warnings` counter visible in `event=stop`.
+A `profile_swap` or `matrix_profile_swap` is rejected, when the request arrives, on a link whose chain doesn't start with `tdl` — the new profile would have nowhere to land. `force: true` in the REQ overrides this: the node thread stores and activates the profile, but the per-sample chain has no Tdl branch to read it, so kernel output is unchanged. The broker emits `event=control_force_warning link_id=L reason="chain has no leading tdl; profile stored but inert"` and bumps a per-edge `force_inert_warnings` counter visible in `event=stop`.
 
 This is **Option C** from the v3 plan: explicit visibility without attempting either a silent dispatch-flip (Option B, rejected — surprising to the caller) or runtime chain synthesis (Option A, deferred until a real use case materialises). The data plane stays predictable; the warning is the broker's way of saying "this REQ succeeded but nobody is reading the result."
 

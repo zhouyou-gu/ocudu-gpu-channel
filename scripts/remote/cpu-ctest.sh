@@ -61,12 +61,21 @@ if [[ "${mode}" == tsan ]]; then
   build="${builds_root}/ocudu-gpu-channel/cpu-tsan"
   build_type=RelWithDebInfo
   flags="-fsanitize=thread"
-  # Any reported race fails the test that produced it.
-  export TSAN_OPTIONS="halt_on_error=1 exitcode=66 second_deadlock_stack=1"
+  mkdir -p "${build}"
+  # libzmq is not built with the sanitizer, so the sanitizer cannot follow the
+  # lock-free queue between a caller thread and libzmq's I/O thread and reports
+  # it. Reports whose stack is inside libzmq are left out; nothing else is.
+  printf 'race:libzmq.so\ncalled_from_lib:libzmq.so\n' > "${build}/tsan-suppressions.txt"
+  # Any other reported race fails the test that produced it.
+  export TSAN_OPTIONS="halt_on_error=1 exitcode=66 second_deadlock_stack=1 suppressions=${build}/tsan-suppressions.txt"
+  # ThreadSanitizer needs a fixed memory layout. With address randomisation on,
+  # it stops at start with "unexpected memory mapping" on this kernel.
+  run=(setarch "$(uname -m)" -R)
 else
   build="${builds_root}/ocudu-gpu-channel/cpu-release"
   build_type=Release
   flags=""
+  run=()
 fi
 mkdir -p "${build}"
 
@@ -82,9 +91,10 @@ cmake --build "${build}" -j"$(nproc)" >/tmp/cpu-ctest-build.log 2>&1 \
 echo "    build OK"
 
 echo "== unit tests =="
-ctest --test-dir "${build}" -V "$@" >/tmp/cpu-ctest.log 2>&1 \
-  || { grep -E "\*\*\*Failed|FAILED|WARNING: ThreadSanitizer|SUMMARY: ThreadSanitizer|Timeout" -B30 /tmp/cpu-ctest.log | tail -120; fail "ctest"; }
+"${run[@]}" ctest --test-dir "${build}" -V "$@" >/tmp/cpu-ctest.log 2>&1 \
+  || { grep -E "\*\*\*Failed|FAILED|FATAL: ThreadSanitizer|WARNING: ThreadSanitizer|SUMMARY: ThreadSanitizer|Timeout" -B30 /tmp/cpu-ctest.log | tail -120; fail "ctest"; }
 grep -E "tests passed" /tmp/cpu-ctest.log | sed 's/^/    /'
+grep -E "ThreadSanitizer: Matched [0-9]+ suppressions" /tmp/cpu-ctest.log | sort | uniq -c | sed 's/^/    /'
 # The broker test prints a hash of the relayed stream; a change that must not
 # alter the relay is checked against the value from the revision before it.
 grep -oE "relay stream hash=[0-9a-f]+" /tmp/cpu-ctest.log | sed 's/^/    /'

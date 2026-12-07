@@ -509,8 +509,8 @@ void test_dynamic_hysteresis_and_reactivation()
         {.link_key = "gnb1>ue0:dyn_if",  .model = &cfg.models.at("dyn_if"),  .samples = s1},
     };
     auto set_pl = [&](float pl_db) {
-      ctl->shadow.path_loss_db = pl_db;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::update_link(*ctl, 0,
+                       [&](ocg::LinkUpdate& update) { update.values.path_loss_db = pl_db; });
     };
     auto step = [&]() {
       std::vector<ocg::IqSample> out(kCount);
@@ -551,10 +551,10 @@ void test_dynamic_hysteresis_and_reactivation()
 
     // Slot 5: profile_swap to strong 0 dB tap (still path_loss 65 -> -65 dB) then +15 dB tap -> -50 dB active.
     {
-      ctl->shadow_profile.n_taps = 1;
-      ctl->shadow_profile.taps[0] = {.delay_samples = 2.0, .gain_db = 15.0, .phase_rad = 0.2};
-      ctl->profile_pending = true;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::ProfileShadow profile;
+      profile.n_taps = 1;
+      profile.taps[0] = {.delay_samples = 2.0, .gain_db = 15.0, .phase_rad = 0.2};
+      ocg::update_link(*ctl, 0, [&](ocg::LinkUpdate& update) { update.set_profile(profile); });
     }
     auto [o5, t5] = step();
     require(t5.active_lanes == 2, "slot 5: profile_swap raises total gain to -50 dB and re-activates");

@@ -21,7 +21,7 @@ The GPU sequence, CPU tests, fingerprint listing, performance sweeps and selecte
 | Script | Purpose |
 |---|---|
 | `build-and-bench-cuda-mvp.sh` | Build the CUDA release, run the MVP benchmark, print latency summary. |
-| `cpu-ctest.sh` | Build the library without CUDA and run its unit tests; `--tsan` builds and runs them under ThreadSanitizer. Prints the relay stream hash of the broker test. |
+| `cpu-ctest.sh` | Build the library without CUDA and run its unit tests; `--tsan` builds and runs them under ThreadSanitizer, with address randomisation off and with reports inside libzmq left out. Prints the relay stream hash of the broker test. |
 | `fingerprint.sh` | Print output fingerprints of the channel processor for the CPU and CUDA backends, with pruning, hysteresis, noise folding and replayed channel updates. Compare the listing before and after a change that must not alter the output. |
 | `gpu-test-sequence.sh` | **The locked-in 9-step GPU validation.** Build → ctest → clean relay → AWGN relay → 3-node graph → 2-cell multi-gNB → TDL-A profile → 2x2 correlated MIMO → live control-plane swap. Must pass before any broker/CUDA change ships. |
 

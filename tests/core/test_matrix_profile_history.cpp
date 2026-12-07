@@ -96,10 +96,14 @@ struct Fixture {
 
   void apply()
   {
-    control->shadow_matrix_profile = matrix;
-    control->matrix_profile_pending = true;
-    control->profile_pending = false;
-    control->seqno.fetch_add(1, std::memory_order_release);
+    ocg::update_link(*control, 0,
+                     [&](ocg::LinkUpdate& update) { update.set_matrix_profile(matrix); });
+  }
+
+  void apply_single(const ocg::ProfileShadow& profile)
+  {
+    ocg::update_link(*control, 0,
+                     [&](ocg::LinkUpdate& update) { update.set_profile(profile); });
   }
 
   void clear_inputs()
@@ -125,9 +129,7 @@ std::vector<ocg::IqBuffer> delayed_output(int nt, int nr, double delay, ocg::Bac
   for (int k = 0; k < f.matrix.lane_count; ++k)
     f.matrix.lanes[k].taps[0].delay_samples = delay;
   if (scalar) {
-    f.control->shadow_profile = f.matrix.lanes[0];
-    f.control->profile_pending = true;
-    f.control->seqno.fetch_add(1, std::memory_order_release);
+    f.apply_single(f.matrix.lanes[0]);
   } else {
     f.apply();
   }
@@ -245,11 +247,8 @@ void check_echoes(int nt, int nr, ocg::Backend backend)
   f.apply(); f.run();
   require(f.telemetry().warmup_event_seq == 3, "tap-count change must start warmup");
   // The existing scalar profile_swap still resets, including when resent.
-  f.control->matrix_profile_pending = false;
-  f.control->shadow_profile = f.matrix.lanes[0];
   for (int i = 0; i < 2; ++i) {
-    f.control->profile_pending = true;
-    f.control->seqno.fetch_add(1, std::memory_order_release);
+    f.apply_single(f.matrix.lanes[0]);
     f.run();
     require(f.telemetry().warmup_event_seq == std::uint64_t(4 + i),
             "scalar profile swap must retain reset behavior");
@@ -318,17 +317,22 @@ void check_pending_activation()
 {
   for (bool matrix : {false, true}) {
     auto link = std::make_unique<ocg::PhysicalLinkRuntime>();
-    link->chain_has_leading_tdl = true;
     auto& ctl = link->control;
-    ctl.shadow_profile.n_taps = 1;
-    ctl.shadow_profile.taps[0].delay_samples = 5;
-    ctl.shadow_matrix_profile.nt = ctl.shadow_matrix_profile.nr = 1;
-    ctl.shadow_matrix_profile.lane_count = 1;
-    ctl.shadow_matrix_profile.lanes[0] = ctl.shadow_profile;
-    ctl.profile_pending = !matrix;
-    ctl.matrix_profile_pending = matrix;
-    ctl.take_effect_at_slot = 2;
-    ctl.seqno.fetch_add(1, std::memory_order_release);
+    ctl.chain_has_leading_tdl = true;
+    ocg::ProfileShadow single;
+    single.n_taps = 1;
+    single.taps[0].delay_samples = 5;
+    ocg::MatrixProfileShadow full;
+    full.nt = full.nr = 1;
+    full.lane_count = 1;
+    full.lanes[0] = single;
+    ocg::update_link(ctl, /*take_effect_at_slot=*/2, [&](ocg::LinkUpdate& update) {
+      if (matrix) {
+        update.set_matrix_profile(full);
+      } else {
+        update.set_profile(single);
+      }
+    });
     for (int slot = 0; slot < 2; ++slot) {
       require(!ocg::snap_physical_link(*link, "scheduled", 8).values_changed,
               "scheduled profile must wait for its eligible call");
@@ -341,8 +345,7 @@ void check_pending_activation()
             "first eligible profile activation must reset");
     require(!ctl.profile_pending && !ctl.matrix_profile_pending,
             "activation must consume its pending profile");
-    ctl.shadow.path_loss_db = 6;
-    ctl.seqno.fetch_add(1, std::memory_order_release);
+    ocg::update_link(ctl, 0, [](ocg::LinkUpdate& update) { update.values.path_loss_db = 6; });
     const auto scalar = ocg::snap_physical_link(*link, "scheduled", 8);
     require(scalar.values_changed && !scalar.profile_activated &&
                 !scalar.matrix_profile_activated && !scalar.history_reset_required,
@@ -358,19 +361,20 @@ void check_settings()
 {
   const auto check = [](auto mutate) {
     auto link = std::make_unique<ocg::PhysicalLinkRuntime>();
-    link->chain_has_leading_tdl = true;
-    link->control.matrix_profile_pending = true;
-    auto& matrix = link->control.shadow_matrix_profile;
+    link->control.chain_has_leading_tdl = true;
+    ocg::MatrixProfileShadow matrix;
     matrix.nt = matrix.nr = matrix.lane_count = 1;
     matrix.lanes[0].n_taps = 2;
     matrix.lanes[0].taps[0].delay_samples = 5.0;
     matrix.lanes[0].taps[1].delay_samples = 7.0;
-    link->control.seqno.fetch_add(1);
-    ocg::snap_physical_link(*link, "test", 8);
+    const auto apply = [&] {
+      ocg::update_link(link->control, 0,
+                       [&](ocg::LinkUpdate& update) { update.set_matrix_profile(matrix); });
+      ocg::snap_physical_link(*link, "test", 8);
+    };
+    apply();
     mutate(matrix);
-    link->control.matrix_profile_pending = true;
-    link->control.seqno.fetch_add(1);
-    ocg::snap_physical_link(*link, "test", 8);
+    apply();
     require(ocg::read_telemetry_snapshot(link->control).warmup_event_seq == 2,
             "non-coefficient setting changes must reset");
   };

@@ -1,6 +1,6 @@
 #pragma once
-// State owned by a physical link: its absolute time (M2.3), its lanes' fading
-// grids (M3.3), and its runtime-control block (M4.2).
+// State owned by a physical link: its absolute time, its lanes' fading grids,
+// and its control block.
 //
 // Both are here for the same reason. A physical link's lanes are realisations
 // of ONE channel: they share a time origin, and from M3 they also share a
@@ -36,7 +36,9 @@
 #include <complex>
 #include <iostream>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace ocg {
@@ -145,149 +147,151 @@ private:
   std::vector<std::complex<float>> scratch;
 };
 
-// Everything one physical link owns, in one place (M4.2).
+// Everything one physical link owns, in one place.
 //
-// The control block used to sit on each LANE. A 2x2 link therefore had four of
-// them, four slot counters, and four independent snap points -- so "every lane
-// of a link takes the swap in the same slot" was something a caller could
-// arrange by sending four matching REQs, not something the code guaranteed.
-// Swapping H while half the lanes have taken the swap produces a slot that is
-// two channel matrices mixed together and neither of them.
-//
-// One block per link makes the skew unrepresentable instead of unlikely, which
-// is the move M0 made for cursors, M2 for seeds and time, and M3 for the
-// stochastic generator. The snap runs once per link per slot, before any lane
-// of that link is shaped; lanes only read `live`.
+// The link has one control block, one slot counter and one point per window
+// at which a pending update takes effect. Every lane of the link therefore
+// takes an update in the same window: a window in which half the lanes read
+// the new channel matrix would be two matrices mixed together.
 struct PhysicalLinkRuntime {
   PhysicalLinkClock clock;
   PhysicalLinkFading fading;
 
-  // Runtime-mutable state. `live` is what the chain reads; `control.shadow` is
-  // what the ZMQ control thread writes; the snap moves one to the other at a
-  // slot boundary when the seqno has advanced.
+  // `control` holds the pending state, which the update thread writes. `live`
+  // is what the chain reads. snap_physical_link() copies one to the other at
+  // the start of a window, when the sequence number has moved.
   BrokerLinkControl control;
   MutableParams live;
   std::uint32_t live_seqno = 0;
-  // The link's slot index -- ONE definition of "which slot is this", which is
-  // what take_effect_at_slot needs to mean the same thing for every lane.
+  // The slot index of the next window: one definition of "which window is
+  // this" for every lane, which is what take_effect_at_slot refers to.
   std::uint64_t next_slot = 0;
 
-  // v2.0-F3 profile swap, now per link: a tap layout belongs to the channel,
-  // and the channel is the link.
+  // The tap profile in effect. A tap layout belongs to the channel, and the
+  // channel is the link.
   ProfileShadow live_profile;
   bool live_profile_active = false;
   MatrixProfileShadow live_matrix_profile;
   bool live_matrix_profile_active = false;
-  bool chain_has_leading_tdl = false;
-  // v2.2 warmup window. The cross-slot ring it refers to is per LANE, so the
-  // zero-fill has to sweep every lane of the link -- see the caller.
+  // Warmup window after a profile cleared the delay lines. The delay lines
+  // are per lane, so the caller clears every lane of the link.
   std::uint64_t warmup_until_slot = 0;
 
-  // Interference pruning state, evaluated per physical link at prepare() and
-  // whenever live parameters or profiles change.
+  // Power gain of the state in effect: one linear gain per lane index, and
+  // the link's gain in dB. Set when the lanes are registered, then copied
+  // from the pending state with every update that takes effect.
+  std::vector<double> lane_gain;
+  double gain_db = 0.0;
+
+  // Interference pruning: whether the link is active. Decided in the link's
+  // first window and again in every window in which an update takes effect.
   bool prune_initialized = false;
   bool prune_active = true;
-  double last_effective_gain_db = 0.0;
 };
 
-// What a slot-boundary snap decided, for the caller to apply to every lane of
-// the link: the values are per lane and so are the cross-slot rings, but the
-// decision is the link's, and applying it to all lanes in one pass is what
-// makes "the same slot for every lane" a fact rather than an arrangement.
+// What changed for a link at the start of a window, for the caller to apply to
+// every lane of the link.
 struct LinkSnapOutcome {
   bool values_changed = false;
   bool profile_activated = false;
   bool matrix_profile_activated = false;
   bool history_reset_required = false;
-  // M4.4: the link's mixing matrix was replaced this slot, so a backend that
-  // keeps a device-side copy has to upload it before the slot's kernels run.
+  // The link's mixing matrix was replaced, so a backend that keeps a device
+  // copy has to upload it before the window's kernels run.
   bool correlation_changed = false;
 };
 
-// Moves a pending control update into the link's `live` at a slot boundary.
-// Runs ONCE per link per slot, before any of its lanes is shaped.
+// Opens a window for one link: takes the pending update when it is due.
+// Runs once per link per window, before any of its lanes is shaped.
 //
 // Called by the channel state manager, so both backends see one rule for when
-// an update takes effect: two copies of it would eventually disagree about
-// which slot that is -- on a control plane whose whole promise is deterministic
-// timing.
+// an update takes effect.
 inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link,
                                           const std::string& link_id,
                                           std::size_t count)
 {
-  // No-op when the seqno has not advanced (one relaxed load and an early
-  // return). The slot counter is the link's, so take_effect_at_slot names the
-  // same slot for every lane.
+  BrokerLinkControl& ctl = link.control;
   const std::uint64_t snap_idx = link.next_slot;
-  const bool values_changed =
-      snap_mutable_params(link.live, link.live_seqno, link.control, snap_idx);
   link.next_slot = snap_idx + 1;
+  // Written before the sequence number is read: see update_link().
+  ctl.next_slot.store(snap_idx + 1);
 
+  bool values_changed = false;
   bool profile_activated = false;
   bool matrix_profile_activated = false;
   bool history_reset_required = false;
+  bool correlation_changed = false;
+  bool profile_is_inert = false;
+  // With no update this is one atomic load. The mutex is taken only when the
+  // sequence number has moved, and held while the pending state is copied, so
+  // the copy holds all of an update or none of it.
+  if (ctl.seqno.load() != link.live_seqno) {
+    const std::lock_guard<std::mutex> lock(ctl.mutex);
+    if (ctl.take_effect_at_slot <= snap_idx) {
+      link.live = ctl.shadow;
+      link.live_seqno = ctl.seqno.load();
+      ctl.taken_seqno = link.live_seqno;
+      link.lane_gain = ctl.shadow_lane_gain; // same size: no allocation
+      link.gain_db = ctl.shadow_gain_db;
+      values_changed = true;
+
+      if (ctl.profile_pending) {
+        link.live_profile = ctl.shadow_profile;
+        ctl.profile_pending = false;
+        link.live_profile_active = true;
+        link.live_matrix_profile_active = false;
+        profile_activated = true;
+        history_reset_required = true;
+        profile_is_inert = !ctl.chain_has_leading_tdl;
+      }
+      if (ctl.matrix_profile_pending) {
+        // A change of gains and phases only keeps the delay lines.
+        const bool preserve_history = link.live_matrix_profile_active &&
+            matrix_history_compatible(link.live_matrix_profile, ctl.shadow_matrix_profile);
+        link.live_matrix_profile = ctl.shadow_matrix_profile;
+        ctl.matrix_profile_pending = false;
+        link.live_matrix_profile_active = true;
+        // A matrix profile replaces a single profile: one of the two is in
+        // effect, never both.
+        link.live_profile_active = false;
+        matrix_profile_activated = true;
+        history_reset_required = !preserve_history;
+      }
+      // A correlation has no warmup: it is a linear map applied to the grids
+      // after they are generated, so it carries no state from window to window.
+      if (ctl.correlation_pending) {
+        const auto& staged = ctl.shadow_correlation;
+        if (staged.lanes <= 0) {
+          link.fading.mixing.clear(); // back to iid
+        } else {
+          const auto n = static_cast<std::size_t>(staged.lanes);
+          link.fading.mixing.assign(n * n, std::complex<float>{0.0F, 0.0F});
+          for (std::size_t k = 0; k != n * n; ++k) {
+            link.fading.mixing[k] = std::complex<float>(staged.mixing_re[k], staged.mixing_im[k]);
+          }
+        }
+        ctl.correlation_pending = false;
+        correlation_changed = true;
+      }
+    }
+  }
+  if (profile_is_inert) {
+    // Accepted with force on a chain without a leading tdl step: the profile
+    // is stored, and no step reads it.
+    std::cout << "event=control_force_warning link_id=" << link_id
+              << " reason=\"chain has no leading tdl; profile stored but inert\"\n";
+    ctl.force_inert_warnings.fetch_add(1, std::memory_order_relaxed);
+  }
+
   std::uint64_t warmup_begin_unix_ns = 0;
   std::uint64_t warmup_end_unix_ns = 0;
   const auto wall_clock_unix_ns = [] {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
   };
-  if (values_changed && link.control.profile_pending) {
-    if (link.chain_has_leading_tdl || link.control.shadow_profile.force) {
-      if (snap_profile_from_shadow(link.live_profile, link.control)) {
-        link.live_profile_active = true;
-        link.live_matrix_profile_active = false;
-        profile_activated = true;
-        history_reset_required = true; // Preserve scalar profile_swap semantics.
-        // v3.1: force on a chain with no leading tdl stores the profile, but
-        // the per-sample chain never reaches a Tdl branch. Say so.
-        if (!link.chain_has_leading_tdl) {
-          std::cout << "event=control_force_warning link_id=" << link_id
-                    << " reason=\"chain has no leading tdl; profile stored but inert\"\n";
-          link.control.force_inert_warnings.fetch_add(1, std::memory_order_relaxed);
-        }
-      }
-    }
-  }
-  if (values_changed && link.control.matrix_profile_pending) {
-    if (link.chain_has_leading_tdl || link.control.shadow_matrix_profile.lanes[0].force) {
-      const bool preserve_history = link.live_matrix_profile_active &&
-          matrix_history_compatible(link.live_matrix_profile,
-                                    link.control.shadow_matrix_profile);
-      if (snap_matrix_profile_from_shadow(link.live_matrix_profile, link.control)) {
-        link.live_matrix_profile_active = true;
-        // A full matrix supersedes a prior scalar profile. Keeping both active
-        // would make lane selection depend on backend implementation details.
-        link.live_profile_active = false;
-        matrix_profile_activated = true;
-        history_reset_required = !preserve_history;
-      }
-    }
-  }
-
-  // M4.4: swap the mixing factor in. No warmup: correlation is a linear map
-  // applied to the grids after they are generated, so it carries no cross-slot
-  // state -- unlike a tap layout, whose delay line has to be cleared. Treating
-  // the two the same would put a needless warmup window on every R change.
-  bool correlation_changed = false;
-  if (values_changed && link.control.correlation_pending) {
-    const auto& staged = link.control.shadow_correlation;
-    if (staged.lanes <= 0) {
-      link.fading.mixing.clear(); // back to iid
-    } else {
-      const auto n = static_cast<std::size_t>(staged.lanes);
-      link.fading.mixing.assign(n * n, std::complex<float>{0.0F, 0.0F});
-      for (std::size_t k = 0; k != n * n; ++k) {
-        link.fading.mixing[k] = std::complex<float>(staged.mixing_re[k], staged.mixing_im[k]);
-      }
-    }
-    link.control.correlation_pending = false;
-    correlation_changed = true;
-  }
-
   if (history_reset_required) {
-    // v2.2 W1: size the warmup window from the leading tdl's ring length. The
-    // rings are zeroed by the caller, one per lane.
+    // Size the warmup window from the leading tdl's delay line. The delay
+    // lines are cleared by the caller, one per lane.
     std::size_t dl_size = static_cast<std::size_t>(
         std::max(0, link.control.dl_size_samples_hint));
     const auto include_profile_delay = [&](const ProfileShadow& profile) {

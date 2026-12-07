@@ -102,25 +102,23 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
     }
     // The values the chain reads start from the configuration. They come from
     // the lane's OWN model: a fixed_mimo lane runs a clone whose taps carry
-    // that lane's matrix coefficient. The first lane of a link also loads the
-    // link's values and its pending values, so the first window finds no update.
-    ChannelStateManager::load_lane_values(
+    // that lane's matrix coefficient.
+    ChannelStateManager::load_lane(
         *state.channel,
-        populate_mutable_params_from_yaml(model, /*reference_power=*/0.0, /*sample_rate_hz=*/0));
+        populate_mutable_params_from_yaml(model, /*reference_power=*/0.0, /*sample_rate_hz=*/0),
+        model, identity.rx_port);
 
     PhysicalLinkRuntime& link = *state.channel->link;
-    // v2.0-F3: cache the eligibility flag — a profile_swap is only
-    // honoured when the chain starts with a tdl step (or when force=true
-    // on the swap REQ). Done at prepare so the per-slot snap doesn't
-    // re-walk the chain.
-    link.chain_has_leading_tdl =
+    // A tap profile can take effect only on a chain that starts with a tdl
+    // step. The control server checks a request against this.
+    link.control.chain_has_leading_tdl =
         !model.chain.empty() && model.chain.front().type == ModelStepType::Tdl;
 
     // v2.2 follow-on: write per-link hints for the control plane's
     // warmup-cap check. dl_size_samples_hint is the leading tdl
     // step's delay_line size (0 if no leading tdl); slot_count_hint
     // is the per-slot sample count this link receives.
-    if (link.chain_has_leading_tdl && !state.steps.empty()) {
+    if (link.control.chain_has_leading_tdl && !state.steps.empty()) {
       link.control.dl_size_samples_hint =
           static_cast<int>(state.steps.front().delay_line.size());
     }

@@ -1,29 +1,23 @@
 #pragma once
-// Runtime-mutable channel parameters — host-side shadow buffer and
-// snap-at-slot-boundary helper.
+// Channel updates of one physical link: the pending state that the update
+// thread writes, the single entry that writes it, and what the node thread
+// reads without a lock.
 //
-// v1 (landed): per-link scalar shadow + atomic seqno + snap helper. See
-//   docs/history/designs/runtime-mutable-channel.md.
-// v2 (in-progress): adds ProfileShadow (multi-tap), take_effect_at_slot
-//   deterministic timing, and per-link current_slot counter. See
-//   docs/history/designs/runtime-mutable-channel-v2.md.
+// Two threads meet in BrokerLinkControl:
 //
-// Concurrency model (unchanged across v1 → v2):
-//   - The ZMQ control plane runs on a dedicated thread.
-//     It is the *only* writer to each link's BrokerLinkControl shadow
-//     fields (scalars, profile, take_effect_at_slot).
-//   - Each per-link server thread is the only reader; it observes a snap
-//     point at the start of every serve, copies shadow → live if seqno
-//     advanced (and the take_effect_at_slot gate has elapsed), and treats
-//     `live` as the canonical params for that slot.
-//   - Pairing: the control thread writes shadow then bumps seqno with
-//     memory_order_release; the server thread loads seqno with
-//     memory_order_acquire and only then reads shadow. This ordering
-//     guarantees the server observes a fully-written shadow whenever it
-//     observes the seqno bump.
+//   - The update thread (the control server, or a test) changes the link's
+//     pending state. Every change goes through update_link().
+//   - The link's node thread takes the pending state at the start of a window,
+//     in snap_physical_link() (physical_link.h).
 //
-// When no control plane is wired, snap is a single relaxed load +
-// branch-not-taken. Cost is negligible.
+// One mutex per link guards the pending state. update_link() holds it for the
+// whole change, so the node thread takes all of an update or none of it. The
+// node thread first compares one atomic sequence number and locks only when
+// that number has moved, so a window with no update costs one atomic load.
+//
+// The pending state is complete: it describes what the link is once the update
+// takes effect, including the link's power gain. The update thread computes
+// that gain, so the node thread only copies it.
 
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/device_channel.h"
@@ -31,6 +25,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <mutex>
+#include <vector>
 
 namespace ocg {
 
@@ -113,10 +110,9 @@ struct TelemetrySnapshot {
   std::uint64_t fragmented_nominal_slot_count    = 0;
 };
 
-// v2 ProfileShadow — the multi-tap payload a `profile_swap` REQ writes.
-// Stored max-sized (kDeviceMaxTaps) so the shadow → live copy is a single
-// POD memcpy, no heap allocation in the hot path. Only the first
-// `n_taps` entries of `taps[]` are meaningful; the rest are zero-padded.
+// The taps a `profile_swap` request sends. Stored at the maximum size
+// (kDeviceMaxTaps), so the node thread copies it without allocating. Only the
+// first `n_taps` entries of `taps[]` are read.
 struct ProfileShadow {
   int        n_taps = 0;
   TapSpec    taps[kDeviceMaxTaps]{};
@@ -124,12 +120,8 @@ struct ProfileShadow {
   float      fading_f_d_max_hz = 0.0F;
   int        fading_spectrum = 0;            // 0=Jakes (only one implemented)
   float      fading_grid_us = 100.0F;
-  // v2.0-F3 eligibility override. When false (default), the snap path
-  // refuses to apply a profile to a link whose chain does not start with
-  // a tdl step (the new taps would have nothing to flow through). force
-  // = true accepts the profile + snaps it; on a non-tdl-leading chain
-  // the snapped profile is stored but kernel output is unchanged until
-  // a YAML reload re-establishes the dispatch.
+  // Accept the profile on a link whose chain has no leading tdl step. The
+  // profile is then stored and changes no output (profile_can_take_effect).
   bool       force = false;
 };
 
@@ -137,8 +129,7 @@ struct ProfileShadow {
 // canonical row-major topology order: lane = rx_port * nt + tx_port. The
 // dimensions are fixed when the topology is prepared; a runtime request may
 // replace every lane profile, but may never resize the link or omit a lane.
-// This is deliberately a bounded POD shadow so the control thread can publish
-// it with the same release/acquire seqno contract as scalar profile_swap.
+// It has a fixed size, so the node thread copies it without allocating.
 struct MatrixProfileShadow {
   int           nt = 0;
   int           nr = 0;
@@ -170,188 +161,185 @@ inline bool matrix_history_compatible(const MatrixProfileShadow& before,
   return true;
 }
 
-// One BrokerLinkControl per emulator link. The shadow buffer is initialised
-// in prepare() to mirror the per-link YAML state; the seqno starts at 0 so
-// the first server-thread snap on the first slot is a no-op (live already
-// matches shadow, both already match YAML).
-// M4.4: a staged spatial-correlation swap.
+
+// A staged spatial correlation.
 //
-// It holds the FACTOR, not the correlation matrix. The LDL^H runs on the
-// control thread while it is validating the REQ -- the same routine
-// validate_config uses, so load time and runtime cannot come to disagree about
-// which matrices are acceptable -- and the serve path only ever copies. That is
-// the promise M3 made when it put the factorisation in prepare(): never on the
-// hot path.
+// It holds the factor L with L L^H = R, not the correlation matrix R. The
+// factorisation runs on the update thread while the request is validated, with
+// the routine that validate_config uses, so the node thread only copies.
 struct CorrelationShadow {
   int lanes = 0;  // 0 means "no correlation": the link goes back to iid
   float mixing_re[kMaxCorrelatedLanes * kMaxCorrelatedLanes] = {};
   float mixing_im[kMaxCorrelatedLanes * kMaxCorrelatedLanes] = {};
 };
 
+// Which taps the leading tdl step of a link reads.
+enum class LinkTaps {
+  Configured,     // the taps of the model, with tap 0 from the scalar values
+  Profile,        // one profile for every lane (profile_swap)
+  MatrixProfile,  // one profile per lane (matrix_profile_swap)
+};
+
+// The part of one lane's model chain that sets the lane's power gain. Copied
+// from the model when the lane is registered, so the update thread can compute
+// the gain of a pending state without reading the model.
+struct LaneGainModel {
+  struct Step {
+    ModelStepType type = ModelStepType::Gain;
+    double gain_db = 0.0;             // Gain step
+    std::vector<double> tap_gain_db;  // Tdl step: the configured tap gains
+  };
+  bool present = false;  // the link has a lane at this lane index
+  int rx_port = 0;
+  std::vector<Step> steps;  // the Tdl, Gain and PathLoss steps, in chain order
+};
+
 struct BrokerLinkControl {
-  // v1 scalar shadow (unchanged accessor surface for back-compat).
+  // ---- Pending state. Guarded by `mutex`. Written only by update_link(); the
+  // node thread copies it in snap_physical_link().
+  std::mutex                 mutex;
+
+  // The scalar values every lane of the link reads.
   MutableParams              shadow;
-
-  // v2 profile-swap shadow. `profile_pending` is set by the control
-  // thread when shadow_profile holds a new profile to apply; cleared by
-  // the snap path after copying it to live storage. The active profile is
-  // retained separately by PhysicalLinkRuntime.
+  // The taps the leading tdl step reads, and the profile for each kind.
+  LinkTaps                   shadow_taps = LinkTaps::Configured;
   ProfileShadow              shadow_profile;
-  bool                       profile_pending = false;
-
-  // Full Nr x Nt profile replacement used by externally generated channel
-  // matrices such as Sionna RT. Unlike profile_swap, each lane has its own
-  // taps. It snaps once at the physical-link boundary, so a slot can never
-  // observe a mixture of old and new channel-matrix rows.
   MatrixProfileShadow        shadow_matrix_profile;
-  bool                       matrix_profile_pending = false;
-  // Immutable after prepare; CUDA host staging cannot apply dynamic matrices.
-  bool                       matrix_profile_supported = true;
-
-  // M4.4 correlation-swap shadow, gated by the same seqno and slot rules as
-  // the scalar and profile shadows.
   CorrelationShadow          shadow_correlation;
+
+  // What changed since the node thread last took the pending state. A profile
+  // that is replaced clears the lanes' delay lines, so the node thread has to
+  // know that a profile arrived, not only which profile is current.
+  bool                       profile_pending = false;
+  bool                       matrix_profile_pending = false;
   bool                       correlation_pending = false;
 
-  // Set at prepare() so the control thread can check a swap's dimensions
-  // without reaching into the topology: a correlation is Nr x Nr and Nt x Nt,
-  // and neither may change at runtime.
-  int                        nt_hint = 1;
-  int                        nr_hint = 1;
-  // Whether the link's model declares a fixed_mimo matrix. A fixed matrix is
-  // folded into each lane's TAP weights at load time, so a tap-scope runtime
-  // update -- addressed at the link, as everything is since M4.2 -- would write
-  // one value over every lane and erase the matrix. Rejected rather than
-  // silently destructive.
-  bool                       fixed_mimo_declared = false;
-  // Whether the link's model declared a spatial_correlation block at load.
-  // Declaring it -- even as `kind: iid` -- is the opt-in that makes the link
-  // runtime-correlatable; a link that never declared one keeps the untouched
-  // pre-M3 path, and a swap REQ against it is rejected rather than silently
-  // enabling machinery its topology never asked for.
-  bool                       correlation_declared = false;
-
-  // v2 deterministic-timing knob. 0 = "apply at next slot boundary"
-  // (v1 semantics, preserved when omitted from the REQ).
+  // The pending state takes effect in the first window whose slot index is not
+  // below this. 0 means the next window. A link has one such time: an update
+  // that arrives while an earlier one waits moves the earlier one.
   std::uint64_t              take_effect_at_slot = 0;
 
-  // v2 per-link slot counter, written by the snap path before each gate
-  // check; read by the control thread to know whether scheduled-in-past
-  // updates apply now.
-  std::atomic<std::uint64_t> current_slot{0};
+  // Power gain of the pending state: one linear gain per lane index, and the
+  // link's gain in dB (interference_pruning.h). `lane_gain_models` is written
+  // when a lane is registered.
+  std::vector<LaneGainModel> lane_gain_models;
+  std::vector<double>        shadow_lane_gain;
+  double                     shadow_gain_db = 0.0;
 
-  std::atomic<std::uint32_t> seqno{0};        // bumped after every shadow write
+  // The sequence number the node thread last took.
+  std::uint32_t              taken_seqno = 0;
 
-  // v3.0 telemetry snapshot — written by the backend snap path each
-  // slot; read by the optional telemetry-publisher thread. Seqlock
-  // ordering: writer pre-bumps to an odd value, writes the POD, post-
-  // bumps to the next even value. Readers do (load, copy, load) and
-  // retry if either pre-load was odd or pre != post.
+  // ---- Read and written without the mutex.
+
+  // Raised by update_link() after every change. The node thread compares it
+  // with the number it last took.
+  std::atomic<std::uint32_t> seqno{0};
+
+  // Slot index of the next window the link opens. Written by the node thread
+  // at the start of each window, read by update_link() for its reply.
+  std::atomic<std::uint64_t> next_slot{0};
+
+  // Telemetry snapshot, written by the node thread each window and read by the
+  // telemetry publisher thread through the seqlock below.
   TelemetrySnapshot          telemetry;
   std::atomic<std::uint64_t> telemetry_write_seq{0};
 
-  // v3.1: per-link count of force-inert warnings. Bumped by the
-  // backend snap path whenever a profile_swap with force=true is
-  // observed on a chain that does NOT start with a tdl step. The
-  // profile is still stored in shadow_profile + snapped to live, but
-  // the kernel never reads the new taps because the per-edge tdl
-  // routing isn't there — force=true is the "I know what I'm doing"
-  // escape hatch and v3.1's job is to make the inertness visible.
-  // ControlServer::stats() aggregates by summing across link_map.
+  // Count of profiles that took effect on a link whose chain has no leading
+  // tdl step (accepted only with force). Such a profile is stored and changes
+  // no output. ControlServer::stats() sums the counters of all links.
   std::atomic<std::uint64_t> force_inert_warnings{0};
 
-  // v2.2 follow-on: hints the backend writes at prepare() so the
-  // ControlServer can compute a prospective warmup window at REQ
-  // time and reject overlong swaps. Both fields are 0 on a link
-  // whose chain has no leading tdl (warmup never fires for those).
+  // ---- Fixed when the link is prepared. The update thread checks requests
+  // against these without reading the topology.
+
+  // Whether the link's chain starts with a tdl step. A tap profile needs one.
+  bool                       chain_has_leading_tdl = false;
+  // CUDA host staging cannot apply a matrix profile.
+  bool                       matrix_profile_supported = true;
+  // The link's dimensions. A profile matrix is Nr x Nt and a correlation is
+  // Nr x Nr and Nt x Nt; neither may change at runtime.
+  int                        nt_hint = 1;
+  int                        nr_hint = 1;
+  // Whether the link's model declares a fixed_mimo matrix. A fixed matrix is
+  // folded into each lane's tap weights at load time, so a tap update, which
+  // addresses the link, would write one value over every lane and erase it.
+  bool                       fixed_mimo_declared = false;
+  // Whether the link's model declares a spatial_correlation block. Declaring
+  // it, even as `kind: iid`, is what allows a correlation update at runtime.
+  bool                       correlation_declared = false;
+  // Length of the leading tdl step's delay line in samples, and the sample
+  // count of one window. The control server sizes a profile's warmup from
+  // them. Both are 0 on a link without a leading tdl step.
   int dl_size_samples_hint = 0;
   int slot_count_hint      = 0;
 
   BrokerLinkControl() = default;
 
-  // Non-copyable / non-movable: BrokerLinkControl is pinned by reference
-  // for the life of the broker. std::atomic is non-copyable; we also do not
-  // want callers to accidentally lose the seqno relationship by moving.
+  // Pinned for the life of the processor: the control server and the node
+  // thread both hold its address.
   BrokerLinkControl(const BrokerLinkControl&) = delete;
   BrokerLinkControl(BrokerLinkControl&&) = delete;
   BrokerLinkControl& operator=(const BrokerLinkControl&) = delete;
   BrokerLinkControl& operator=(BrokerLinkControl&&) = delete;
 };
 
-// Snap the per-link mutable params from shadow into live, if the control
-// thread has bumped seqno since the last snap. Called once per slot per link
-// from each backend's hot path, immediately before the chain executes (CPU)
-// or build_steps generates the per-slot GpuStep array (CUDA).
-//
-// `slot_idx` (v2.1+) is the link's current slot index, written into
-// ctl.current_slot so the control thread can know how far the link has
-// progressed (used by REP "applied_at_slot" replies). It also gates the
-// snap: when ctl.take_effect_at_slot > slot_idx, the snap is deferred
-// (live_seqno is NOT bumped) and the next slot retries. take_effect_at_
-// slot == 0 means "apply ASAP" — preserves v1 semantics for callers that
-// pass the default.
-//
-// Returns true if `live` was updated this call (caller may want to log it
-// or trigger downstream recomputation of derived fields, e.g. tap-0 fields
-// once tap-0 mutability lands in a follow-on commit, or profile refresh
-// once v2 lands).
-inline bool snap_mutable_params(MutableParams& live,
-                                std::uint32_t& live_seqno,
-                                BrokerLinkControl& ctl,
-                                std::uint64_t slot_idx = 0)
+// Whether a tap profile can take effect on the link. A profile replaces the
+// taps of the leading tdl step, so a chain without one has nothing to replace.
+// `force` stores the profile all the same; it then changes no output.
+inline bool profile_can_take_effect(const BrokerLinkControl& ctl, bool force)
 {
-  // Update the per-link slot counter unconditionally so the control
-  // thread can read it for scheduled-in-past detection / REP enrichment.
-  ctl.current_slot.store(slot_idx, std::memory_order_relaxed);
-
-  // Acquire-load pairs with the control thread's release-store on bump.
-  const std::uint32_t observed = ctl.seqno.load(std::memory_order_acquire);
-  if (observed == live_seqno) {
-    return false;
-  }
-  // v2.1 take_effect_at_slot gate. Deferred snaps leave live_seqno alone
-  // so subsequent slots will re-check until the gate opens.
-  if (ctl.take_effect_at_slot > slot_idx) {
-    return false;
-  }
-  live = ctl.shadow;
-  live_seqno = observed;
-  return true;
+  return ctl.chain_has_leading_tdl || force;
 }
 
-// v2.0-F3: snap the pending profile shadow into the caller's live profile
-// storage. Caller is responsible for: (a) deciding whether to call this
-// (typically when snap_mutable_params returned true AND ctl.profile_pending
-// is set), and (b) the eligibility check (chain has leading tdl OR
-// ctl.shadow_profile.force is true). Eligibility check is outside this
-// helper because the chain shape lives on the backend's per-link state,
-// not on BrokerLinkControl.
+struct LinkUpdateResult {
+  std::uint32_t seqno = 0;
+  // Slot index of the window in which the update takes effect. Exact, except
+  // when the request arrives while the node thread opens a window: the update
+  // can then take effect one window earlier than reported, never later.
+  std::uint64_t applied_at_slot = 0;
+  // An earlier update was still waiting, and this one moved its time of effect.
+  bool retimed_pending = false;
+};
+
+class LinkUpdate;
+
+// The single entry for every change to a link's pending state.
 //
-// Consume the pending replacement once. The live profile remains active, but
-// later scalar or correlation updates must not reactivate it and reset history.
-inline bool snap_profile_from_shadow(ProfileShadow& live_profile,
-                                     BrokerLinkControl& ctl)
-{
-  if (!ctl.profile_pending) return false;
-  live_profile = ctl.shadow_profile;
-  ctl.profile_pending = false;
-  return true;
-}
+// Under the link's mutex it runs `change`, computes the power gain of the new
+// pending state, sets the time of effect and raises the sequence number once.
+// Several changes made by one `change` therefore take effect in one window.
+LinkUpdateResult update_link(BrokerLinkControl& ctl, std::uint64_t take_effect_at_slot,
+                             const std::function<void(LinkUpdate&)>& change);
 
-inline bool snap_matrix_profile_from_shadow(MatrixProfileShadow& live_profile,
-                                            BrokerLinkControl& ctl)
-{
-  if (!ctl.matrix_profile_pending) return false;
-  live_profile = ctl.shadow_matrix_profile;
-  ctl.matrix_profile_pending = false;
-  return true;
-}
+// What one channel update changes. update_link() hands it to the caller's
+// function; the caller sets what the update changes and leaves the rest.
+class LinkUpdate {
+public:
+  // The scalar values every lane of the link reads.
+  MutableParams& values;
 
-// v3.0 TM1: publish a telemetry snapshot into ctl.telemetry using the
-// seqlock pattern. Single-writer (the per-link backend snap path and the
-// immediately enclosing broker server thread are the same thread);
-// no locking. Readers call read_telemetry_snapshot() which retries on
-// observed concurrent write.
+  // Replaces the taps of every lane with one profile. Throws
+  // std::invalid_argument when the profile cannot take effect on the link.
+  void set_profile(const ProfileShadow& profile);
+  // Replaces the taps of each lane with that lane's profile. Throws as above;
+  // lane 0 carries the force flag of the whole matrix.
+  void set_matrix_profile(const MatrixProfileShadow& profile);
+  void set_correlation(const CorrelationShadow& correlation);
+
+private:
+  friend LinkUpdateResult update_link(BrokerLinkControl&, std::uint64_t,
+                                      const std::function<void(LinkUpdate&)>&);
+  explicit LinkUpdate(BrokerLinkControl& ctl) : values(ctl.shadow), ctl_(ctl) {}
+  BrokerLinkControl& ctl_;
+};
+
+// Recomputes the power gain of the pending state. The caller holds the mutex.
+// Called by update_link(), and when a lane is registered.
+void refresh_shadow_gain(BrokerLinkControl& ctl);
+
+// Publishes a telemetry snapshot into ctl.telemetry with a seqlock. One
+// writer: the link's node thread. Readers call read_telemetry_snapshot(),
+// which retries when it meets a write in progress.
 inline void publish_telemetry_snapshot(BrokerLinkControl& ctl,
                                        const TelemetrySnapshot& snap)
 {
@@ -382,27 +370,6 @@ inline TelemetrySnapshot read_telemetry_snapshot(const BrokerLinkControl& ctl,
     if (pre == post) return copy;    // consistent snapshot
   }
   return copy;
-}
-
-// Initialise BrokerLinkControl::shadow from the YAML-derived MutableParams.
-// Called once per link in each backend's prepare(). After this call, the
-// first slot's snap is a no-op (seqno still 0, live already == shadow).
-//
-// v2: also zeros the profile-swap fields. `shadow_profile` is left default-
-// constructed; `profile_pending` and `take_effect_at_slot` are explicitly 0
-// so the snap path's gate checks default to "no profile pending, apply
-// scalar updates ASAP" (= v1 behaviour).
-inline void init_broker_link_control(BrokerLinkControl& ctl,
-                                     const MutableParams& yaml_initial)
-{
-  ctl.shadow = yaml_initial;
-  ctl.shadow_profile = ProfileShadow{};
-  ctl.profile_pending = false;
-  ctl.shadow_matrix_profile = MatrixProfileShadow{};
-  ctl.matrix_profile_pending = false;
-  ctl.take_effect_at_slot = 0;
-  ctl.current_slot.store(0, std::memory_order_relaxed);
-  ctl.seqno.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace ocg

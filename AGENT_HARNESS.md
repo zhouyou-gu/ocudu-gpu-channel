@@ -67,6 +67,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Demonstrate the failure mechanism before fixing it. Use causal or mutation probes; a passing run alone does not prove why the fix works.
 - For rejection tests, satisfy other rules and confirm removing the targeted rule makes the test fail.
 - For behavior-preserving refactors, compare bit-exact output fingerprints against the prior revision as well as running tests.
+- Change a link's pending channel state only through `update_link()`, and read it only under that link's mutex. Run `scripts/remote/cpu-ctest.sh --tsan` after any change to state that two threads touch.
 - Judge stochastic quantities against an ensemble or the exact realization's analytic prediction; state which the test uses. Check analytic expectations before changing tolerances and record measured spread beside them.
 - Compare defect statistics in passing and failing runs before assuming distinct failure states. Check whether protocol silence, such as DTX, is legitimate before treating absence as a fault.
 - Extract probe helpers from shipping source; label any stand-in explicitly.

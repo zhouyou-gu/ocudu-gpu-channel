@@ -38,6 +38,7 @@ add_library(ocudu_gpu_channel_lib
   src/mutable_params.cpp
   src/prep_executor.cpp
   src/processing.cpp
+  src/runtime_control.cpp
   src/ring.cpp
   src/sample_executor.cpp
 )
@@ -143,6 +144,10 @@ if(OCUDU_GPU_CHANNEL_BUILD_TESTS)
   add_executable(test_control_server tests/core/test_control_server.cpp)
   target_link_libraries(test_control_server PRIVATE ocudu_gpu_channel_lib)
   add_test(NAME control_server COMMAND test_control_server)
+
+  add_executable(test_channel_update tests/core/test_channel_update.cpp)
+  target_link_libraries(test_channel_update PRIVATE ocudu_gpu_channel_lib)
+  add_test(NAME channel_update COMMAND test_channel_update)
 
   add_executable(test_runtime_update_parity tests/core/test_runtime_update_parity.cpp)
   target_link_libraries(test_runtime_update_parity PRIVATE ocudu_gpu_channel_lib)

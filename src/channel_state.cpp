@@ -4,6 +4,7 @@
 #include "ocudu_gpu_channel/processing.h"
 
 #include <algorithm>
+#include <mutex>
 #include <stdexcept>
 
 namespace ocg {
@@ -29,15 +30,37 @@ LaneChannelState& ChannelStateManager::register_lane(const std::string& lane_key
   return lane;
 }
 
-void ChannelStateManager::load_lane_values(LaneChannelState& lane,
-                                           const MutableParams& configured)
+void ChannelStateManager::load_lane(LaneChannelState& lane, const MutableParams& configured,
+                                    const ModelConfig& model, int rx_port)
 {
   lane.live = configured;
   PhysicalLinkRuntime& link = *lane.link;
-  if (link.control.seqno.load(std::memory_order_relaxed) == 0 && link.live_seqno == 0) {
+  BrokerLinkControl& ctl = link.control;
+  const std::lock_guard<std::mutex> lock(ctl.mutex);
+  if (ctl.seqno.load() == 0) {
     link.live = configured;
-    init_broker_link_control(link.control, link.live);
+    ctl.shadow = configured;
   }
+
+  const auto index = static_cast<std::size_t>(lane.lane_index);
+  const std::size_t lanes =
+      std::max(static_cast<std::size_t>(std::max(lane.lane_count, 0)), index + 1);
+  if (ctl.lane_gain_models.size() < lanes) {
+    ctl.lane_gain_models.resize(lanes);
+    ctl.shadow_lane_gain.resize(lanes, 0.0);
+    link.lane_gain.resize(lanes, 0.0);
+  }
+  ctl.lane_gain_models[index] = lane_gain_model(model, rx_port);
+  // The lane's gain in effect, from its own configured values: lanes of one
+  // link can start with different tap weights.
+  const LinkTaps live_taps = link.live_matrix_profile_active ? LinkTaps::MatrixProfile
+                             : link.live_profile_active      ? LinkTaps::Profile
+                                                             : LinkTaps::Configured;
+  link.lane_gain[index] = lane_power_gain(
+      ctl.lane_gain_models[index], configured,
+      lane_profile(live_taps, link.live_profile, link.live_matrix_profile, lane.lane_index));
+  link.gain_db = link_gain_db(ctl.lane_gain_models, link.lane_gain);
+  refresh_shadow_gain(ctl);
 }
 
 PhysicalLinkRuntime& ChannelStateManager::link(const std::string& physical_link_key)
@@ -85,7 +108,6 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
       window.links.push_back(link);
     }
     window.lanes.push_back(WindowLane{.state = &lane,
-                                      .model = input.model,
                                       .link = li,
                                       .rx_port = input.rx_port,
                                       .active = true});
@@ -97,44 +119,21 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
   }
 
   if (pruning()) {
-    std::vector<double> row_gain;
-    for (std::size_t li = 0; li != window.links.size(); ++li) {
-      WindowLink& link = window.links[li];
-      PhysicalLinkRuntime& runtime = *link.runtime;
-      const bool link_changed = link.outcome.values_changed || link.outcome.profile_activated ||
-                                link.outcome.matrix_profile_activated;
-      if (runtime.prune_initialized && !link_changed) {
-        continue;
-      }
-      // The link's gain is its strongest RX port's gain: the sum, over the
-      // lanes that end at that port, of each lane's power gain.
-      row_gain.assign(rows, 0.0);
-      for (const auto& lane : window.lanes) {
-        if (lane.link != li || lane.model == nullptr) {
-          continue;
-        }
-        if (lane.rx_port >= 0 && static_cast<std::size_t>(lane.rx_port) < rows) {
-          row_gain[static_cast<std::size_t>(lane.rx_port)] += lane_effective_power_gain(
-              *lane.model, lane.state->live, runtime, lane.state->lane_index);
-        }
-      }
-      double max_row_gain = 0.0;
-      for (const double gain : row_gain) {
-        max_row_gain = std::max(max_row_gain, gain);
-      }
-      const double gain_db = power_to_db(max_row_gain);
-      const bool was_active = runtime.prune_active;
-      const bool now_active = evaluate_pruning_active(
-          was_active, runtime.prune_initialized, gain_db, *prune_threshold_db_,
-          prune_hysteresis_db_);
-      link.reactivated = runtime.prune_initialized && !was_active && now_active;
-      link.active_changed = !runtime.prune_initialized || was_active != now_active;
-      runtime.prune_initialized = true;
-      runtime.prune_active = now_active;
-      runtime.last_effective_gain_db = gain_db;
-    }
+    // The gain was computed when the lanes were registered or by the update
+    // that just took effect. Here it is only compared with the threshold.
     for (auto& link : window.links) {
-      link.active = link.runtime->prune_active;
+      PhysicalLinkRuntime& runtime = *link.runtime;
+      if (!runtime.prune_initialized || link.outcome.values_changed) {
+        const bool was_active = runtime.prune_active;
+        const bool now_active = evaluate_pruning_active(
+            was_active, runtime.prune_initialized, runtime.gain_db, *prune_threshold_db_,
+            prune_hysteresis_db_);
+        link.reactivated = runtime.prune_initialized && !was_active && now_active;
+        link.active_changed = !runtime.prune_initialized || was_active != now_active;
+        runtime.prune_initialized = true;
+        runtime.prune_active = now_active;
+      }
+      link.active = runtime.prune_active;
     }
   }
   for (auto& lane : window.lanes) {
@@ -153,12 +152,12 @@ void ChannelStateManager::fold(ChannelWindow& window, std::size_t lane_index,
     return;
   }
   const WindowLane& lane = window.lanes[lane_index];
-  if (lane.active || lane.model == nullptr) {
+  if (lane.active) {
     return;
   }
   const double tx_power = estimate_tx_power_subsampled(samples);
-  const double lane_gain = lane_effective_power_gain(*lane.model, lane.state->live,
-                                                     *lane.state->link, lane.state->lane_index);
+  const double lane_gain =
+      lane.state->link->lane_gain[static_cast<std::size_t>(lane.state->lane_index)];
   window.extra_noise_by_row[static_cast<std::size_t>(lane.rx_port)] += tx_power * lane_gain;
 }
 

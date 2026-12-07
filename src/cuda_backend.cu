@@ -787,22 +787,22 @@ public:
           slot.model, *model,
           lane_fading_seed(physical_link_seed(lane.physical_link_key),
                            lane.rx_port, lane.tx_port, /*step_index=*/0));
-      // The values the chain reads start from the configuration. The first
-      // lane of a link also loads the link's values and its pending values, so
-      // the first window finds no update.
-      ChannelStateManager::load_lane_values(
+      // The values the chain reads start from the configuration.
+      ChannelStateManager::load_lane(
           *slot.model.channel,
           populate_mutable_params_from_yaml(*model, /*reference_power=*/0.0,
-                                            destination_node.sample_rate_hz));
+                                            destination_node.sample_rate_hz),
+          *model, lane.rx_port);
       PhysicalLinkRuntime& link = *slot.model.channel->link;
-      // v2.0-F3b: eligibility flag for the snap path's profile_swap check.
-      link.chain_has_leading_tdl =
+      // A tap profile can take effect only on a chain that starts with a tdl
+      // step. The control server checks a request against this.
+      link.control.chain_has_leading_tdl =
           !model->chain.empty() && model->chain.front().type == ModelStepType::Tdl;
 
       // v2.2 follow-on: per-link hints for the control plane's
       // warmup-cap check. delay_line.size() is set by
       // configure_leading_propagation when has_leading_tdl is true.
-      if (link.chain_has_leading_tdl) {
+      if (link.control.chain_has_leading_tdl) {
         link.control.dl_size_samples_hint = static_cast<int>(slot.model.delay_line.size());
       }
       // M4.4: dimensions the control thread validates a swap against.

@@ -128,39 +128,33 @@ ocg::BrokerLinkControl* lookup_ctl(ocg::ChannelProcessor& proc,
 void write_shadow_path_loss(ocg::ChannelProcessor& proc,
                             const ocg::ModelConfig& model, float new_db)
 {
-  auto* ctl = lookup_ctl(proc, model);
-  ctl->shadow.path_loss_db = new_db;
-  ctl->seqno.fetch_add(1, std::memory_order_release);
+  ocg::update_link(*lookup_ctl(proc, model), 0,
+                   [&](ocg::LinkUpdate& update) { update.values.path_loss_db = new_db; });
 }
 
 void write_shadow_awgn_snr(ocg::ChannelProcessor& proc,
                            const ocg::ModelConfig& model, float snr_db)
 {
-  auto* ctl = lookup_ctl(proc, model);
-  ctl->shadow.awgn_snr_db = snr_db;
-  ctl->seqno.fetch_add(1, std::memory_order_release);
+  ocg::update_link(*lookup_ctl(proc, model), 0,
+                   [&](ocg::LinkUpdate& update) { update.values.awgn_snr_db = snr_db; });
 }
 
 void write_shadow_tap0_gain(ocg::ChannelProcessor& proc,
                             const ocg::ModelConfig& model, float gain_db)
 {
-  auto* ctl = lookup_ctl(proc, model);
-  ctl->shadow.tap0_gain_db = gain_db;
-  ctl->seqno.fetch_add(1, std::memory_order_release);
+  ocg::update_link(*lookup_ctl(proc, model), 0,
+                   [&](ocg::LinkUpdate& update) { update.values.tap0_gain_db = gain_db; });
 }
 
-// v2.0-F3a: write a 2-tap profile_swap into the link's shadow. Caller
-// passes raw tap params; helper writes shadow_profile + profile_pending
-// and bumps seqno (mirrors what ControlServer's handle_profile_swap
-// does without going through ZMQ).
+// Sends a 2-tap profile to the link through the update entry, which is what
+// ControlServer's handle_profile_swap does after it has checked the request.
 void write_shadow_profile_swap_2tap(
     ocg::ChannelProcessor& proc,
     const ocg::ModelConfig& model,
     double delay0, double gain_db0,
     double delay1, double gain_db1)
 {
-  auto* ctl = lookup_ctl(proc, model);
-  ocg::ProfileShadow& sp = ctl->shadow_profile;
+  ocg::ProfileShadow sp;
   sp.n_taps = 2;
   sp.taps[0].delay_samples = delay0;
   sp.taps[0].gain_db       = gain_db0;
@@ -172,8 +166,8 @@ void write_shadow_profile_swap_2tap(
   sp.taps[1].is_los        = false;
   sp.fading_enabled = false;
   sp.force = false;
-  ctl->profile_pending = true;
-  ctl->seqno.fetch_add(1, std::memory_order_release);
+  ocg::update_link(*lookup_ctl(proc, model), 0,
+                   [&](ocg::LinkUpdate& update) { update.set_profile(sp); });
 }
 
 double mean_power(const std::vector<ocg::IqSample>& samples)
@@ -350,7 +344,7 @@ int main()
       auto it = map.find(link_id);
       require(it != map.end() && it->second != nullptr, "M4.3: the link is addressable");
       ocg::BrokerLinkControl* ctl = it->second;
-      ocg::ProfileShadow& sp = ctl->shadow_profile;
+      ocg::ProfileShadow sp;
       sp.n_taps = 1;
       sp.taps[0].delay_samples = 3.0;
       sp.taps[0].gain_db = 0.0;
@@ -358,9 +352,8 @@ int main()
       sp.taps[0].is_los = false;
       sp.fading_enabled = false;
       sp.force = false;
-      ctl->profile_pending = true;
-      ctl->take_effect_at_slot = 1;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::update_link(*ctl, /*take_effect_at_slot=*/1,
+                       [&](ocg::LinkUpdate& update) { update.set_profile(sp); });
     }
 
     const auto rows_tx0 = run(proc_tx0, lanes_tx0);
@@ -638,15 +631,10 @@ int main()
     auto warm = run_slot(tea_cpu, tea_model, unit);
     require(near_float(warm[0].i, 1.0F), "v2.1: warm-up slot 0 sees default");
 
-    // Write the deferred update directly into the link's shadow with
-    // take_effect_at_slot=4. Mirrors what ControlServer's
-    // handle_scalar_update + v2.1 take_effect_at_slot does, without ZMQ.
-    {
-      auto* ctl = lookup_ctl(tea_cpu, tea_model);
-      ctl->shadow.path_loss_db = -20.0F;
-      ctl->take_effect_at_slot = 4;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
-    }
+    // Send the deferred update with take_effect_at_slot=4, which is what
+    // ControlServer's handle_scalar_update does after it has checked the request.
+    ocg::update_link(*lookup_ctl(tea_cpu, tea_model), /*take_effect_at_slot=*/4,
+                     [](ocg::LinkUpdate& update) { update.values.path_loss_db = -20.0F; });
 
     // Slots 1, 2, 3: gate not yet open → unit gain.
     auto sa = run_slot(tea_cpu, tea_model, unit);
@@ -736,6 +724,7 @@ int main()
     // ControlServer test seam (no ZMQ) — synthesised link + a profile_
     // swap REQ. Confirms the REP envelope grew the new field.
     auto ctl = std::make_unique<ocg::BrokerLinkControl>();
+    ctl->chain_has_leading_tdl = true; // a tap profile needs a leading tdl step
     ocg::ControlServer::LinkMap link_map = {{"foo", ctl.get()}};
     ocg::ControlServerConfig cfg;
     cfg.endpoint = "inproc://test-v22";
@@ -793,19 +782,18 @@ int main()
     std::ostringstream captured;
     std::streambuf* const old_buf = std::cout.rdbuf(captured.rdbuf());
 
-    // Manually stage a profile_swap shadow with force=true (mirrors what
-    // ControlServer::handle_profile_swap does under the hood).
+    // Send a profile with force=true, which is what
+    // ControlServer::handle_profile_swap does after it has checked the request.
     {
       auto* ctl = lookup_ctl(proc, model);
-      ocg::ProfileShadow& sp = ctl->shadow_profile;
+      ocg::ProfileShadow sp;
       sp.n_taps = 1;
       sp.taps[0].delay_samples = 0.0;
       sp.taps[0].gain_db       = 0.0;
       sp.taps[0].phase_rad     = 0.0;
       sp.taps[0].is_los        = false;
       sp.force = true;
-      ctl->profile_pending = true;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::update_link(*ctl, 0, [&](ocg::LinkUpdate& update) { update.set_profile(sp); });
     }
 
     // One more slot → snap fires.
