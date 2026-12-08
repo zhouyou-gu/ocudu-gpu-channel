@@ -18,6 +18,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Local source is canonical; the RTX 5090 workstation is a reproducible validation mirror. Keep remote builds, dependencies, logs, captures and datasets outside tracked source unless deliberately promoted.
 - For demo handoffs to a fresh machine, assume only its factory OS and vendor driver. Specify installation before first use of each added tool; keep existing-container details separate and distinguish tested runtime steps from untested fresh-host provisioning.
 - Run all validation on the RTX 5090, including CPU reference tests. Do not run backend tests on the user's PC. Run platform-specific benchmarks on the target explicitly requested by the user, matching source revision, workloads and timing definitions across platforms.
+- At the end of every stage of emulator work, also run the unit tests, the fingerprint comparison and the relay stages on the DGX Spark, in a throwaway container and an isolated folder. Do not wait to be asked (user decision, 2026-12-08).
 - Keep workstation credentials in ignored `.config`, with placeholders only in `.config.example`. Load settings through `scripts/remote/common.sh`; run helpers with Bash, never source them from zsh or source `.config` directly.
 - Bootstrap remote dependencies in user space; do not use sudo/apt without an explicit change to that constraint.
 - Build UEs from `https://github.com/zhouyou-gu/srsRAN_4G.git`, pinning each baseline/fixed image to an exact commit. Do not silently substitute upstream or release images.

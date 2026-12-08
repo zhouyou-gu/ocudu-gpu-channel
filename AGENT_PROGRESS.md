@@ -119,6 +119,7 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 - Spark `cpu_parallel` (#13) passes for base and branch when built with `-ffp-contract=off`, so the cause is fused multiply-add in one path. Recorded in `docs/issues/0013-spark-cpu-iq-equality.md`; not posted to GitHub.
 - `7e6fe2e`: `take_effect_at_slot` must be a whole number from 0 to 2^53; `1e30` and `2.5` were accepted before. RTX 5090: CTest 16/16 in the CPU, TSan and CUDA builds, GPU sequence passed.
 - Stage 6: current-state pages follow the new order (backends, broker loop, control API, device pipeline, configuration, profiling, testing, glossary). Added a design page and a validation report; the docs site builds and `check_site.py` reports no error.
+- User decisions (2026-12-08): merge when the live run is not worse than the base, push `main`, post the #13 finding, and run the Spark check at every stage. Follow-ups: the `nsys` step and the paper.
 
 ### Pull-request integration — 2026-12-03
 
