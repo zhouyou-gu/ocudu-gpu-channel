@@ -39,3 +39,18 @@ ssh_base=(ssh -i "${REMOTE_SSH_KEY}" -o BatchMode=yes -o ConnectTimeout=8 "${REM
 remote_sh() {
   "${ssh_base[@]}" "$@"
 }
+
+# Uploads the local working tree, uncommitted changes included, to the remote
+# project root. Files named in rsync-excludes.txt stay as they are on both sides.
+upload_working_tree() {
+  local remote_dest
+  case "${REMOTE_PROJECT_ROOT}" in
+    "~/"*) remote_dest="${REMOTE_PROJECT_ROOT#\~/}" ;;
+    *) remote_dest="${REMOTE_PROJECT_ROOT}" ;;
+  esac
+  echo "== syncing working tree to ${REMOTE_USER}@${REMOTE_HOST}:${remote_dest} ==" >&2
+  rsync -az --delete \
+    --exclude-from="${repo_root}/scripts/remote/rsync-excludes.txt" \
+    -e "ssh -i ${REMOTE_SSH_KEY} -o BatchMode=yes -o ConnectTimeout=8" \
+    "${repo_root}/" "${REMOTE_USER}@${REMOTE_HOST}:${remote_dest}/" >&2
+}

@@ -96,20 +96,22 @@ void backend_checks(bool fading, bool los)
     if (batch == 5 || batch == 12) {
       for (auto* controls : {&sc, &pc}) {
         for (auto& [key, control] : *controls) {
-          control->shadow.tap0_gain_db = -4;
-          control->shadow.tap0_phase_rad = 0.8;
-          // A profile replacement exercises history resets while workers join.
-          if (batch == 12) {
-            control->shadow_profile.n_taps = 3;
-            control->shadow_profile.fading_enabled = fading;
-            control->shadow_profile.fading_f_d_max_hz = 100;
-            for (int k = 0; k < 3; ++k) {
-              control->shadow_profile.taps[k] = c.models.at("channel").chain[0].taps[k];
-              control->shadow_profile.taps[k].delay_samples += 2;
+          ocg::update_link(*control, 0, [&](ocg::LinkUpdate& update) {
+            update.values.tap0_gain_db = -4;
+            update.values.tap0_phase_rad = 0.8;
+            // A profile replacement exercises history resets while workers join.
+            if (batch == 12) {
+              ocg::ProfileShadow profile;
+              profile.n_taps = 3;
+              profile.fading_enabled = fading;
+              profile.fading_f_d_max_hz = 100;
+              for (int k = 0; k < 3; ++k) {
+                profile.taps[k] = c.models.at("channel").chain[0].taps[k];
+                profile.taps[k].delay_samples += 2;
+              }
+              update.set_profile(profile);
             }
-            control->profile_pending = true;
-          }
-          control->seqno.fetch_add(1, std::memory_order_release);
+          });
         }
       }
     }

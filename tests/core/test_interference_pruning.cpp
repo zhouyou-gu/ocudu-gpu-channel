@@ -113,6 +113,27 @@ bool has_cuda_gpu()
 #endif
 }
 
+// The pruning result of the node's last window.
+struct WindowCounts {
+  std::size_t active_lanes = 0;
+  std::size_t total_lanes = 0;
+  double folded_noise_power = 0.0;
+  // From the processor's timings of its last call (CUDA): lanes whose tap
+  // state on the device was rebuilt, and whether the device channel ran.
+  std::size_t device_state_refreshes = 0;
+  bool used_device_channel = false;
+};
+
+WindowCounts window_counts(ocg::ChannelProcessor& proc, const std::string& node)
+{
+  const ocg::ChannelWindow& window = proc.channel_state().window(node);
+  return {.active_lanes = window.active_lanes,
+          .total_lanes = window.lanes.size(),
+          .folded_noise_power = window.mean_extra_noise(),
+          .device_state_refreshes = proc.last_timings().device_state_refreshes,
+          .used_device_channel = proc.last_timings().used_device_channel};
+}
+
 std::string write_temp_yaml(const std::string& body)
 {
   static int seq = 0;
@@ -328,7 +349,7 @@ void test_static_1x1_pruning_and_negative_control()
   const auto s3 = make_signal(kCount, 0.53F, 2.1F);
 
   auto run_one = [&](ocg::Backend backend, std::optional<double> threshold_db,
-                     ocg::ProcessorTimings& timings_out) {
+                     WindowCounts& timings_out) {
     auto cfg = make_multicell_1x1(backend, kCount, threshold_db);
     auto proc = ocg::create_channel_processor(cfg);
     std::vector<ocg::SuperpositionInput> inputs = {
@@ -340,11 +361,11 @@ void test_static_1x1_pruning_and_negative_control()
     std::vector<ocg::IqSample> out(kCount);
     proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
                                 std::span<ocg::IqSample>(out.data(), out.size()));
-    timings_out = proc->last_timings();
+    timings_out = window_counts(*proc, "ue0");
     return out;
   };
 
-  ocg::ProcessorTimings t_cpu_off, t_cpu_on, t_cpu_over;
+  WindowCounts t_cpu_off, t_cpu_on, t_cpu_over;
   const auto cpu_off = run_one(ocg::Backend::Cpu, std::nullopt, t_cpu_off);
   const auto cpu_on = run_one(ocg::Backend::Cpu, -60.0, t_cpu_on);
   const auto cpu_over = run_one(ocg::Backend::Cpu, -10.0, t_cpu_over);
@@ -361,13 +382,13 @@ void test_static_1x1_pruning_and_negative_control()
           "negative control must visibly alter output when strong interferer is pruned");
 
   // All-edges-pruned case: output is identically zero without rx_model.
-  ocg::ProcessorTimings t_cpu_zero;
+  WindowCounts t_cpu_zero;
   const auto cpu_zero = run_one(ocg::Backend::Cpu, 20.0, t_cpu_zero);
   require(t_cpu_zero.active_lanes == 0 && t_cpu_zero.total_lanes == 4, "all lanes pruned at +20 dB");
   require(avg_power(cpu_zero) == 0.0, "all-pruned output without rx_model must be zero");
 
   if (has_cuda_gpu()) {
-    ocg::ProcessorTimings t_gpu_off, t_gpu_on, t_gpu_over, t_gpu_zero;
+    WindowCounts t_gpu_off, t_gpu_on, t_gpu_over, t_gpu_zero;
     const auto gpu_off = run_one(ocg::Backend::Cuda, std::nullopt, t_gpu_off);
     const auto gpu_on = run_one(ocg::Backend::Cuda, -60.0, t_gpu_on);
     const auto gpu_over = run_one(ocg::Backend::Cuda, -10.0, t_gpu_over);
@@ -426,7 +447,7 @@ void test_mimo_2x2_pruning_parity()
   };
 
   auto run_mimo = [&](ocg::Backend backend, std::optional<double> threshold_db,
-                      ocg::ProcessorTimings& timings_out) {
+                      WindowCounts& timings_out) {
     auto cfg = make_mimo_cfg(backend, threshold_db);
     auto proc = ocg::create_channel_processor(cfg);
     const auto resolved = ocg::resolve_topology(cfg);
@@ -447,11 +468,11 @@ void test_mimo_2x2_pruning_parity()
     std::span<ocg::IqSample> rows[2] = {row0, row1};
     proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
                                 std::span<std::span<ocg::IqSample>>(rows));
-    timings_out = proc->last_timings();
+    timings_out = window_counts(*proc, "ue0");
     return std::make_pair(row0, row1);
   };
 
-  ocg::ProcessorTimings t_cpu_off, t_cpu_on;
+  WindowCounts t_cpu_off, t_cpu_on;
   const auto [cpu_off_r0, cpu_off_r1] = run_mimo(ocg::Backend::Cpu, std::nullopt, t_cpu_off);
   const auto [cpu_on_r0, cpu_on_r1] = run_mimo(ocg::Backend::Cpu, -60.0, t_cpu_on);
   require(t_cpu_on.active_lanes == 4 && t_cpu_on.total_lanes == 8,
@@ -460,7 +481,7 @@ void test_mimo_2x2_pruning_parity()
   require(max_abs_diff(cpu_off_r1, cpu_on_r1) < 2e-4F, "MIMO 2x2 row1 accuracy");
 
   if (has_cuda_gpu()) {
-    ocg::ProcessorTimings t_gpu_on;
+    WindowCounts t_gpu_on;
     const auto [gpu_on_r0, gpu_on_r1] = run_mimo(ocg::Backend::Cuda, -60.0, t_gpu_on);
     require(t_gpu_on.active_lanes == 4 && t_gpu_on.total_lanes == 8,
             "MIMO 2x2 CUDA prunes all 4 lanes of far_if");
@@ -509,57 +530,77 @@ void test_dynamic_hysteresis_and_reactivation()
         {.link_key = "gnb1>ue0:dyn_if",  .model = &cfg.models.at("dyn_if"),  .samples = s1},
     };
     auto set_pl = [&](float pl_db) {
-      ctl->shadow.path_loss_db = pl_db;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::update_link(*ctl, 0,
+                       [&](ocg::LinkUpdate& update) { update.values.path_loss_db = pl_db; });
     };
     auto step = [&]() {
       std::vector<ocg::IqSample> out(kCount);
       proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
                                   std::span<ocg::IqSample>(out.data(), out.size()));
-      return std::make_pair(out, proc->last_timings());
+      return std::make_pair(out, window_counts(*proc, "ue0"));
     };
 
     std::vector<std::vector<ocg::IqSample>> outputs;
+    // Lanes whose tap state on the device was rebuilt, per slot.
+    std::vector<std::size_t> refreshes;
     // Slot 0: -70 dB -> pruned (1 active).
     auto [o0, t0] = step();
     require(t0.active_lanes == 1, "slot 0: -70 dB pruned");
     outputs.push_back(std::move(o0));
+    refreshes.push_back(t0.device_state_refreshes);
 
     // Slot 1: -58 dB -> inside hysteresis band [-60, -55), stays pruned.
     set_pl(58.0F);
     auto [o1, t1] = step();
     require(t1.active_lanes == 1, "slot 1: -58 dB stays pruned due to hysteresis");
     outputs.push_back(std::move(o1));
+    refreshes.push_back(t1.device_state_refreshes);
 
     // Slot 2: -12 dB -> above -55 dB, re-activates cleanly.
     set_pl(12.0F);
     auto [o2, t2] = step();
     require(t2.active_lanes == 2, "slot 2: -12 dB re-activates");
     outputs.push_back(std::move(o2));
+    refreshes.push_back(t2.device_state_refreshes);
 
     // Slot 3: -58 dB -> now active, above -60 dB threshold, stays active.
     set_pl(58.0F);
     auto [o3, t3] = step();
     require(t3.active_lanes == 2, "slot 3: -58 dB stays active due to hysteresis");
     outputs.push_back(std::move(o3));
+    refreshes.push_back(t3.device_state_refreshes);
 
     // Slot 4: -65 dB -> below -60 dB, pruned again.
     set_pl(65.0F);
     auto [o4, t4] = step();
     require(t4.active_lanes == 1, "slot 4: -65 dB pruned again");
     outputs.push_back(std::move(o4));
+    refreshes.push_back(t4.device_state_refreshes);
 
     // Slot 5: profile_swap to strong 0 dB tap (still path_loss 65 -> -65 dB) then +15 dB tap -> -50 dB active.
     {
-      ctl->shadow_profile.n_taps = 1;
-      ctl->shadow_profile.taps[0] = {.delay_samples = 2.0, .gain_db = 15.0, .phase_rad = 0.2};
-      ctl->profile_pending = true;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::ProfileShadow profile;
+      profile.n_taps = 1;
+      profile.taps[0] = {.delay_samples = 2.0, .gain_db = 15.0, .phase_rad = 0.2};
+      ocg::update_link(*ctl, 0, [&](ocg::LinkUpdate& update) { update.set_profile(profile); });
     }
     auto [o5, t5] = step();
     require(t5.active_lanes == 2, "slot 5: profile_swap raises total gain to -50 dB and re-activates");
     outputs.push_back(std::move(o5));
+    refreshes.push_back(t5.device_state_refreshes);
 
+    if (backend == ocg::Backend::Cuda) {
+      // The device holds a lane's taps. They are rebuilt when the link
+      // returns from pruning (slots 2 and 5), and not for a change of path
+      // loss, nor for any update of a link that stays pruned.
+      std::cout << "device tap-state refreshes per slot:";
+      for (const std::size_t n : refreshes) {
+        std::cout << ' ' << n;
+      }
+      std::cout << "\n";
+      require(refreshes == std::vector<std::size_t>({0, 0, 1, 0, 0, 1}),
+              "device tap state is rebuilt only for a tap change on an active link or a return");
+    }
     return outputs;
   };
 
@@ -582,7 +623,7 @@ void test_residual_awgn_folding()
   constexpr double kWeakPathLossDb = 30.0; // each cell contributes 1.0 * 1e-3 = 1e-3 -> 16 cells = 0.016
 
   auto run_fold = [&](ocg::Backend backend, bool fold, bool silent_interferers,
-                      ocg::ProcessorTimings& timings_out) {
+                      WindowCounts& timings_out) {
     ocg::TopologyConfig cfg;
     cfg.runtime.backend = backend;
     cfg.runtime.batch_samples_auto = false;
@@ -619,7 +660,7 @@ void test_residual_awgn_folding()
     std::vector<ocg::IqSample> out(kCount);
     proc->process_superposition("ue0", inputs, &cfg.models.at("rx_noise"), 23040000ULL,
                                 std::span<ocg::IqSample>(out.data(), out.size()));
-    timings_out = proc->last_timings();
+    timings_out = window_counts(*proc, "ue0");
     return avg_power(out);
   };
 
@@ -627,7 +668,7 @@ void test_residual_awgn_folding()
   // 16 cells * 1e-3 = 0.016 folded noise power.
   const double expected_folded = static_cast<double>(kWeakCells) * std::pow(10.0, -kWeakPathLossDb / 10.0);
 
-  ocg::ProcessorTimings t_cpu_nofold, t_cpu_fold, t_cpu_silent;
+  WindowCounts t_cpu_nofold, t_cpu_fold, t_cpu_silent;
   const double p_cpu_nofold = run_fold(ocg::Backend::Cpu, false, false, t_cpu_nofold);
   const double p_cpu_fold = run_fold(ocg::Backend::Cpu, true, false, t_cpu_fold);
   const double p_cpu_silent = run_fold(ocg::Backend::Cpu, true, true, t_cpu_silent);
@@ -645,7 +686,7 @@ void test_residual_awgn_folding()
           "silent pruned interferers preserve thermal floor");
 
   if (has_cuda_gpu()) {
-    ocg::ProcessorTimings t_gpu_nofold, t_gpu_fold, t_gpu_silent;
+    WindowCounts t_gpu_nofold, t_gpu_fold, t_gpu_silent;
     const double p_gpu_nofold = run_fold(ocg::Backend::Cuda, false, false, t_gpu_nofold);
     const double p_gpu_fold = run_fold(ocg::Backend::Cuda, true, false, t_gpu_fold);
     const double p_gpu_silent = run_fold(ocg::Backend::Cuda, true, true, t_gpu_silent);
@@ -664,6 +705,340 @@ void test_residual_awgn_folding()
   }
 }
 
+// A window reads the samples of its needed lanes only. A pruned lane whose
+// power does not go into the noise carries no samples, and the output is the
+// same as when it carries them. With noise folding on, every lane is needed.
+void test_window_reads_needed_lanes_only()
+{
+  constexpr std::size_t kCount = 512;
+  const std::vector<std::vector<ocg::IqSample>> signals = {
+      make_signal(kCount, 0.11F, 0.0F), make_signal(kCount, 0.23F, 0.7F),
+      make_signal(kCount, 0.37F, 1.3F), make_signal(kCount, 0.53F, 2.1F)};
+  enum class Samples { All, NeededOnly, NoneForLane0 };
+
+  auto run = [&](ocg::Backend backend, bool fold, Samples samples, std::size_t& needed_out) {
+    auto cfg = make_multicell_1x1(backend, kCount, -60.0, 0.0, fold, fold ? 1.0e-6 : -1.0);
+    auto proc = ocg::create_channel_processor(cfg);
+    std::vector<ocg::SuperpositionInput> inputs = {
+        {.link_key = "gnb0>ue0:serving",   .model = &cfg.models.at("serving"),   .samples = signals[0]},
+        {.link_key = "gnb1>ue0:strong_if", .model = &cfg.models.at("strong_if"), .samples = signals[1]},
+        {.link_key = "gnb2>ue0:far_if",    .model = &cfg.models.at("far_if"),    .samples = signals[2]},
+        {.link_key = "gnb3>ue0:far_if",    .model = &cfg.models.at("far_if"),    .samples = signals[3]},
+    };
+    const ocg::ModelConfig* rx_model = fold ? &cfg.models.at("rx_noise") : nullptr;
+    std::vector<ocg::IqSample> out(kCount);
+    std::span<ocg::IqSample> row(out.data(), out.size());
+
+    ocg::ChannelStateManager& state = proc->channel_state();
+    ocg::ChannelWindow& window = state.begin_window("ue0", inputs, 1);
+    needed_out = 0;
+    for (std::size_t k = 0; k != inputs.size(); ++k) {
+      require(window.lanes[k].needed == (window.lanes[k].active || fold),
+              "a lane is needed when it is active or its power goes into the noise");
+      if (window.lanes[k].needed) {
+        ++needed_out;
+      } else if (samples == Samples::NeededOnly) {
+        inputs[k].samples = {};
+      }
+    }
+    if (samples == Samples::NoneForLane0) {
+      inputs[0].samples = {};
+    }
+    state.fold(window, inputs);
+    proc->process_window("ue0", window, inputs, rx_model, 23040000ULL,
+                         std::span<std::span<ocg::IqSample>>(&row, 1));
+    state.complete_window(window, kCount);
+    return out;
+  };
+
+  auto check_backend = [&](ocg::Backend backend, const char* name) {
+    std::size_t needed = 0;
+    const auto full = run(backend, false, Samples::All, needed);
+    require(needed == 2, "without noise folding only the 2 active lanes are needed");
+    const auto sparse = run(backend, false, Samples::NeededOnly, needed);
+    require(max_abs_diff(full, sparse) == 0.0F,
+            "a pruned lane without samples must give the same output as one with samples");
+    run(backend, true, Samples::All, needed);
+    require(needed == 4, "with noise folding every lane is needed");
+    bool threw = false;
+    try {
+      run(backend, false, Samples::NoneForLane0, needed);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw, "a needed lane without samples must be rejected");
+    std::cout << name << ": window reads needed lanes only\n";
+  };
+  check_backend(ocg::Backend::Cpu, "CPU");
+  if (has_cuda_gpu()) {
+    check_backend(ocg::Backend::Cuda, "CUDA");
+  }
+}
+
+// On a fixed-matrix link each lane's first tap carries that lane's matrix
+// coefficient. An update of a link value must leave it alone: the output and
+// the link's power gain are those of a link configured with the new value.
+void test_update_keeps_fixed_matrix_tap_weights()
+{
+  constexpr std::size_t kCount = 256;
+  const auto tx0 = make_signal(kCount, 0.13F, 0.0F);
+  const auto tx1 = make_signal(kCount, 0.29F, 1.1F);
+
+  auto make_cfg = [&](ocg::Backend backend, double path_loss_db) {
+    ocg::TopologyConfig cfg;
+    cfg.runtime.backend = backend;
+    cfg.runtime.batch_samples_auto = false;
+    cfg.runtime.batch_samples = kCount;
+    cfg.runtime.queue_samples = kCount * 4;
+    cfg.runtime.prune_threshold_db = -60.0; // on, so the link's gain is in use
+    cfg.devices = {
+        {.id = "g_p0", .sample_rate_hz = 23040000, .tx_endpoint = "t0", .rx_endpoint = "r0"},
+        {.id = "g_p1", .sample_rate_hz = 23040000, .tx_endpoint = "t1", .rx_endpoint = "r1"},
+        {.id = "u_p0", .sample_rate_hz = 23040000, .tx_endpoint = "t2", .rx_endpoint = "r2"},
+        {.id = "u_p1", .sample_rate_hz = 23040000, .tx_endpoint = "t3", .rx_endpoint = "r3"},
+    };
+    cfg.radio_nodes = {
+        {.id = "gnb", .tx_ports = {"g_p0", "g_p1"}, .rx_ports = {"g_p0", "g_p1"}},
+        {.id = "ue",  .tx_ports = {"u_p0", "u_p1"}, .rx_ports = {"u_p0", "u_p1"}},
+    };
+    cfg.links = {
+        {.from = "gnb", .to = "ue", .model = "h"},
+        {.from = "ue", .to = "gnb", .model = "back"},
+    };
+    // Four different weights, in magnitude and in phase.
+    ocg::ModelConfig h = make_tdl_pathloss_model("h", path_loss_db);
+    h.fixed_mimo_declared = true;
+    h.fixed_mimo = {{.tap = 0, .rx = 0, .tx = 0, .real = 1.0, .imag = 0.0},
+                    {.tap = 0, .rx = 0, .tx = 1, .real = 0.5, .imag = 0.0},
+                    {.tap = 0, .rx = 1, .tx = 0, .real = 0.0, .imag = 0.25},
+                    {.tap = 0, .rx = 1, .tx = 1, .real = -0.125, .imag = 0.0}};
+    cfg.models.emplace("h", h);
+    cfg.models.emplace("back", make_tdl_pathloss_model("back", 0.0));
+    require(ocg::validate_config(cfg).empty(), "fixed-matrix topology validates");
+    ocg::expand_fixed_mimo_models(cfg);
+    return cfg;
+  };
+
+  struct Result {
+    std::vector<ocg::IqSample> row0, row1;
+    double gain_db = 0.0;
+  };
+  // One window at the UE. With `update_db`, the path loss is first changed to
+  // that value by a channel update.
+  auto run = [&](ocg::Backend backend, double configured_db, std::optional<float> update_db) {
+    const auto cfg = make_cfg(backend, configured_db);
+    auto proc = ocg::create_channel_processor(cfg);
+    const auto resolved = ocg::resolve_topology(cfg);
+    std::vector<ocg::SuperpositionInput> inputs;
+    std::string link_key;
+    for (const auto& lane : resolved.lanes) {
+      if (lane.dst_node != "ue") continue;
+      link_key = lane.physical_link_key;
+      inputs.push_back({.link_key = lane.key,
+                        .model = &cfg.models.at(lane.model_id),
+                        .samples = lane.tx_port == 0 ? tx0 : tx1,
+                        .rx_port = lane.rx_port,
+                        .tx_port = lane.tx_port});
+    }
+    require(inputs.size() == 4, "the fixed-matrix link has four lanes");
+    if (update_db.has_value()) {
+      ocg::update_link(*proc->collect_control_links().at(link_key), 0,
+                       [&](ocg::LinkUpdate& update) { update.values.path_loss_db = *update_db; });
+    }
+    Result result;
+    result.row0.resize(kCount);
+    result.row1.resize(kCount);
+    std::span<ocg::IqSample> rows[2] = {result.row0, result.row1};
+    proc->process_superposition("ue", inputs, nullptr, 23040000ULL,
+                                std::span<std::span<ocg::IqSample>>(rows));
+    result.gain_db = proc->channel_state().link(link_key).gain_db;
+    return result;
+  };
+
+  auto check_backend = [&](ocg::Backend backend, const char* name) {
+    const Result configured = run(backend, 6.0, std::nullopt);
+    const Result updated = run(backend, 0.0, 6.0F);
+    const double row0_gain_db = 10.0 * std::log10(1.0 + 0.25) - 6.0;
+    std::cout << "fixed-matrix update on " << name << ": gain configured=" << configured.gain_db
+              << " dB, updated=" << updated.gain_db << " dB, expected=" << row0_gain_db
+              << " dB, max output difference row0="
+              << max_abs_diff(configured.row0, updated.row0)
+              << " row1=" << max_abs_diff(configured.row1, updated.row1) << "\n";
+    require(avg_power(configured.row0) > 4.0 * avg_power(configured.row1),
+            "the two RX ports of the fixed matrix differ in power");
+    require(std::fabs(configured.gain_db - row0_gain_db) < 1e-4,
+            "the configured link gain is that of the stronger RX port");
+    // Bit for bit: an update of path loss touches no tap on either backend.
+    require(max_abs_diff(configured.row0, updated.row0) == 0.0F &&
+                max_abs_diff(configured.row1, updated.row1) == 0.0F,
+            "an update must leave the tap weights of a fixed-matrix link alone");
+    require(std::fabs(updated.gain_db - row0_gain_db) < 1e-4,
+            "an update must leave the lane weights in the link's power gain");
+  };
+  check_backend(ocg::Backend::Cpu, "CPU");
+  if (has_cuda_gpu()) {
+    check_backend(ocg::Backend::Cuda, "CUDA");
+  }
+}
+
+// A frequency offset is an oscillator that runs whether or not the link is
+// calculated. A link that returns from pruning must come back at the phase it
+// would have had without pruning: the output of its first window back is that
+// of the same run with pruning off.
+void test_cfo_keeps_running_while_pruned()
+{
+  constexpr std::size_t kCount = 256;
+  const auto s0 = make_signal(kCount, 0.10F, 0.0F);
+  const auto s1 = make_signal(kCount, 0.27F, 0.4F);
+
+  auto make_cfg = [&](ocg::Backend backend, bool prune) {
+    ocg::TopologyConfig cfg;
+    cfg.runtime.backend = backend;
+    cfg.runtime.batch_samples_auto = false;
+    cfg.runtime.batch_samples = kCount;
+    cfg.runtime.queue_samples = kCount * 4;
+    if (prune) {
+      cfg.runtime.prune_threshold_db = -60.0;
+    }
+    cfg.devices = {
+        {.id = "gnb0", .sample_rate_hz = 23040000, .tx_endpoint = "t0", .rx_endpoint = "r0"},
+        {.id = "gnb1", .sample_rate_hz = 23040000, .tx_endpoint = "t1", .rx_endpoint = "r1"},
+        {.id = "ue0",  .sample_rate_hz = 23040000, .tx_endpoint = "t2", .rx_endpoint = "r2"},
+    };
+    cfg.links = {
+        {.from = "gnb0", .to = "ue0", .model = "serving"},
+        {.from = "gnb1", .to = "ue0", .model = "drifting"},
+        {.from = "ue0",  .to = "gnb0", .model = "serving"},
+        {.from = "ue0",  .to = "gnb1", .model = "drifting"},
+    };
+    cfg.models.emplace("serving", make_tdl_pathloss_model("serving", 6.0, 2.0));
+    // 5 kHz: the phase advances by about one radian over three windows.
+    ocg::ModelConfig drifting = make_tdl_pathloss_model("drifting", 12.0, 4.0);
+    ocg::ModelStep cfo;
+    cfo.type = ocg::ModelStepType::Cfo;
+    cfo.params["cfo_hz"] = 5000.0;
+    drifting.chain.push_back(cfo);
+    cfg.models.emplace("drifting", drifting);
+    return cfg;
+  };
+
+  // Window 0 at 12 dB, windows 1 to 3 at 70 dB, window 4 at 12 dB again.
+  // Returns the output of window 4 and the active lanes of windows 3 and 4.
+  struct Run {
+    std::vector<ocg::IqSample> back;
+    std::size_t active_while_away = 0;
+    std::size_t active_back = 0;
+  };
+  auto run = [&](ocg::Backend backend, bool prune) {
+    auto cfg = make_cfg(backend, prune);
+    auto proc = ocg::create_channel_processor(cfg);
+    ocg::BrokerLinkControl* ctl = proc->collect_control_links().at("gnb1>ue0:drifting");
+    std::vector<ocg::SuperpositionInput> inputs = {
+        {.link_key = "gnb0>ue0:serving",  .model = &cfg.models.at("serving"),  .samples = s0},
+        {.link_key = "gnb1>ue0:drifting", .model = &cfg.models.at("drifting"), .samples = s1},
+    };
+    Run result;
+    for (int window = 0; window != 5; ++window) {
+      if (window == 1 || window == 4) {
+        const float loss_db = window == 1 ? 70.0F : 12.0F;
+        ocg::update_link(*ctl, 0,
+                         [&](ocg::LinkUpdate& update) { update.values.path_loss_db = loss_db; });
+      }
+      std::vector<ocg::IqSample> out(kCount);
+      proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
+                                  std::span<ocg::IqSample>(out.data(), out.size()));
+      if (window == 3) {
+        result.active_while_away = window_counts(*proc, "ue0").active_lanes;
+      }
+      if (window == 4) {
+        result.active_back = window_counts(*proc, "ue0").active_lanes;
+        result.back = std::move(out);
+      }
+    }
+    return result;
+  };
+
+  auto check_backend = [&](ocg::Backend backend, const char* name) {
+    const Run reference = run(backend, /*prune=*/false);
+    const Run pruned = run(backend, /*prune=*/true);
+    require(pruned.active_while_away == 1 && pruned.active_back == 2,
+            "the drifting link is pruned in window 3 and back in window 4");
+    // The returning lane starts from an empty delay line, so its first
+    // samples are left out: the tap delay plus the fractional filter.
+    float diff = 0.0F;
+    for (std::size_t i = 16; i != kCount; ++i) {
+      diff = std::max(diff, std::fabs(reference.back[i].i - pruned.back[i].i));
+      diff = std::max(diff, std::fabs(reference.back[i].q - pruned.back[i].q));
+    }
+    std::cout << name << ": first window back from pruning with a 5 kHz offset, "
+              << "max difference to the run without pruning = " << diff << "\n";
+    require(diff < 1e-4F, "a link must return from pruning at the phase of its frequency offset");
+  };
+  check_backend(ocg::Backend::Cpu, "CPU");
+  if (has_cuda_gpu()) {
+    check_backend(ocg::Backend::Cuda, "CUDA");
+  }
+}
+
+// Each node has its own pruning result. Two nodes of one processor must not
+// overwrite each other's.
+void test_pruning_counts_are_per_node()
+{
+  constexpr std::size_t kCount = 256;
+  const auto s0 = make_signal(kCount, 0.10F, 0.0F);
+  const auto s1 = make_signal(kCount, 0.27F, 0.4F);
+
+  ocg::TopologyConfig cfg;
+  cfg.runtime.backend = ocg::Backend::Cpu;
+  cfg.runtime.batch_samples_auto = false;
+  cfg.runtime.batch_samples = kCount;
+  cfg.runtime.queue_samples = kCount * 4;
+  cfg.runtime.prune_threshold_db = -60.0;
+  cfg.devices = {
+      {.id = "gnb0", .sample_rate_hz = 23040000, .tx_endpoint = "t0", .rx_endpoint = "r0"},
+      {.id = "gnb1", .sample_rate_hz = 23040000, .tx_endpoint = "t1", .rx_endpoint = "r1"},
+      {.id = "ue0",  .sample_rate_hz = 23040000, .tx_endpoint = "t2", .rx_endpoint = "r2"},
+      {.id = "ue1",  .sample_rate_hz = 23040000, .tx_endpoint = "t3", .rx_endpoint = "r3"},
+  };
+  // ue0 hears gnb1 85 dB down, which is pruned. ue1 hears both at 6 dB.
+  cfg.links = {
+      {.from = "gnb0", .to = "ue0", .model = "near"},
+      {.from = "gnb1", .to = "ue0", .model = "far"},
+      {.from = "gnb0", .to = "ue1", .model = "near"},
+      {.from = "gnb1", .to = "ue1", .model = "near"},
+  };
+  cfg.models.emplace("near", make_tdl_pathloss_model("near", 6.0));
+  cfg.models.emplace("far", make_tdl_pathloss_model("far", 85.0));
+  auto proc = ocg::create_channel_processor(cfg);
+
+  const auto run_node = [&](const std::string& node, const char* second_model) {
+    std::vector<ocg::SuperpositionInput> inputs = {
+        {.link_key = "gnb0>" + node + ":near", .model = &cfg.models.at("near"), .samples = s0},
+        {.link_key = "gnb1>" + node + ":" + second_model,
+         .model = &cfg.models.at(second_model), .samples = s1},
+    };
+    std::vector<ocg::IqSample> out(kCount);
+    proc->process_superposition(node, inputs, nullptr, 23040000ULL,
+                                std::span<ocg::IqSample>(out.data(), out.size()));
+  };
+  run_node("ue0", "far");
+  run_node("ue1", "near");
+  const WindowCounts ue0 = window_counts(*proc, "ue0");
+  const WindowCounts ue1 = window_counts(*proc, "ue1");
+  require(ue0.active_lanes == 1 && ue0.total_lanes == 2,
+          "ue0 keeps its own result after ue1's window: 1 of 2 lanes active");
+  require(ue1.active_lanes == 2 && ue1.total_lanes == 2, "ue1 has 2 of 2 lanes active");
+
+  // The link's telemetry says whether it is calculated, and its gain.
+  const auto controls = proc->collect_control_links();
+  const auto far = ocg::read_telemetry_snapshot(*controls.at("gnb1>ue0:far"));
+  const auto near = ocg::read_telemetry_snapshot(*controls.at("gnb1>ue1:near"));
+  require(!far.active && std::fabs(far.gain_db + 85.0) < 1e-3,
+          "the pruned link's telemetry says inactive at -85 dB");
+  require(near.active && std::fabs(near.gain_db + 6.0) < 1e-3,
+          "the active link's telemetry says active at -6 dB");
+}
+
 } // namespace
 
 int main()
@@ -673,6 +1048,10 @@ int main()
   test_mimo_2x2_pruning_parity();
   test_dynamic_hysteresis_and_reactivation();
   test_residual_awgn_folding();
+  test_window_reads_needed_lanes_only();
+  test_update_keeps_fixed_matrix_tap_weights();
+  test_cfo_keeps_running_while_pruned();
+  test_pruning_counts_are_per_node();
   std::cout << "test_interference_pruning passed\n";
   return 0;
 }

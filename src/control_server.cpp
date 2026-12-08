@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -207,19 +208,19 @@ struct ParamSpec {
   const char* name;
   double min;
   double max;
-  bool is_int;
+  float MutableParams::* field;
 };
 
 constexpr ParamSpec kParamSpecs[] = {
-  // name                       min          max          is_int
-  {"path_loss_db",              -200.0,       50.0,       false},
-  {"awgn_snr_db",                 -30.0,      120.0,       false},
-  {"los_k_db",                   -30.0,       40.0,       false},
-  {"cfo_hz",                  -50000.0,    50000.0,       false},
-  {"tap0_delay_samples",           0.0,     kMaxProfileDelaySamples, false},
-  {"tap0_gain_db",              -100.0,       20.0,       false},
-  {"tap0_phase_rad",             -3.1415926535897932,
-                                   3.1415926535897932,    false},
+  // name                  min        max                      field
+  {"path_loss_db",        -200.0,     50.0,                    &MutableParams::path_loss_db},
+  {"awgn_snr_db",          -30.0,    120.0,                    &MutableParams::awgn_snr_db},
+  {"los_k_db",             -30.0,     40.0,                    &MutableParams::los_k_db},
+  {"cfo_hz",            -50000.0,  50000.0,                    &MutableParams::cfo_hz},
+  {"tap0_delay_samples",     0.0,  kMaxProfileDelaySamples,    &MutableParams::tap0_delay_samples},
+  {"tap0_gain_db",        -100.0,     20.0,                    &MutableParams::tap0_gain_db},
+  {"tap0_phase_rad",      -3.1415926535897932,
+                           3.1415926535897932,                 &MutableParams::tap0_phase_rad},
 };
 
 const ParamSpec* find_param_spec(const std::string& name)
@@ -228,40 +229,6 @@ const ParamSpec* find_param_spec(const std::string& name)
     if (name == spec.name) return &spec;
   }
   return nullptr;
-}
-
-// Read the current shadow value for a param (used for the old= field in
-// the event=control_update log line). Returns NaN for an unknown param.
-double read_shadow(const BrokerLinkControl& ctl, const ParamSpec& spec)
-{
-  if (spec.name == std::string_view("path_loss_db"))       return ctl.shadow.path_loss_db;
-  if (spec.name == std::string_view("awgn_snr_db"))         return ctl.shadow.awgn_snr_db;
-  if (spec.name == std::string_view("los_k_db"))           return ctl.shadow.los_k_db;
-  if (spec.name == std::string_view("cfo_hz"))             return ctl.shadow.cfo_hz;
-  if (spec.name == std::string_view("tap0_delay_samples")) return ctl.shadow.tap0_delay_samples;
-  if (spec.name == std::string_view("tap0_gain_db"))       return ctl.shadow.tap0_gain_db;
-  if (spec.name == std::string_view("tap0_phase_rad"))     return ctl.shadow.tap0_phase_rad;
-  return std::nan("");
-}
-
-// Apply a validated update to the shadow (MutableParams field selected by
-// name) and bump the seqno with release semantics. Returns true on success.
-bool apply_update(BrokerLinkControl& ctl, const ParamSpec& spec, double value)
-{
-  if (spec.name == std::string_view("path_loss_db"))       ctl.shadow.path_loss_db = static_cast<float>(value);
-  else if (spec.name == std::string_view("awgn_snr_db"))    ctl.shadow.awgn_snr_db  = static_cast<float>(value);
-  else if (spec.name == std::string_view("los_k_db"))      ctl.shadow.los_k_db     = static_cast<float>(value);
-  else if (spec.name == std::string_view("cfo_hz"))        ctl.shadow.cfo_hz       = static_cast<float>(value);
-  else if (spec.name == std::string_view("tap0_delay_samples")) ctl.shadow.tap0_delay_samples = static_cast<float>(value);
-  else if (spec.name == std::string_view("tap0_gain_db"))  ctl.shadow.tap0_gain_db = static_cast<float>(value);
-  else if (spec.name == std::string_view("tap0_phase_rad"))ctl.shadow.tap0_phase_rad = static_cast<float>(value);
-  else return false;
-
-  // Release-store pairs with the server thread's acquire-load in
-  // snap_mutable_params(). The shadow write above must be visible whenever
-  // the bumped seqno is observed.
-  ctl.seqno.fetch_add(1, std::memory_order_release);
-  return true;
 }
 
 // Default log sink: one line to std::cout per applied update or rejection.
@@ -279,40 +246,27 @@ std::string make_error_reply(const std::string& msg)
   return std::string("{\"ok\":false,\"error\":\"") + json_escape(msg) + "\"}";
 }
 
-// v2.1: REP body that includes the link's expected apply slot. The slot
-// is read from ctl.current_slot (last value the server thread wrote);
-// scheduled-in-future updates report take_effect_at_slot instead. The
-// field is informational — the actual apply slot may differ by ±1 due
-// to the snap-thread / control-thread race.
-std::string make_success_reply_v2(std::uint32_t seqno,
-                                  const BrokerLinkControl& ctl)
+// The fields every applied update reports, without the surrounding braces.
+// `applied_at_slot` and `retimed_pending` are described at LinkUpdateResult.
+//
+// A tap profile clears the delay lines, and the link's output is usable again
+// one window later at the earliest. `warmup_until_slot` is that estimate, so a
+// caller knows roughly when warmup ends without reading the log. The exact end
+// is in the event=control_warmup_begin log line and in telemetry.
+std::string update_reply_fields(const LinkUpdateResult& result, bool clears_delay_lines)
 {
-  const std::uint64_t now = ctl.current_slot.load(std::memory_order_relaxed);
-  const std::uint64_t apply_at = ctl.take_effect_at_slot > now
-                                 ? ctl.take_effect_at_slot
-                                 : now;
-  return std::string("{\"ok\":true,\"seqno\":") + std::to_string(seqno) +
-         ",\"applied_at_slot\":" + std::to_string(apply_at) + "}";
+  std::string out = "\"seqno\":" + std::to_string(result.seqno) +
+                    ",\"applied_at_slot\":" + std::to_string(result.applied_at_slot) +
+                    ",\"retimed_pending\":" + (result.retimed_pending ? "true" : "false");
+  if (clears_delay_lines) {
+    out += ",\"warmup_until_slot\":" + std::to_string(result.applied_at_slot + 1);
+  }
+  return out;
 }
 
-// v2.2 W3: REP for profile_swap REQs. Same fields as the scalar reply
-// PLUS a conservative warmup window estimate: warmup_until_slot =
-// apply_at + 1 (one slot covers the warmup for any production
-// topology where slot count >> delay_line size). The exact value is
-// authoritatively logged via event=control_warmup_begin on the
-// backend; this REP field is a hint so the caller doesn't need to tail
-// the broker log to know roughly when warmup ends.
-std::string make_profile_swap_reply(std::uint32_t seqno,
-                                    const BrokerLinkControl& ctl)
+std::string make_update_reply(const LinkUpdateResult& result, bool clears_delay_lines)
 {
-  const std::uint64_t now = ctl.current_slot.load(std::memory_order_relaxed);
-  const std::uint64_t apply_at = ctl.take_effect_at_slot > now
-                                 ? ctl.take_effect_at_slot
-                                 : now;
-  const std::uint64_t warmup_end = apply_at + 1;
-  return std::string("{\"ok\":true,\"seqno\":") + std::to_string(seqno) +
-         ",\"applied_at_slot\":" + std::to_string(apply_at) +
-         ",\"warmup_until_slot\":" + std::to_string(warmup_end) + "}";
+  return "{\"ok\":true," + update_reply_fields(result, clears_delay_lines) + "}";
 }
 
 }  // namespace
@@ -365,6 +319,7 @@ ControlServer::Stats ControlServer::stats() const
   s.msgs_received     = msgs_received_.load(std::memory_order_relaxed);
   s.updates_applied   = updates_applied_.load(std::memory_order_relaxed);
   s.updates_rejected  = updates_rejected_.load(std::memory_order_relaxed);
+  s.updates_retimed   = updates_retimed_.load(std::memory_order_relaxed);
   s.batches_committed = batches_committed_.load(std::memory_order_relaxed);
   s.batches_aborted   = batches_aborted_.load(std::memory_order_relaxed);
   s.telemetry_frames  = telemetry_frames_.load(std::memory_order_relaxed);
@@ -383,9 +338,7 @@ ControlServer::Stats ControlServer::stats() const
 }
 
 // ────────────────────────────────────────────────────────────────────────
-// v2.0-F2 helpers — message-type dispatch + profile_swap parsing.
-// Eligibility checks (force flag vs. has-leading-tdl on the chain) move
-// to F3's snap path, where the backend has the chain shape on hand.
+// Request helpers: message-type dispatch and field parsing.
 // ────────────────────────────────────────────────────────────────────────
 
 namespace {
@@ -446,6 +399,7 @@ struct HandlerContext {
   const ControlServer::LinkMap& link_map;
   std::atomic<std::uint64_t>&   updates_applied;
   std::atomic<std::uint64_t>&   updates_rejected;
+  std::atomic<std::uint64_t>&   updates_retimed;
   std::atomic<std::uint64_t>&   batches_committed;
   std::atomic<std::uint64_t>&   batches_aborted;
   const std::function<void(std::string_view)>& logger;
@@ -503,6 +457,45 @@ ControlServer::StagedBatch* resolve_optional_batch(
   return &it->second;
 }
 
+// Reads the optional take_effect_at_slot field. 0, the value when the field is
+// absent, means the next window. Returns false and fills `rejected_reply` when
+// the field is not a window index: a whole number from 0 to 2^53, the range in
+// which a JSON number is exact.
+bool read_take_effect_at_slot(HandlerContext& ctx,
+                              const std::unordered_map<std::string, JsonValue>& fields,
+                              const std::string& prefix, std::uint64_t& slot,
+                              std::string& rejected_reply)
+{
+  double value = 0.0;
+  try {
+    value = get_number(fields, "take_effect_at_slot", 0.0);
+  } catch (const std::exception& e) {
+    rejected_reply = emit_rejection(ctx, e.what());
+    return false;
+  }
+  if (value < 0.0) {
+    rejected_reply = emit_rejection(ctx, prefix + "take_effect_at_slot must be >= 0");
+    return false;
+  }
+  constexpr double kLargestExactSlot = 9007199254740992.0; // 2^53
+  if (!(value <= kLargestExactSlot) || value != std::floor(value)) {
+    rejected_reply = emit_rejection(
+        ctx, prefix + "take_effect_at_slot must be a whole number of at most 2^53");
+    return false;
+  }
+  slot = static_cast<std::uint64_t>(value);
+  return true;
+}
+
+// Counts one update that update_link() applied.
+void count_applied(HandlerContext& ctx, const LinkUpdateResult& result)
+{
+  ctx.updates_applied.fetch_add(1, std::memory_order_relaxed);
+  if (result.retimed_pending) {
+    ctx.updates_retimed.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 std::string handle_scalar_update(
     HandlerContext& ctx,
     const std::unordered_map<std::string, JsonValue>& fields)
@@ -536,6 +529,14 @@ std::string handle_scalar_update(
         "matrix; a tap-scope update would erase it (scalar params like path_loss_db are fine)");
   }
 
+  // The CUDA backend stages this link's lanes on the host from the configured
+  // taps, so a tap value sent here would change no output.
+  if (!it_ctl->second->taps_updatable && (param.rfind("tap0_", 0) == 0 || param == "los_k_db")) {
+    return emit_rejection(ctx,
+        "link " + link_id + " is staged on the host, which reads the configured taps; " +
+        param + " cannot take effect on it");
+  }
+
   const ParamSpec* spec = find_param_spec(param);
   if (spec == nullptr) {
     return emit_rejection(ctx, "unknown param: " + param);
@@ -545,20 +546,11 @@ std::string handle_scalar_update(
         "param '" + param + "' value " + format_double(value) + " out of range ["
         + format_double(spec->min) + ", " + format_double(spec->max) + "]");
   }
-  if (spec->is_int && std::trunc(value) != value) {
-    return emit_rejection(ctx, "param '" + param + "' requires an integer value");
-  }
 
-  // v2.1: optional take_effect_at_slot — if omitted, snap applies ASAP
-  // (preserves v1 semantics). Validated as a non-negative number.
-  double tea = 0.0;
-  try {
-    tea = get_number(fields, "take_effect_at_slot", 0.0);
-  } catch (const std::exception& e) {
-    return emit_rejection(ctx, e.what());
-  }
-  if (tea < 0.0) {
-    return emit_rejection(ctx, "take_effect_at_slot must be >= 0");
+  std::uint64_t take_effect = 0;
+  std::string slot_rejection;
+  if (!read_take_effect_at_slot(ctx, fields, "", take_effect, slot_rejection)) {
+    return slot_rejection;
   }
 
   // v2.3: optional batch_id. If present + batch open, stage the op
@@ -590,17 +582,13 @@ std::string handle_scalar_update(
     return std::string("{\"ok\":true,\"staged\":true}");
   }
 
-  const double old_value = read_shadow(*it_ctl->second, *spec);
-  // Write the apply-slot gate before bumping seqno so the snap sees both
-  // under one acquire-load.
-  it_ctl->second->take_effect_at_slot = static_cast<std::uint64_t>(tea);
-  if (!apply_update(*it_ctl->second, *spec, value)) {
-    return emit_rejection(ctx, "internal: failed to apply update");
-  }
-
-  ctx.updates_applied.fetch_add(1, std::memory_order_relaxed);
-  const std::uint32_t observed_seqno =
-      it_ctl->second->seqno.load(std::memory_order_relaxed);
+  float old_value = 0.0F;
+  const LinkUpdateResult result =
+      update_link(*it_ctl->second, take_effect, [&](LinkUpdate& update) {
+        old_value = update.values.*(spec->field);
+        update.values.*(spec->field) = static_cast<float>(value);
+      });
+  count_applied(ctx, result);
 
   if (ctx.logger) {
     std::ostringstream o;
@@ -608,11 +596,11 @@ std::string handle_scalar_update(
       << " param=" << param
       << " old=" << format_double(old_value)
       << " new=" << format_double(value)
-      << " seqno=" << observed_seqno
-      << " take_effect_at_slot=" << static_cast<std::uint64_t>(tea);
+      << " seqno=" << result.seqno
+      << " take_effect_at_slot=" << take_effect;
     ctx.logger(o.str());
   }
-  return make_success_reply_v2(observed_seqno, *it_ctl->second);
+  return make_update_reply(result, /*clears_delay_lines=*/false);
 }
 
 // M4.4: replace a link's spatial correlation at a slot boundary.
@@ -736,26 +724,38 @@ std::string handle_correlation_swap(
   }
 
   std::uint64_t take_effect = 0;
-  try {
-    take_effect = static_cast<std::uint64_t>(get_number(fields, "take_effect_at_slot", 0.0));
-  } catch (const std::exception& e) {
-    return emit_rejection(ctx, e.what());
+  std::string slot_rejection;
+  if (!read_take_effect_at_slot(ctx, fields, "correlation_swap: ", take_effect, slot_rejection)) {
+    return slot_rejection;
   }
 
-  ctl.shadow_correlation = staged;
-  ctl.correlation_pending = true;
-  ctl.take_effect_at_slot = take_effect;
-  const std::uint32_t seqno = ctl.seqno.fetch_add(1, std::memory_order_release) + 1;
+  std::string maybe_reject;
+  ControlServer::StagedBatch* target = resolve_optional_batch(ctx, fields, &maybe_reject);
+  if (target == reinterpret_cast<ControlServer::StagedBatch*>(-1)) {
+    return maybe_reject;
+  }
+  if (target != nullptr) {
+    ControlServer::StagedOp op;
+    op.kind = ControlServer::StagedOp::Kind::CorrelationSwap;
+    op.link_id = link_id;
+    op.correlation = staged;
+    target->ops.push_back(std::move(op));
+    ctx.updates_applied.fetch_add(1, std::memory_order_relaxed);
+    return "{\"ok\":true,\"staged\":true}";
+  }
 
-  std::ostringstream o;
-  o << "event=control_update link_id=" << link_id << " param=correlation_swap kind=" << kind
-    << " lanes=" << staged.lanes << " seqno=" << seqno
-    << " take_effect_at_slot=" << take_effect << '\n';
-  ctx.logger(o.str());
-  ctx.updates_applied.fetch_add(1, std::memory_order_relaxed);
-  // Same reply shape as every other handler: a client that already parses
-  // profile_swap replies parses this one.
-  return std::string("{\"ok\":true,\"seqno\":") + std::to_string(seqno) + "}";
+  const LinkUpdateResult result = update_link(
+      ctl, take_effect, [&](LinkUpdate& update) { update.set_correlation(staged); });
+  count_applied(ctx, result);
+
+  if (ctx.logger) {
+    std::ostringstream o;
+    o << "event=control_update link_id=" << link_id << " param=correlation_swap kind=" << kind
+      << " lanes=" << staged.lanes << " seqno=" << result.seqno
+      << " take_effect_at_slot=" << take_effect;
+    ctx.logger(o.str());
+  }
+  return make_update_reply(result, /*clears_delay_lines=*/false);
 }
 
 std::string handle_profile_swap(
@@ -864,23 +864,35 @@ std::string handle_profile_swap(
     }
   }
 
-  // Optional take_effect_at_slot. v2.1 will honour this; F2 just stores it.
-  double tea = 0.0;
-  try {
-    tea = get_number(fields, "take_effect_at_slot", 0.0);
-  } catch (const std::exception& e) {
-    return emit_rejection(ctx, e.what());
-  }
-  if (tea < 0.0) {
-    return emit_rejection(ctx, "profile_swap: take_effect_at_slot must be >= 0");
+  std::uint64_t take_effect = 0;
+  std::string slot_rejection;
+  if (!read_take_effect_at_slot(ctx, fields, "profile_swap: ", take_effect, slot_rejection)) {
+    return slot_rejection;
   }
 
-  // Optional force flag. F3 consumes it at snap time to override the
-  // chain-eligibility check (default reject for non-tdl-leading chains).
+  // A profile that cannot take effect is rejected here, while the caller can
+  // still be told. `force` stores it all the same.
   try {
     staged.force = get_bool(fields, "force", false);
   } catch (const std::exception& e) {
     return emit_rejection(ctx, e.what());
+  }
+  if (!it_ctl->second->taps_updatable && !staged.force) {
+    return emit_rejection(ctx,
+        "profile_swap: link " + link_id + " is staged on the host, which reads the "
+        "configured taps; a tap profile cannot take effect on it (send force to store it "
+        "all the same)");
+  }
+  if (!profile_can_take_effect(*it_ctl->second, staged.force)) {
+    return emit_rejection(ctx,
+        "profile_swap: link " + link_id + " has no leading tdl step, so a tap profile "
+        "cannot take effect on it (send force to store it all the same)");
+  }
+  if (!profile_fits_fading(*it_ctl->second, staged.n_taps)) {
+    return emit_rejection(ctx,
+        "profile_swap: link " + link_id + " fades and has a fading process for " +
+        std::to_string(it_ctl->second->fading_taps_hint) + " taps; the profile has " +
+        std::to_string(staged.n_taps));
   }
 
   // v2.3: optional batch_id. Same staging semantics as scalar updates.
@@ -907,17 +919,9 @@ std::string handle_profile_swap(
     return std::string("{\"ok\":true,\"staged\":true}");
   }
 
-  // Commit to the shadow. Single writer → no lock; seqno bump publishes
-  // the writes with release semantics, paired with the snap's acquire.
-  BrokerLinkControl& ctl = *it_ctl->second;
-  ctl.shadow_profile      = staged;
-  ctl.profile_pending     = true;
-  ctl.matrix_profile_pending = false;
-  ctl.take_effect_at_slot = static_cast<std::uint64_t>(tea);
-  ctl.seqno.fetch_add(1, std::memory_order_release);
-
-  ctx.updates_applied.fetch_add(1, std::memory_order_relaxed);
-  const std::uint32_t observed_seqno = ctl.seqno.load(std::memory_order_relaxed);
+  const LinkUpdateResult result = update_link(
+      *it_ctl->second, take_effect, [&](LinkUpdate& update) { update.set_profile(staged); });
+  count_applied(ctx, result);
 
   if (ctx.logger) {
     std::ostringstream o;
@@ -925,11 +929,11 @@ std::string handle_profile_swap(
       << " param=profile_swap"
       << " n_taps=" << staged.n_taps
       << " fading=" << (staged.fading_enabled ? "1" : "0")
-      << " seqno=" << observed_seqno
-      << " take_effect_at_slot=" << static_cast<std::uint64_t>(tea);
+      << " seqno=" << result.seqno
+      << " take_effect_at_slot=" << take_effect;
     ctx.logger(o.str());
   }
-  return make_profile_swap_reply(observed_seqno, ctl);
+  return make_update_reply(result, /*clears_delay_lines=*/true);
 }
 
 std::string handle_matrix_profile_swap(
@@ -946,7 +950,7 @@ std::string handle_matrix_profile_swap(
     return emit_rejection(ctx, "unknown link_id: " + link_id);
   }
   BrokerLinkControl& ctl = *it_ctl->second;
-  if (!ctl.matrix_profile_supported) {
+  if (!ctl.taps_updatable) {
     return emit_rejection(ctx,
         "matrix_profile_swap: dynamic matrices require the CUDA device-channel route; "
         "this link uses unsupported host staging");
@@ -992,15 +996,21 @@ std::string handle_matrix_profile_swap(
   }
 
   bool force = false;
-  double tea = 0.0;
   try {
     force = get_bool(fields, "force", false);
-    tea = get_number(fields, "take_effect_at_slot", 0.0);
   } catch (const std::exception& e) {
     return emit_rejection(ctx, e.what());
   }
-  if (tea < 0.0) {
-    return emit_rejection(ctx, "matrix_profile_swap: take_effect_at_slot must be >= 0");
+  if (!profile_can_take_effect(ctl, force)) {
+    return emit_rejection(ctx,
+        "matrix_profile_swap: link " + link_id + " has no leading tdl step, so a tap "
+        "profile cannot take effect on it (send force to store it all the same)");
+  }
+  std::uint64_t take_effect = 0;
+  std::string slot_rejection;
+  if (!read_take_effect_at_slot(ctx, fields, "matrix_profile_swap: ", take_effect,
+                                slot_rejection)) {
+    return slot_rejection;
   }
 
   MatrixProfileShadow staged{};
@@ -1049,6 +1059,12 @@ std::string handle_matrix_profile_swap(
     auto& profile = staged.lanes[lane_index];
     profile.n_taps = static_cast<int>(it_taps->second.arr.size());
     profile.force = force;
+    if (!profile_fits_fading(ctl, profile.n_taps)) {
+      return emit_rejection(ctx,
+          "matrix_profile_swap: link " + link_id + " fades and has a fading process for " +
+          std::to_string(ctl.fading_taps_hint) + " taps; a lane profile has " +
+          std::to_string(profile.n_taps));
+    }
     for (std::size_t tap_index = 0; tap_index < it_taps->second.arr.size(); ++tap_index) {
       const auto& tap_value = it_taps->second.arr[tap_index];
       if (tap_value.kind != JsonValue::Kind::Object) {
@@ -1110,20 +1126,17 @@ std::string handle_matrix_profile_swap(
     return "{\"ok\":true,\"staged\":true}";
   }
 
-  ctl.shadow_matrix_profile = staged;
-  ctl.matrix_profile_pending = true;
-  ctl.profile_pending = false;
-  ctl.take_effect_at_slot = static_cast<std::uint64_t>(tea);
-  const std::uint32_t seqno = ctl.seqno.fetch_add(1, std::memory_order_release) + 1;
-  ctx.updates_applied.fetch_add(1, std::memory_order_relaxed);
+  const LinkUpdateResult result = update_link(
+      ctl, take_effect, [&](LinkUpdate& update) { update.set_matrix_profile(staged); });
+  count_applied(ctx, result);
   if (ctx.logger) {
     std::ostringstream o;
     o << "event=control_update link_id=" << link_id
       << " param=matrix_profile_swap nt=" << nt << " nr=" << nr
-      << " seqno=" << seqno;
+      << " seqno=" << result.seqno;
     ctx.logger(o.str());
   }
-  return make_profile_swap_reply(seqno, ctl);
+  return make_update_reply(result, /*clears_delay_lines=*/true);
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -1173,98 +1186,84 @@ std::string handle_batch_commit(
     return emit_rejection(ctx, "batch_commit: unknown id: " + bid);
   }
 
-  // Optional take_effect_at_slot — overrides any per-staged-message value.
-  double tea = 0.0;
-  try {
-    tea = get_number(fields, "take_effect_at_slot", 0.0);
-  } catch (const std::exception& e) {
-    return emit_rejection(ctx, e.what());
+  // The commit's take_effect_at_slot is the one that counts: a value sent with
+  // a staged request is not kept.
+  std::uint64_t apply_at = 0;
+  std::string slot_rejection;
+  if (!read_take_effect_at_slot(ctx, fields, "batch_commit: ", apply_at, slot_rejection)) {
+    return slot_rejection;
   }
-  if (tea < 0.0) {
-    return emit_rejection(ctx, "batch_commit: take_effect_at_slot must be >= 0");
-  }
-  const std::uint64_t apply_at = static_cast<std::uint64_t>(tea);
 
-  // Apply staged ops in order. Per-link single-writer invariant holds:
-  // each ctl is written serially within this control thread, then its
-  // seqno bumped. The plan's "same per-link slot index" guarantee falls
-  // out of every link's ctl.take_effect_at_slot getting `apply_at` here.
-  std::size_t applied_count = 0;
-  std::unordered_map<std::string, std::uint32_t> committed_seqnos;
-  std::unordered_map<std::string, std::uint64_t> committed_warmup_until_slots;
-  for (auto& op : it_batch->second.ops) {
-    auto it_ctl = ctx.link_map.find(op.link_id);
-    if (it_ctl == ctx.link_map.end() || it_ctl->second == nullptr) {
-      // A link disappearing mid-batch is exceedingly unusual — log + skip.
-      if (ctx.logger) {
-        ctx.logger(std::string("event=control_error reason=\"batch_commit: link vanished mid-batch: ") +
-                   op.link_id + "\"");
+  // The staged operations of one link are applied by one update_link() call,
+  // in the order they were staged. They take effect in one window: the node
+  // thread takes all of them or none.
+  struct LinkOps {
+    const std::string* link_id = nullptr;
+    BrokerLinkControl* ctl = nullptr;
+    std::vector<const ControlServer::StagedOp*> ops;
+    bool clears_delay_lines = false;
+    LinkUpdateResult result;
+  };
+  std::vector<LinkOps> links;
+  for (const auto& op : it_batch->second.ops) {
+    auto link = std::find_if(links.begin(), links.end(),
+                             [&](const LinkOps& l) { return *l.link_id == op.link_id; });
+    if (link == links.end()) {
+      links.push_back(LinkOps{.link_id = &op.link_id, .ctl = ctx.link_map.at(op.link_id)});
+      link = std::prev(links.end());
+    }
+    link->ops.push_back(&op);
+    link->clears_delay_lines |= op.kind == ControlServer::StagedOp::Kind::ProfileSwap ||
+                                op.kind == ControlServer::StagedOp::Kind::MatrixProfileSwap;
+  }
+  for (auto& link : links) {
+    link.result = update_link(*link.ctl, apply_at, [&](LinkUpdate& update) {
+      for (const ControlServer::StagedOp* op : link.ops) {
+        switch (op->kind) {
+          case ControlServer::StagedOp::Kind::Scalar:
+            update.values.*(find_param_spec(op->param)->field) = static_cast<float>(op->value);
+            break;
+          case ControlServer::StagedOp::Kind::ProfileSwap:
+            update.set_profile(op->profile);
+            break;
+          case ControlServer::StagedOp::Kind::MatrixProfileSwap:
+            update.set_matrix_profile(op->matrix_profile);
+            break;
+          case ControlServer::StagedOp::Kind::CorrelationSwap:
+            update.set_correlation(op->correlation);
+            break;
+        }
       }
-      continue;
+    });
+    if (link.result.retimed_pending) {
+      ctx.updates_retimed.fetch_add(1, std::memory_order_relaxed);
     }
-    BrokerLinkControl& ctl = *it_ctl->second;
-    ctl.take_effect_at_slot = apply_at;
-    if (op.kind == ControlServer::StagedOp::Kind::Scalar) {
-      const ParamSpec* spec = find_param_spec(op.param);
-      if (spec == nullptr) continue;   // shouldn't happen — validated at stage time
-      apply_update(ctl, *spec, op.value);
-    } else if (op.kind == ControlServer::StagedOp::Kind::ProfileSwap) {
-      ctl.shadow_profile = op.profile;
-      ctl.profile_pending = true;
-      ctl.matrix_profile_pending = false;
-      ctl.seqno.fetch_add(1, std::memory_order_release);
-      const std::uint64_t current_slot =
-          ctl.current_slot.load(std::memory_order_relaxed);
-      const std::uint64_t effective_slot =
-          apply_at > current_slot ? apply_at : current_slot + 1;
-      // Same conservative one-slot hint as the single profile_swap REP.
-      // Runtime telemetry remains authoritative if a topology needs a
-      // longer delay-line fill.
-      committed_warmup_until_slots[op.link_id] = effective_slot + 1;
-    } else {
-      ctl.shadow_matrix_profile = op.matrix_profile;
-      ctl.matrix_profile_pending = true;
-      ctl.profile_pending = false;
-      ctl.seqno.fetch_add(1, std::memory_order_release);
-      const std::uint64_t current_slot =
-          ctl.current_slot.load(std::memory_order_relaxed);
-      const std::uint64_t effective_slot =
-          apply_at > current_slot ? apply_at : current_slot + 1;
-      committed_warmup_until_slots[op.link_id] = effective_slot + 1;
-    }
-    committed_seqnos[op.link_id] = ctl.seqno.load(std::memory_order_acquire);
-    ++applied_count;
   }
 
   ctx.batches_committed.fetch_add(1, std::memory_order_relaxed);
   if (ctx.logger) {
     std::ostringstream o;
     o << "event=control_batch_commit id=" << bid
-      << " link_count=" << applied_count
+      << " link_count=" << links.size()
       << " apply_at_slot=" << apply_at;
     ctx.logger(o.str());
   }
 
-  ctx.open_batches->erase(it_batch);
   std::ostringstream rep;
   rep << "{\"ok\":true,\"batch_id\":\"" << json_escape(bid)
       << "\",\"backend\":\""
       << json_escape(ctx.backend_name.empty() ? "unknown" : ctx.backend_name)
-      << "\",\"link_count\":" << applied_count
+      << "\",\"link_count\":" << links.size()
       << ",\"apply_at_slot\":" << apply_at << ",\"links\":[";
   bool first = true;
-  for (const auto& [link_id, seqno] : committed_seqnos) {
+  for (const auto& link : links) {
     if (!first) rep << ',';
     first = false;
-    rep << "{\"link_id\":\"" << json_escape(link_id)
-        << "\",\"seqno\":" << seqno;
-    const auto warmup = committed_warmup_until_slots.find(link_id);
-    if (warmup != committed_warmup_until_slots.end()) {
-      rep << ",\"warmup_until_slot\":" << warmup->second;
-    }
-    rep << '}';
+    rep << "{\"link_id\":\"" << json_escape(*link.link_id) << "\","
+        << update_reply_fields(link.result, link.clears_delay_lines) << '}';
   }
   rep << "]}";
+  ctx.open_batches->erase(it_batch);
   return rep.str();
 }
 
@@ -1301,7 +1300,7 @@ std::string ControlServer::handle_message(const std::string& request_body)
 {
   msgs_received_.fetch_add(1, std::memory_order_relaxed);
 
-  HandlerContext ctx{link_map_, updates_applied_, updates_rejected_,
+  HandlerContext ctx{link_map_, updates_applied_, updates_rejected_, updates_retimed_,
                      batches_committed_, batches_aborted_,
                      config_.logger, &open_batches_,
                      config_.warmup_cap_slots, config_.backend_name};
@@ -1459,6 +1458,15 @@ void ControlServer::run_telemetry_loop()
         << "\"matrix_profile_active\":"
         <<   (ts.matrix_profile_active ? "true" : "false") << ","
         << "\"array\":{\"nt\":" << ts.nt << ",\"nr\":" << ts.nr << "},"
+        << "\"pruning\":{\"active\":" << (ts.active ? "true" : "false") << ",\"gain_db\":";
+      // A link with no gain at all has a gain of minus infinity in dB, which
+      // JSON cannot carry.
+      if (std::isfinite(ts.gain_db)) {
+        f << ts.gain_db;
+      } else {
+        f << "null";
+      }
+      f << "},"
         << "\"warmup_until_slot\":" << ts.warmup_until_slot << ","
         << "\"warmup_event_seq\":" << ts.warmup_event_seq << ","
         << "\"warmup_profile_seqno\":" << ts.warmup_profile_seqno << ","

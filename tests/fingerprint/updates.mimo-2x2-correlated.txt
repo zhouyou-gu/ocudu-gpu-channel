@@ -1,0 +1,5 @@
+# Channel updates for use_cases/configs/topologies/channel_models/topology.mimo-2x2-correlated.cuda.yaml.
+# Format: <window> <JSON request>.
+2 {"type":"correlation_swap","link_id":"gnb>ue:tdl_a_corr","kind":"kronecker","tx":[{"i":0,"j":1,"re":0.2,"im":0.1}]}
+4 {"link_id":"ue>gnb:tdl_a_corr","param":"tap0_gain_db","value":-3}
+6 {"type":"correlation_swap","link_id":"gnb>ue:tdl_a_corr","kind":"iid"}

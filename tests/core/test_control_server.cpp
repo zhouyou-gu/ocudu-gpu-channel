@@ -36,6 +36,14 @@ bool contains(const std::string& haystack, const std::string& needle)
   return haystack.find(needle) != std::string::npos;
 }
 
+// A link whose chain starts with a tdl step, so it accepts tap profiles.
+std::unique_ptr<ocg::BrokerLinkControl> make_control()
+{
+  auto control = std::make_unique<ocg::BrokerLinkControl>();
+  control->chain_has_leading_tdl = true;
+  return control;
+}
+
 bool nearly(float a, float b, float tol = 1e-6F)
 {
   return std::fabs(a - b) <= tol;
@@ -47,8 +55,8 @@ int main()
 {
   // Allocate two link controls — heap-allocated so the link_map can hold
   // stable pointers across re-binds.
-  auto ctl_a = std::make_unique<ocg::BrokerLinkControl>();
-  auto ctl_b = std::make_unique<ocg::BrokerLinkControl>();
+  auto ctl_a = make_control();
+  auto ctl_b = make_control();
 
   ocg::ControlServer::LinkMap link_map = {
       {"ue0-gnb0", ctl_a.get()},
@@ -302,8 +310,8 @@ int main()
             "ctl.take_effect_at_slot persisted");
   }
 
-  // Case 23: scalar update with no take_effect_at_slot — applied_at_slot = 0
-  // (current_slot of an unused link is 0).
+  // Case 23: scalar update with no take_effect_at_slot. The link has opened
+  // no window, so the update takes effect in window 0.
   {
     const std::string reply = server.handle_message(
         R"({"link_id":"ue1-gnb0","param":"path_loss_db","value":3.0})");
@@ -440,7 +448,7 @@ int main()
   // to clash. If this test ever flakes from port collisions, switch to
   // ipc://${TMPDIR}/<unique>.
   {
-    auto ctl_z = std::make_unique<ocg::BrokerLinkControl>();
+    auto ctl_z = make_control();
     ocg::ControlServer::LinkMap zmq_map = {{"ue9-gnb9", ctl_z.get()}};
     ocg::ControlServerConfig zmq_cfg;
     zmq_cfg.endpoint = "tcp://127.0.0.1:5570";
@@ -476,9 +484,13 @@ int main()
     const std::string reply(buf, static_cast<std::size_t>(rcvd));
     require(contains(reply, "\"ok\":true"), "ZMQ round-trip should return ok:true");
 
-    // Verify the shadow actually updated.
-    require(nearly(ctl_z->shadow.path_loss_db, -15.0F),
-            "shadow should reflect ZMQ-delivered update");
+    // Verify the pending values changed. The server thread wrote them, so
+    // they are read under the link's mutex, as the node thread reads them.
+    {
+      const std::lock_guard<std::mutex> lock(ctl_z->mutex);
+      require(nearly(ctl_z->shadow.path_loss_db, -15.0F),
+              "pending values should reflect the update delivered over ZMQ");
+    }
     require(ctl_z->seqno.load() == 1, "seqno bumped via the wire path");
 
     zmq_close(sock);
@@ -490,8 +502,8 @@ int main()
   // Batch profile ACKs expose the same per-link warm-up hint as a direct
   // profile_swap so read-only observers can distinguish applied from usable.
   {
-    auto ctl = std::make_unique<ocg::BrokerLinkControl>();
-    ctl->current_slot.store(41);
+    auto ctl = make_control();
+    ctl->next_slot.store(42); // the link has opened window 41
     ocg::ControlServer::LinkMap m = {{"batch-warmup", ctl.get()}};
     ocg::ControlServerConfig c;
     c.endpoint = "inproc://test-batch-warmup-hint";
@@ -512,7 +524,7 @@ int main()
   }
 
   {
-    auto ctl = std::make_unique<ocg::BrokerLinkControl>();
+    auto ctl = make_control();
     // Mimic what the backend writes at prepare(): a link whose
     // ring is 4096 samples deep but whose slot count is 1024 →
     // warmup span = 4 slots.
@@ -539,7 +551,7 @@ int main()
 
   // ── v2.2 follow-on: warmup span within cap → accepted ─────────────────
   {
-    auto ctl = std::make_unique<ocg::BrokerLinkControl>();
+    auto ctl = make_control();
     ctl->dl_size_samples_hint = 128;
     ctl->slot_count_hint      = 23040;   // production-typical → 1-slot warmup
 
@@ -563,8 +575,8 @@ int main()
   // backend snap path does), subscribe with a real ZMQ_SUB socket, and
   // assert the JSON frame contents + topic-prefix filtering.
   {
-    auto t_a = std::make_unique<ocg::BrokerLinkControl>();
-    auto t_b = std::make_unique<ocg::BrokerLinkControl>();
+    auto t_a = make_control();
+    auto t_b = make_control();
 
     // Pre-populate telemetry snapshots so the publisher has something
     // meaningful to emit. The publisher runs at telemetry_rate_hz so
@@ -585,6 +597,8 @@ int main()
       s.live.path_loss_db = 5.0F;
       s.live.awgn_snr_db  = 12.5F;
       s.profile_active    = true;
+      s.active            = false;
+      s.gain_db           = -70.5;
       s.warmup_event_seq = 3;
       s.warmup_profile_seqno = 11;
       s.warmup_begin_slot = 198;
@@ -666,6 +680,9 @@ int main()
                 "v3.0: telemetry frame names link-B");
         require(frame.find("\"profile_active\":true") != std::string::npos,
                 "v3.0: telemetry frame reports profile_active=true for link-B");
+        require(frame.find("\"pruning\":{\"active\":false,\"gain_db\":-70.5}") !=
+                    std::string::npos,
+                "telemetry reports that the link is pruned, and its gain");
         require(frame.find("\"warmup_event_seq\":3") != std::string::npos,
                 "telemetry retains the latest warmup cycle sequence");
         require(frame.find("\"warmup_profile_seqno\":11") != std::string::npos,
@@ -775,7 +792,7 @@ int main()
       "lanes":[{"rx_port":0,"tx_port":0,"taps":[{"delay_samples":5}]}]})";
     const auto before = ctl_b->seqno.load();
     const bool pending = ctl_b->matrix_profile_pending;
-    ctl_b->matrix_profile_supported = false;
+    ctl_b->taps_updatable = false;
     const auto reply = server.handle_message(request);
     require(contains(reply, "host staging"), "unsupported route rejected explicitly");
     require(ctl_b->seqno.load() == before && ctl_b->matrix_profile_pending == pending,
@@ -784,7 +801,7 @@ int main()
     require(contains(server.handle_message(request), "host staging"), "batch rejects unsupported route");
     server.handle_message(R"({"type":"batch_abort","batch_id":"unsupported"})");
     require(ctl_b->seqno.load() == before, "aborted batch cannot advance sequence");
-    ctl_b->matrix_profile_supported = true;
+    ctl_b->taps_updatable = true;
     require(contains(server.handle_message(request), "\"ok\":true"), "control recovers after rejected batch");
   }
 

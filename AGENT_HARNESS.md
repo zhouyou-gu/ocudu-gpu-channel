@@ -18,6 +18,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Local source is canonical; the RTX 5090 workstation is a reproducible validation mirror. Keep remote builds, dependencies, logs, captures and datasets outside tracked source unless deliberately promoted.
 - For demo handoffs to a fresh machine, assume only its factory OS and vendor driver. Specify installation before first use of each added tool; keep existing-container details separate and distinguish tested runtime steps from untested fresh-host provisioning.
 - Run all validation on the RTX 5090, including CPU reference tests. Do not run backend tests on the user's PC. Run platform-specific benchmarks on the target explicitly requested by the user, matching source revision, workloads and timing definitions across platforms.
+- At the end of every stage of emulator work, also run the unit tests, the fingerprint comparison and the relay stages on the DGX Spark, in a throwaway container and an isolated folder. Do not wait to be asked (user decision, 2026-12-08).
 - Keep workstation credentials in ignored `.config`, with placeholders only in `.config.example`. Load settings through `scripts/remote/common.sh`; run helpers with Bash, never source them from zsh or source `.config` directly.
 - Bootstrap remote dependencies in user space; do not use sudo/apt without an explicit change to that constraint.
 - Build UEs from `https://github.com/zhouyou-gu/srsRAN_4G.git`, pinning each baseline/fixed image to an exact commit. Do not silently substitute upstream or release images.
@@ -67,6 +68,9 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Demonstrate the failure mechanism before fixing it. Use causal or mutation probes; a passing run alone does not prove why the fix works.
 - For rejection tests, satisfy other rules and confirm removing the targeted rule makes the test fail.
 - For behavior-preserving refactors, compare bit-exact output fingerprints against the prior revision as well as running tests.
+- Change a link's pending channel state only through `update_link()`, and read it only under that link's mutex. Run `scripts/remote/cpu-ctest.sh --tsan` after any change to state that two threads touch.
+- A node waits for every incoming edge, pruned or not (user decision, 2026-12-08). Without the wait, two cells joined only by pruned edges drift apart until the rings between them are full; the live two-cell gate showed it.
+- Build one revision per remote build directory. After building another revision in a shared directory, clean it before building the working tree again.
 - Judge stochastic quantities against an ensemble or the exact realization's analytic prediction; state which the test uses. Check analytic expectations before changing tolerances and record measured spread beside them.
 - Compare defect statistics in passing and failing runs before assuming distinct failure states. Check whether protocol silence, such as DTX, is legitimate before treating absence as a fault.
 - Extract probe helpers from shipping source; label any stand-in explicitly.

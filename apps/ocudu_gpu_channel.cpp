@@ -174,6 +174,7 @@ int main(int argc, char** argv)
       std::cout << " control_msgs_received=" << cs.msgs_received
                 << " control_updates_applied=" << cs.updates_applied
                 << " control_updates_rejected=" << cs.updates_rejected
+                << " control_updates_retimed="  << cs.updates_retimed
                 << " control_batches_committed=" << cs.batches_committed
                 << " control_batches_aborted="   << cs.batches_aborted
                 << " telemetry_frames="          << cs.telemetry_frames

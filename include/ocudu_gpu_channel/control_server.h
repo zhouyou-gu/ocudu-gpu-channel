@@ -1,18 +1,16 @@
 #pragma once
-// ZMQ REP control plane for runtime-mutable channel parameters (Phase 3 C3).
+// ZMQ REP control plane for channel updates.
 //
-// External clients send a JSON REQ on the configured endpoint, the server
-// validates the requested param against a whitelist + range, writes the new
-// value into the corresponding BrokerLinkControl::shadow, bumps seqno, and
-// replies with a JSON REP. The per-link server thread observes the seqno
-// advance at the next slot boundary and snaps shadow → live before the
-// kernel runs. See docs/history/designs/runtime-mutable-channel.md for the full design.
+// A client sends a JSON request on the configured endpoint. The server checks
+// it and hands the change to update_link() (runtime_control.h), which writes
+// the link's pending state. The link's node thread takes the pending state at
+// the start of a window. The reply names that window.
 //
-// Threading: ControlServer owns a dedicated background thread for the REP
-// socket loop; it is the only writer to each BrokerLinkControl::shadow.
-// Lookups in `link_map` are read-only after construction so no lock is
-// needed inside the loop. The broker's data-plane threads are never blocked
-// by control-plane traffic.
+// Threading: the server owns one thread for the REP socket loop. Every change
+// to a link's pending state goes through update_link(), under that link's
+// mutex. `link_map` is not changed after construction, so the loop reads it
+// without a lock. A node thread takes a link's mutex only in a window in which
+// an update for that link is waiting.
 
 #include "ocudu_gpu_channel/runtime_control.h"
 
@@ -38,11 +36,10 @@ struct ControlServerConfig {
   // keeps shutdown responsive without burning CPU on empty polls.
   int recv_timeout_ms = 100;
 
-  // Per-message log sink. Default writes one line to std::cout per
-  // applied update or rejection in the existing broker's k=v format
-  // (event=control_update / event=control_error). Tests override this to
-  // capture and assert log content. Pass an empty std::function to
-  // suppress logging entirely.
+  // Per-message log sink. When it is empty, the server writes one line to
+  // std::cout per applied update or rejection, in the broker's k=v format
+  // (event=control_update / event=control_error). Tests set it to capture
+  // the lines. To log nothing, pass a function that does nothing.
   std::function<void(std::string_view)> logger;
 
   // v2.2 follow-on: max slots of warmup the control plane will accept
@@ -102,6 +99,9 @@ public:
     std::uint64_t msgs_received        = 0;
     std::uint64_t updates_applied      = 0;
     std::uint64_t updates_rejected     = 0;
+    // Updates that moved the time of effect of an earlier update that was
+    // still waiting on the same link.
+    std::uint64_t updates_retimed      = 0;
     std::uint64_t batches_committed    = 0;   // v2.3
     std::uint64_t batches_aborted      = 0;   // v2.3
     std::uint64_t telemetry_frames     = 0;   // v3.0
@@ -116,7 +116,7 @@ public:
   // ControlServer instance for the duration between batch_begin and
   // batch_commit/batch_abort.
   struct StagedOp {
-    enum class Kind { Scalar, ProfileSwap, MatrixProfileSwap };
+    enum class Kind { Scalar, ProfileSwap, MatrixProfileSwap, CorrelationSwap };
     Kind        kind = Kind::Scalar;
     std::string link_id;
     // Scalar fields (when kind == Scalar)
@@ -125,6 +125,8 @@ public:
     // Profile fields (when kind == ProfileSwap)
     ProfileShadow profile;
     MatrixProfileShadow matrix_profile;
+    // Correlation factor (when kind == CorrelationSwap)
+    CorrelationShadow correlation;
   };
   struct StagedBatch {
     std::vector<StagedOp> ops;
@@ -137,8 +139,8 @@ public:
   //
   // v2: dispatches on the `type` field of the JSON envelope. Defaults to
   // "scalar" for v1 back-compat. Currently recognised types: "scalar",
-  // "profile_swap", "matrix_profile_swap", "batch_begin", "batch_commit",
-  // "batch_abort".
+  // "profile_swap", "matrix_profile_swap", "correlation_swap", "batch_begin",
+  // "batch_commit", "batch_abort".
   std::string handle_message(const std::string& request_body);
 
 private:
@@ -153,6 +155,7 @@ private:
   mutable std::atomic<std::uint64_t> msgs_received_{0};
   mutable std::atomic<std::uint64_t> updates_applied_{0};
   mutable std::atomic<std::uint64_t> updates_rejected_{0};
+  mutable std::atomic<std::uint64_t> updates_retimed_{0};
   mutable std::atomic<std::uint64_t> batches_committed_{0};
   mutable std::atomic<std::uint64_t> batches_aborted_{0};
   mutable std::atomic<std::uint64_t> telemetry_frames_{0};

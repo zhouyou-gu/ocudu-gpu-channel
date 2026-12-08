@@ -1,3 +1,4 @@
+#include "ocudu_gpu_channel/physical_link.h"
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/mutable_params.h"
 #include "ocudu_gpu_channel/runtime_control.h"
@@ -130,51 +131,40 @@ int main()
                   "binary copy contract; field changes must update the assert.");
   }
 
-  // ── Case 5: shadow → live snap mechanism (C2b) ──────────────────────────
-  // Models one server-thread serve loop: snap reads shadow, copies into
-  // live, advances live_seqno. Subsequent snaps with no shadow change are
-  // no-ops.
+  // ── Case 5: a channel update reaches the values in effect ──────────────
+  // One node thread's view: a window takes the pending values when an update
+  // arrived, and changes nothing when none did.
   {
-    ocg::MutableParams live;
-    live.path_loss_db = 10.0F;
-    live.cfo_hz = 100.0F;
-    std::uint32_t live_seqno = 0;
+    ocg::PhysicalLinkRuntime link;
+    link.live.path_loss_db = 10.0F;
+    link.live.cfo_hz = 100.0F;
+    link.control.shadow = link.live;
+    const auto window = [&] { return ocg::snap_physical_link(link, "link").values_changed; };
 
-    ocg::BrokerLinkControl ctl;
-    ocg::init_broker_link_control(ctl, live);
+    require(!window(), "a window with no update changes nothing");
+    require(nearly(link.live.path_loss_db, 10.0F), "values untouched with no update");
 
-    // First snap on the initial seqno=0 is a no-op (live already == shadow).
-    require(!ocg::snap_mutable_params(live, live_seqno, ctl),
-            "first snap with seqno=0 should be a no-op");
-    require(nearly(live.path_loss_db, 10.0F), "live untouched on no-op snap");
+    const auto first = ocg::update_link(link.control, 0, [](ocg::LinkUpdate& update) {
+      update.values.path_loss_db = -7.5F;
+      update.values.cfo_hz = 250.0F;
+    });
+    require(first.seqno == 1, "the first update has sequence number 1");
+    require(window(), "the next window takes the update");
+    require(nearly(link.live.path_loss_db, -7.5F), "new path_loss in effect");
+    require(nearly(link.live.cfo_hz, 250.0F), "new cfo_hz in effect");
+    require(link.live_seqno == 1, "the node thread took sequence number 1");
 
-    // Simulate a control-plane write: update shadow + bump seqno.
-    ctl.shadow.path_loss_db = -7.5F;
-    ctl.shadow.cfo_hz = 250.0F;
-    ctl.seqno.store(1, std::memory_order_release);
+    require(!window(), "a window after the update changes nothing");
+    require(nearly(link.live.path_loss_db, -7.5F), "values held");
 
-    // Second snap picks up the change.
-    require(ocg::snap_mutable_params(live, live_seqno, ctl),
-            "snap with advanced seqno should report true");
-    require(nearly(live.path_loss_db, -7.5F), "live picks up new path_loss");
-    require(nearly(live.cfo_hz, 250.0F), "live picks up new cfo_hz");
-    require(live_seqno == 1, "live_seqno advanced to 1");
-
-    // Third snap with no further shadow change is a no-op again.
-    require(!ocg::snap_mutable_params(live, live_seqno, ctl),
-            "third snap without seqno bump should be a no-op");
-    require(nearly(live.path_loss_db, -7.5F), "live held at last snapped value");
-
-    // Two writes between snaps: server should see the final value, not the
-    // intermediate one.
-    ctl.shadow.path_loss_db = -3.0F;
-    ctl.seqno.store(2, std::memory_order_release);
-    ctl.shadow.path_loss_db = -1.5F;
-    ctl.seqno.store(3, std::memory_order_release);
-    require(ocg::snap_mutable_params(live, live_seqno, ctl),
-            "snap should pick up batched writes");
-    require(nearly(live.path_loss_db, -1.5F), "live equals final shadow value");
-    require(live_seqno == 3, "live_seqno tracks the observed seqno");
+    // Two updates between windows: the window takes the last one.
+    ocg::update_link(link.control, 0,
+                     [](ocg::LinkUpdate& update) { update.values.path_loss_db = -3.0F; });
+    ocg::update_link(link.control, 0,
+                     [](ocg::LinkUpdate& update) { update.values.path_loss_db = -1.5F; });
+    require(window(), "the window takes both updates");
+    require(nearly(link.live.path_loss_db, -1.5F), "the last value is in effect");
+    require(link.live_seqno == 3, "the node thread took the last sequence number");
   }
 
   std::cout << "test_mutable_params OK\n";

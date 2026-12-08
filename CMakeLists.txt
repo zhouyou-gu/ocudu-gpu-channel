@@ -29,6 +29,7 @@ endif()
 add_library(ocudu_gpu_channel_lib
   src/backend.cpp
   src/broker.cpp
+  src/channel_state.cpp
   src/config.cpp
   src/control_server.cpp
   src/correlation.cpp
@@ -37,6 +38,7 @@ add_library(ocudu_gpu_channel_lib
   src/mutable_params.cpp
   src/prep_executor.cpp
   src/processing.cpp
+  src/runtime_control.cpp
   src/ring.cpp
   src/sample_executor.cpp
 )
@@ -96,6 +98,12 @@ target_link_libraries(ocudu-zmq-sink PRIVATE ocudu_gpu_channel_lib)
 add_executable(ocudu-control-req apps/ocudu_control_req.cpp)
 target_link_libraries(ocudu-control-req PRIVATE ocudu_gpu_channel_lib)
 
+# Prints a fingerprint of the processor's output for one topology, so a change
+# that must not alter the output can be compared with the revision before it.
+# See scripts/remote/fingerprint.sh.
+add_executable(ocudu-channel-fingerprint apps/ocudu_channel_fingerprint.cpp)
+target_link_libraries(ocudu-channel-fingerprint PRIVATE ocudu_gpu_channel_lib)
+
 # M5.2: the multi-port test peer the mission's success criterion names. It owns
 # BOTH ports in one process -- two independent single-port peers would not be
 # one radio, which is the property the multi-port gate exists to check.
@@ -136,6 +144,10 @@ if(OCUDU_GPU_CHANNEL_BUILD_TESTS)
   add_executable(test_control_server tests/core/test_control_server.cpp)
   target_link_libraries(test_control_server PRIVATE ocudu_gpu_channel_lib)
   add_test(NAME control_server COMMAND test_control_server)
+
+  add_executable(test_channel_update tests/core/test_channel_update.cpp)
+  target_link_libraries(test_channel_update PRIVATE ocudu_gpu_channel_lib)
+  add_test(NAME channel_update COMMAND test_channel_update)
 
   add_executable(test_runtime_update_parity tests/core/test_runtime_update_parity.cpp)
   target_link_libraries(test_runtime_update_parity PRIVATE ocudu_gpu_channel_lib)

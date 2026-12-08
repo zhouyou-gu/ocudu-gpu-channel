@@ -49,7 +49,8 @@ void CpuChannelProcessor::prepare_tdl_step(StepState& state, const ModelStep& st
 CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std::string& key,
                                                                        const ModelConfig& model,
                                                                        std::size_t sample_count,
-                                                                       const LaneIdentity& identity)
+                                                                       const LaneIdentity& identity,
+                                                                       bool receiver_row)
 {
   auto it = states_.find(key);
   if (it == states_.end()) {
@@ -61,15 +62,20 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
   }
 
   LinkState& state = it->second;
-  if (state.link == nullptr) {
+  if (state.channel == nullptr) {
     // Bound once, when the state is created. A later call cannot rebind it: a
     // lane belongs to the link it was prepared under, and re-pointing it
     // mid-run is exactly the drift this design removes.
-    state.link = &links_[identity.physical_link_key];
-    state.lane_index = identity.lane_index();
-    state.lane_count = identity.lane_count();
+    if (receiver_row) {
+      ReceiverRowChannel& row = rx_row_channels_[key];
+      row.lane.link = &row.link;
+      state.channel = &row.lane;
+    } else {
+      state.channel = &channel_state_.register_lane(key, identity.physical_link_key,
+                                                    identity.lane_index(), identity.lane_count());
+    }
     const auto los = lane_los_coefficients(model.los_matrix, identity.nt, identity.nr);
-    const CplxD coefficient = los[static_cast<std::size_t>(state.lane_index)];
+    const CplxD coefficient = los[static_cast<std::size_t>(state.channel->lane_index)];
     state.los_coefficient = std::complex<float>(static_cast<float>(coefficient.real()),
                                                 static_cast<float>(coefficient.imag()));
   }
@@ -94,44 +100,38 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
                                           static_cast<int>(i)));
       }
     }
-    // Phase 3 v1: populate runtime-mutable params from YAML. apply_chain_to_link
-    // (post-C2a) reads path_loss_db + cfo_hz from `live`. The control plane
-    // (C3+) writes to `ctl.shadow` and bumps `ctl.seqno`; snap_mutable_params()
-    // at the top of every serve picks up shadow → live transitions. Initialise
-    // shadow == live so the first serve's snap is a no-op.
-    // Per-lane values from the lane's OWN model (a fixed_mimo lane runs a clone
-    // whose taps carry that lane's matrix coefficient).
-    state.live = populate_mutable_params_from_yaml(model, /*reference_power=*/0.0,
-                                                   /*sample_rate_hz=*/0);
-    // The link's shadow is initialised once, by the first lane to arrive.
-    if (state.link->control.seqno.load(std::memory_order_relaxed) == 0 &&
-        state.link->live_seqno == 0) {
-      state.link->live = state.live;
-      init_broker_link_control(state.link->control, state.link->live);
-    }
+    // The values the chain reads start from the configuration. They come from
+    // the lane's OWN model: a fixed_mimo lane runs a clone whose taps carry
+    // that lane's matrix coefficient.
+    ChannelStateManager::load_lane(
+        *state.channel,
+        populate_mutable_params_from_yaml(model, /*reference_power=*/0.0, /*sample_rate_hz=*/0),
+        model, identity.rx_port, identity.fixed_matrix);
 
-    // v2.0-F3: cache the eligibility flag — a profile_swap is only
-    // honoured when the chain starts with a tdl step (or when force=true
-    // on the swap REQ). Done at prepare so the per-slot snap doesn't
-    // re-walk the chain.
-    state.link->chain_has_leading_tdl =
+    PhysicalLinkRuntime& link = *state.channel->link;
+    // A tap profile can take effect only on a chain that starts with a tdl
+    // step. The control server checks a request against this.
+    link.control.chain_has_leading_tdl =
         !model.chain.empty() && model.chain.front().type == ModelStepType::Tdl;
+    link.control.fading_taps_hint =
+        link.control.chain_has_leading_tdl && model.chain.front().fading_enabled
+            ? static_cast<int>(model.chain.front().taps.size())
+            : 0;
 
     // v2.2 follow-on: write per-link hints for the control plane's
     // warmup-cap check. dl_size_samples_hint is the leading tdl
     // step's delay_line size (0 if no leading tdl); slot_count_hint
     // is the per-slot sample count this link receives.
-    if (state.link->chain_has_leading_tdl && !state.steps.empty()) {
-      state.link->control.dl_size_samples_hint =
+    if (link.control.chain_has_leading_tdl && !state.steps.empty()) {
+      link.control.dl_size_samples_hint =
           static_cast<int>(state.steps.front().delay_line.size());
     }
-    state.link->control.slot_count_hint = static_cast<int>(sample_count);
+    link.control.slot_count_hint = static_cast<int>(sample_count);
     // M4.4: the control thread validates a correlation swap's dimensions
     // against these, and neither may change at runtime.
-    state.link->control.nt_hint = identity.nt;
-    state.link->control.nr_hint = identity.nr;
-    state.link->control.correlation_declared = model.spatial_correlation.declared;
-    state.link->control.fixed_mimo_declared = model.fixed_mimo_declared;
+    link.control.nt_hint = identity.nt;
+    link.control.nr_hint = identity.nr;
+    link.control.correlation_declared = model.spatial_correlation.declared;
   }
   return state;
 }
@@ -139,18 +139,20 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
 void CpuChannelProcessor::refresh_lane_grids(LinkState& state, const ModelConfig& model,
                                              std::size_t count, std::uint64_t sample_rate_hz)
 {
-  state.link->fading.reshape(
-      static_cast<std::size_t>(std::max(state.lane_count, state.lane_index + 1)),
+  PhysicalLinkRuntime& link = *state.channel->link;
+  const int lane_index = state.channel->lane_index;
+  link.fading.reshape(
+      static_cast<std::size_t>(std::max(state.channel->lane_count, lane_index + 1)),
       model.chain.size());
-  auto& per_step = state.link->fading.lane_grids[static_cast<std::size_t>(state.lane_index)];
+  auto& per_step = link.fading.lane_grids[static_cast<std::size_t>(lane_index)];
   for (std::size_t i = 0; i != model.chain.size(); ++i) {
     // Time comes from the link's clock, so every lane of the link builds its
     // grid against the same origin -- the property M2.3 made structural, now
     // relied on by a step that reads several lanes at once.
     generate_fading_grid(state.steps[i].tdl_fading, model.chain[i].taps.size(), count,
-                         sample_rate_hz, state.link->clock.slot_start_samples, per_step[i]);
+                         sample_rate_hz, link.clock.slot_start_samples, per_step[i]);
   }
-  state.link->fading.lane_ready[static_cast<std::size_t>(state.lane_index)] = 1;
+  link.fading.lane_ready[static_cast<std::size_t>(lane_index)] = 1;
 }
 
 void CpuChannelProcessor::prepare(const TopologyConfig& config)
@@ -170,9 +172,12 @@ void CpuChannelProcessor::prepare(const TopologyConfig& config)
     node_by_id.emplace(node.id, &node);
   }
 
-  prune_threshold_db_ = config.runtime.prune_threshold_db;
-  prune_hysteresis_db_ = config.runtime.prune_hysteresis_db;
-  prune_fold_to_awgn_ = config.runtime.prune_fold_to_awgn;
+  channel_state_.configure_pruning(config.runtime.prune_threshold_db,
+                                   config.runtime.prune_hysteresis_db,
+                                   config.runtime.prune_fold_to_awgn);
+  for (const auto& node : resolved.nodes) {
+    channel_state_.register_node(node.id);
+  }
 
   for (const auto& lane : resolved.lanes) {
     const auto* model = find_model(config, lane.model_id);
@@ -182,18 +187,19 @@ void CpuChannelProcessor::prepare(const TopologyConfig& config)
     }
     const std::size_t count =
         resolve_batch_samples(config.runtime, destination->second->sample_rate_hz);
-    LinkState& prepared = ensure_link_state(
+    // The lane's own model is a clone that no longer declares the matrix, so
+    // the link's model is asked.
+    const auto* link_model = lane.link_index < config.links.size()
+        ? find_model(config, config.links[lane.link_index].model)
+        : nullptr;
+    ensure_link_state(
         lane.key, *model, count,
         LaneIdentity{.physical_link_key = lane.physical_link_key,
                      .rx_port = lane.rx_port,
                      .tx_port = lane.tx_port,
                      .nt = lane.nt,
-                     .nr = lane.nr});
-    if (lane.link_index < config.links.size()) {
-      const auto* base_model = find_model(config, config.links[lane.link_index].model);
-      prepared.link->control.fixed_mimo_declared =
-          base_model != nullptr && base_model->fixed_mimo_declared;
-    }
+                     .nr = lane.nr,
+                     .fixed_matrix = link_model != nullptr && link_model->fixed_mimo_declared});
   }
 
   // M3.4: one mixing matrix per physical link. Built here, from the resolver's
@@ -214,7 +220,7 @@ void CpuChannelProcessor::prepare(const TopologyConfig& config)
     if (model == nullptr) {
       continue;
     }
-    auto& fading = links_[group.physical_link_key].fading;
+    auto& fading = channel_state_.link(group.physical_link_key).fading;
     fading.lanes = group.nt * group.nr;
     fading.mixing.clear();
     if (!model->spatial_correlation.declared ||
@@ -256,13 +262,13 @@ void CpuChannelProcessor::prepare(const TopologyConfig& config)
       // Each row's key already separates it from its siblings, so the row is a
       // single-lane link of its own. Passing r as a lane index here would point
       // at a row this link does not have.
-      ensure_link_state(key, *model, count, LaneIdentity{.physical_link_key = key});
-      rx_model_keys_.insert(key);
+      ensure_link_state(key, *model, count, LaneIdentity{.physical_link_key = key},
+                        /*receiver_row=*/true);
     }
   }
 }
 
-ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::string& link_key_value,
+void CpuChannelProcessor::apply_chain_to_link(LinkState& state,
                                               const ModelConfig& model,
                                               std::span<const IqSample> input,
                                               std::span<IqSample> output,
@@ -273,15 +279,11 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
     throw std::runtime_error("apply_chain_to_link input and output sizes must match");
   }
   if (input.empty()) {
-    return nullptr;
+    return;
   }
-
-  // prepare() has already created every state the broker serves, so this
-  // lookup finds one and the identity arguments are not read. They matter only
-  // for a caller that skipped prepare() (single-shot use): such a state is its
-  // own physical link at matrix position (0, 0).
-  LinkState& state = ensure_link_state(link_key_value, model, input.size(),
-                                       LaneIdentity{.physical_link_key = link_key_value});
+  const MutableParams& live = state.channel->live;
+  const PhysicalLinkRuntime& link = *state.channel->link;
+  const int lane_index = state.channel->lane_index;
 
   std::copy(input.begin(), input.end(), state.scratch_a.begin());
   std::span<IqSample> current(state.scratch_a.data(), input.size());
@@ -296,7 +298,7 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
         // Phase 3 C2a: path_loss_db sourced from per-link `live` (populated
         // from YAML at prepare; will be overwritten by snap-from-shadow in
         // C2b once the control plane is wired).
-        const float factor = static_cast<float>(std::pow(10.0, -state.live.path_loss_db / 20.0));
+        const float factor = static_cast<float>(std::pow(10.0, -live.path_loss_db / 20.0));
         for (std::size_t i = 0; i != current.size(); ++i) {
           next[i] = scale(current[i], factor);
         }
@@ -324,7 +326,7 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
         //     mutable. σ derives per slot from current power + live SNR.
         double noise_power = param_or(step, "noise_power", -1.0);
         if (noise_power < 0.0) {
-          const double snr_db = static_cast<double>(state.live.awgn_snr_db);
+          const double snr_db = static_cast<double>(live.awgn_snr_db);
           noise_power = estimate_average_power(current) /
                         std::pow(10.0, snr_db / 10.0);
         } else if (extra_awgn_noise_power > 0.0) {
@@ -348,7 +350,7 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
         // (configured 125 Hz arrived as 250 Hz at the radios).
         const double fixed_phase = param_or(step, "phase_rad", 0.0);
         const double cfo_hz =
-            step.type == ModelStepType::Cfo ? static_cast<double>(state.live.cfo_hz) : 0.0;
+            step.type == ModelStepType::Cfo ? static_cast<double>(live.cfo_hz) : 0.0;
         const double phase_increment =
             sample_rate_hz == 0 ? 0.0 : 2.0 * std::numbers::pi * cfo_hz / static_cast<double>(sample_rate_hz);
         for (std::size_t i = 0; i != current.size(); ++i) {
@@ -376,12 +378,12 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
         std::vector<ocg::TapSpec> effective_taps;
         std::vector<std::array<float, kTdlFracFilterTaps>> effective_polyphase;
 
-        if (state.link->live_matrix_profile_active) {
-          const auto& matrix = state.link->live_matrix_profile;
-          if (state.lane_index < 0 || state.lane_index >= matrix.lane_count) {
+        if (link.live_matrix_profile_active) {
+          const auto& matrix = link.live_matrix_profile;
+          if (lane_index < 0 || lane_index >= matrix.lane_count) {
             throw std::runtime_error("matrix profile lane index is outside the active matrix");
           }
-          const auto& lane_profile = matrix.lanes[state.lane_index];
+          const auto& lane_profile = matrix.lanes[lane_index];
           const int n_taps = lane_profile.n_taps;
           effective_taps.resize(static_cast<std::size_t>(n_taps));
           effective_polyphase.resize(static_cast<std::size_t>(n_taps));
@@ -391,17 +393,17 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
             const double frac    = effective_taps[k].delay_samples - tau_int;
             compute_windowed_sinc_taps(frac, effective_polyphase[k]);
           }
-        } else if (state.link->live_profile_active) {
+        } else if (link.live_profile_active) {
           // v2.0-F3: ALL taps sourced from the live profile. Polyphase
           // recomputed per-tap from each tap's fractional delay so the
           // resulting kernel output matches a fresh prepare with the new
           // profile. CPU↔CUDA parity holds post-warmup because both
           // backends derive polyphase from compute_windowed_sinc_taps.
-          const int n_taps = state.link->live_profile.n_taps;
+          const int n_taps = link.live_profile.n_taps;
           effective_taps.resize(static_cast<std::size_t>(n_taps));
           effective_polyphase.resize(static_cast<std::size_t>(n_taps));
           for (int k = 0; k < n_taps; ++k) {
-            effective_taps[k] = state.link->live_profile.taps[k];
+            effective_taps[k] = link.live_profile.taps[k];
             const double tau_int = std::floor(effective_taps[k].delay_samples);
             const double frac    = effective_taps[k].delay_samples - tau_int;
             compute_windowed_sinc_taps(frac, effective_polyphase[k]);
@@ -411,11 +413,11 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
           effective_taps = step.taps;
           effective_polyphase = step_state.tdl_polyphase;
           if (!effective_taps.empty()) {
-            effective_taps[0].delay_samples = static_cast<double>(state.live.tap0_delay_samples);
-            effective_taps[0].gain_db       = static_cast<double>(state.live.tap0_gain_db);
-            effective_taps[0].phase_rad     = static_cast<double>(state.live.tap0_phase_rad);
+            effective_taps[0].delay_samples = static_cast<double>(live.tap0_delay_samples);
+            effective_taps[0].gain_db       = static_cast<double>(live.tap0_gain_db);
+            effective_taps[0].phase_rad     = static_cast<double>(live.tap0_phase_rad);
             if (effective_taps[0].is_los) {
-              effective_taps[0].los_k_db = static_cast<double>(state.live.los_k_db);
+              effective_taps[0].los_k_db = static_cast<double>(live.los_k_db);
             }
             if (!effective_polyphase.empty()) {
               const double tau_int = std::floor(effective_taps[0].delay_samples);
@@ -432,8 +434,8 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
                                 effective_taps, effective_polyphase,
                                 step_state.delay_line, step_state.tdl_fading,
                                 sample_rate_hz,
-                                state.link->clock.slot_start_samples,
-                                state.link->fading.lane_grids[static_cast<std::size_t>(state.lane_index)]
+                                link.clock.slot_start_samples,
+                                link.fading.lane_grids[static_cast<std::size_t>(lane_index)]
                                                         [step_index],
                                 state.los_coefficient, sample_executor_.get());
         } else {
@@ -448,14 +450,14 @@ ocg::PhysicalLinkRuntime* CpuChannelProcessor::apply_chain_to_link(const std::st
   }
 
   std::copy(current.begin(), current.end(), output.begin());
-  return state.link;
 }
 
-void CpuChannelProcessor::process_superposition(const std::string& dst_key,
-                                                const std::vector<SuperpositionInput>& inputs,
-                                                const ModelConfig* rx_model,
-                                                std::uint64_t sample_rate_hz,
-                                                std::span<std::span<IqSample>> outputs)
+void CpuChannelProcessor::process_window(const std::string& dst_key,
+                                         ChannelWindow& window,
+                                         const std::vector<SuperpositionInput>& inputs,
+                                         const ModelConfig* rx_model,
+                                         std::uint64_t sample_rate_hz,
+                                         std::span<std::span<IqSample>> outputs)
 {
   // Reference superposition: shape each incoming lane through its own model,
   // then sum it into the output row its `rx_port` names. The CUDA backend
@@ -483,162 +485,98 @@ void CpuChannelProcessor::process_superposition(const std::string& dst_key,
   }
   const std::span<IqSample> shaped(scratch.data(), count);
 
-  // M3.3 -- generation pass. Every lane's fading grid for this slot is built
-  // here, before any lane is shaped, because the cross-lane step M3.4 inserts
-  // between the two loops needs all of a link's rows at once. Nothing in this
-  // loop looks at another lane yet, so the output is exactly what M2 produced.
-  // M4.2 -- one pass per LINK before any of its lanes is shaped: snap the
-  // control update, then build the lane grids. Both belong here for the same
-  // reason: they are decisions about the link that every lane must see the same
-  // way, and a lane that made them for itself could make them differently.
-  thread_local std::vector<PhysicalLinkRuntime*> touched_links;
-  touched_links.clear();
+  // Every lane needs its signal-path state. prepare() created them all for the
+  // broker; a caller that skipped prepare() gets them here, each lane as its
+  // own physical link, which is how the channel state manager registered it.
+  thread_local std::vector<LinkState*> lane_states;
+  lane_states.clear();
   for (const auto& lane : inputs) {
     if (lane.model == nullptr) {
       throw std::runtime_error("CPU superposition input is malformed");
     }
-    LinkState& state = ensure_link_state(lane.link_key, *lane.model, count,
-                                         LaneIdentity{.physical_link_key = lane.link_key});
-    if (std::find(touched_links.begin(), touched_links.end(), state.link) ==
-        touched_links.end()) {
-      touched_links.push_back(state.link);
-      state.link->fading.begin_slot();
-      const LinkSnapOutcome outcome = snap_physical_link(*state.link, lane.link_key, count);
-      const bool link_changed =
-          outcome.values_changed || outcome.profile_activated || outcome.matrix_profile_activated;
-      if (link_changed) {
-        // Everything the snap decided is applied to EVERY lane of this link, in
-        // this slot. The values are per lane and the cross-slot rings are per
-        // lane, but the decision was the link's, so the sweep is what turns
-        // "same slot for every lane" from an arrangement into a fact.
-        for (const auto& sibling : inputs) {
-          auto it = states_.find(sibling.link_key);
-          if (it == states_.end() || it->second.link != state.link) {
-            continue;
-          }
-          if (outcome.values_changed) {
-            it->second.live = state.link->live;
-          }
-          if (outcome.history_reset_required) {
-            if (!it->second.steps.empty()) {
-              const ProfileShadow* profile = nullptr;
-              if (state.link->live_matrix_profile_active) {
-                profile = &state.link->live_matrix_profile.lanes[it->second.lane_index];
-              } else if (state.link->live_profile_active) {
-                profile = &state.link->live_profile;
-              }
-              if (profile != nullptr) {
-                std::vector<TapSpec> taps(
-                    profile->taps, profile->taps + profile->n_taps);
-                prepare_tdl_state(taps, it->second.steps.front().tdl_polyphase,
-                                  it->second.steps.front().delay_line);
-              }
-            }
-            for (auto& step : it->second.steps) {
-              std::fill(step.delay_line.begin(), step.delay_line.end(), IqSample{});
-            }
-          }
-        }
-      }
-      if (prune_threshold_db_.has_value() && (!state.link->prune_initialized || link_changed)) {
-        std::vector<double> row_gain(outputs.size(), 0.0);
-        for (const auto& sibling : inputs) {
-          auto it = states_.find(sibling.link_key);
-          if (it == states_.end() || it->second.link != state.link || sibling.model == nullptr) {
-            continue;
-          }
-          if (sibling.rx_port >= 0 && static_cast<std::size_t>(sibling.rx_port) < row_gain.size()) {
-            row_gain[static_cast<std::size_t>(sibling.rx_port)] +=
-                lane_effective_power_gain(*sibling.model, it->second.live, *state.link,
-                                          it->second.lane_index);
-          }
-        }
-        double max_row_gain = 0.0;
-        for (double g : row_gain) {
-          max_row_gain = std::max(max_row_gain, g);
-        }
-        const double gain_db = power_to_db(max_row_gain);
-        const bool was_active = state.link->prune_active;
-        const bool now_active = evaluate_pruning_active(
-            was_active, state.link->prune_initialized, gain_db, *prune_threshold_db_,
-            prune_hysteresis_db_);
-        const bool reactivated = state.link->prune_initialized && !was_active && now_active;
-        state.link->prune_initialized = true;
-        state.link->prune_active = now_active;
-        state.link->last_effective_gain_db = gain_db;
-        if (reactivated) {
-          for (const auto& sibling : inputs) {
-            auto it = states_.find(sibling.link_key);
-            if (it == states_.end() || it->second.link != state.link) {
-              continue;
-            }
-            for (auto& step : it->second.steps) {
-              std::fill(step.delay_line.begin(), step.delay_line.end(), IqSample{});
-            }
-          }
-        }
-      }
+    lane_states.push_back(&ensure_link_state(lane.link_key, *lane.model, count,
+                                             LaneIdentity{.physical_link_key = lane.link_key}));
+  }
+
+  // What a link's update means for this backend's signal-path state, applied
+  // to EVERY lane of the link in this window. The delay lines are per lane,
+  // but the decision was the link's.
+  for (std::size_t li = 0; li != window.links.size(); ++li) {
+    const WindowLink& link = window.links[li];
+    link.runtime->fading.begin_slot();
+    if (!link.outcome.history_reset_required && !link.reactivated) {
+      continue;
     }
-    if (!prune_threshold_db_.has_value() || state.link->prune_active) {
-      refresh_lane_grids(state, *lane.model, count, sample_rate_hz);
+    for (std::size_t k = 0; k != inputs.size(); ++k) {
+      if (window.lanes[k].link != li) {
+        continue;
+      }
+      LinkState& state = *lane_states[k];
+      if (link.outcome.history_reset_required && !state.steps.empty()) {
+        const ProfileShadow* profile = nullptr;
+        if (link.runtime->live_matrix_profile_active) {
+          profile = &link.runtime->live_matrix_profile.lanes[state.channel->lane_index];
+        } else if (link.runtime->live_profile_active) {
+          profile = &link.runtime->live_profile;
+        }
+        if (profile != nullptr) {
+          std::vector<TapSpec> taps(profile->taps, profile->taps + profile->n_taps);
+          prepare_tdl_state(taps, state.steps.front().tdl_polyphase,
+                            state.steps.front().delay_line);
+        }
+      }
+      // A new tap layout and a link returning from pruning both leave samples
+      // in the delay lines that no longer belong to the lane's input history.
+      for (auto& step : state.steps) {
+        std::fill(step.delay_line.begin(), step.delay_line.end(), IqSample{});
+      }
     }
   }
 
-  // M3.4 -- the cross-lane step, in the gap M3.3 opened. Every lane of a link
-  // has its independent grid by now; this replaces them with g = L w, so the
-  // lane vector has the covariance the topology declared. An iid link returns
-  // immediately and its grids are not even read.
-  for (auto* link : touched_links) {
-    if (!prune_threshold_db_.has_value() || link->prune_active) {
-      link->fading.apply_mixing();
+  // M3.3 -- generation pass. Every active lane's fading grid for this window
+  // is built here, before any lane is shaped, because the cross-lane step
+  // below needs all of a link's rows at once.
+  for (std::size_t k = 0; k != inputs.size(); ++k) {
+    if (window.lanes[k].active) {
+      refresh_lane_grids(*lane_states[k], *inputs[k].model, count, sample_rate_hz);
     }
   }
 
-  // Clocks touched by this slot, each advanced once at the end. Reused across
-  // calls on this thread; a physical link has one destination node, so no other
-  // thread can be advancing the same clock.
-  thread_local std::vector<PhysicalLinkRuntime*> touched;
-  touched.clear();
-  const auto touch = [](PhysicalLinkRuntime* link) {
-    if (link == nullptr) {
-      return;
+  // M3.4 -- the cross-lane step. Every lane of a link has its independent grid
+  // by now; this replaces them with g = L w, so the lane vector has the
+  // covariance the topology declared. An iid link returns immediately and its
+  // grids are not even read.
+  for (const auto& link : window.links) {
+    if (link.active) {
+      link.runtime->fading.apply_mixing();
     }
-    for (const auto* seen : touched) {
-      if (seen == link) {
-        return; // sibling lane of a link already accounted for
-      }
-    }
-    touched.push_back(link);
-  };
-  for (auto* link : touched_links) {
-    touch(link);
   }
-  std::size_t active_lanes = 0;
-  std::vector<double> extra_noise_by_row(outputs.size(), 0.0);
-  for (const auto& lane : inputs) {
-    if (lane.model == nullptr || lane.samples.size() != count) {
+
+  for (std::size_t k = 0; k != inputs.size(); ++k) {
+    const auto& lane = inputs[k];
+    if (window.lanes[k].needed && lane.samples.size() != count) {
       throw std::runtime_error("CPU superposition input is malformed");
     }
-    if (lane.rx_port < 0 ||
-        static_cast<std::size_t>(lane.rx_port) >= outputs.size()) {
-      throw std::runtime_error("CPU superposition lane rx_port is out of range: " +
-                               lane.link_key);
-    }
-    const auto state_it = states_.find(lane.link_key);
-    if (prune_threshold_db_.has_value() && state_it != states_.end() &&
-        state_it->second.link != nullptr && !state_it->second.link->prune_active) {
-      if (prune_fold_to_awgn_) {
-        const double tx_power = estimate_tx_power_subsampled(lane.samples);
-        const double lane_gain = lane_effective_power_gain(
-            *lane.model, state_it->second.live, *state_it->second.link,
-            state_it->second.lane_index);
-        extra_noise_by_row[static_cast<std::size_t>(lane.rx_port)] += tx_power * lane_gain;
+    if (!window.lanes[k].active) {
+      // Pruned: its power is already in the row's noise. Its frequency offset
+      // is an oscillator that keeps running, so the lane returns at the phase
+      // it would have had.
+      if (sample_rate_hz != 0) {
+        LinkState& state = *lane_states[k];
+        const double increment = 2.0 * std::numbers::pi *
+                                 static_cast<double>(state.channel->live.cfo_hz) /
+                                 static_cast<double>(sample_rate_hz);
+        for (std::size_t i = 0; i != lane.model->chain.size(); ++i) {
+          if (lane.model->chain[i].type == ModelStepType::Cfo) {
+            state.steps[i].phase_rad =
+                std::fmod(state.steps[i].phase_rad + increment * static_cast<double>(count),
+                          2.0 * std::numbers::pi);
+          }
+        }
       }
       continue;
     }
-    ++active_lanes;
-    touch(apply_chain_to_link(lane.link_key, *lane.model, lane.samples, shaped,
-                              sample_rate_hz));
+    apply_chain_to_link(*lane_states[k], *lane.model, lane.samples, shaped, sample_rate_hz);
     const std::span<IqSample> row = outputs[static_cast<std::size_t>(lane.rx_port)];
     for (std::size_t s = 0; s != count; ++s) {
       row[s] += scratch[s];
@@ -654,62 +592,27 @@ void CpuChannelProcessor::process_superposition(const std::string& dst_key,
       const std::span<const IqSample> summed(row.data(), row.size());
       const std::string key = rx_state_key(dst_key, r, nr);
       LinkState& rx_state = ensure_link_state(key, *rx_model, count,
-                                              LaneIdentity{.physical_link_key = key});
-      rx_state.link->fading.begin_slot();
-      if (snap_physical_link(*rx_state.link, key, count).values_changed) {
-        rx_state.live = rx_state.link->live;
-      }
+                                              LaneIdentity{.physical_link_key = key},
+                                              /*receiver_row=*/true);
+      PhysicalLinkRuntime& rx_link = *rx_state.channel->link;
+      rx_link.fading.begin_slot();
       refresh_lane_grids(rx_state, *rx_model, count, sample_rate_hz);
-      touch(apply_chain_to_link(key, *rx_model, summed, row, sample_rate_hz,
-                                extra_noise_by_row[static_cast<std::size_t>(r)]));
+      apply_chain_to_link(rx_state, *rx_model, summed, row, sample_rate_hz,
+                          window.extra_noise_by_row[static_cast<std::size_t>(r)]);
+      // A receiver row is not a physical link: no channel update can name it,
+      // so it has no update to take and no telemetry to publish. Only its
+      // clock moves.
+      rx_link.clock.slot_start_samples += count;
     }
-  }
-  // The slot is complete: every lane of a link has now been shaped against the
-  // same time origin, so the link's clock moves on by exactly one slot. Doing
-  // it here, once per link rather than once per lane, is what makes "the lanes
-  // of a link share a time" a property of the code and not of the caller.
-  for (auto* link : touched) {
-    link->clock.slot_start_samples += count;
-  }
-  double mean_folded_noise = 0.0;
-  for (double extra : extra_noise_by_row) {
-    mean_folded_noise += extra;
-  }
-  if (!extra_noise_by_row.empty()) {
-    mean_folded_noise /= static_cast<double>(extra_noise_by_row.size());
-  }
-  {
-    std::lock_guard<std::mutex> lock(timings_mutex_);
-    last_timings_.active_lanes = active_lanes;
-    last_timings_.total_lanes = inputs.size();
-    last_timings_.folded_noise_power = mean_folded_noise;
   }
 }
 
 std::unordered_map<std::string, BrokerLinkControl*>
 CpuChannelProcessor::collect_control_links()
 {
-  // Walk every per-link state struct created at prepare() and expose its
-  // BrokerLinkControl by link key. Pointers stay stable for the lifetime
-  // of `states_` (no rehashing on read; the broker calls collect_control_
-  // links() once after prepare() and hands the map to ControlServer).
-  // M4.2: one entry per PHYSICAL LINK, keyed by the link's own identity -- so a
-  // 2x2 link is one control endpoint rather than four, and the address carries
-  // no lane suffix. At Nt = Nr = 1 the lane key and the link key are the same
-  // string, so an existing 1x1 deployment's link_id does not change.
-  //
-  // Receiver-model rows are deliberately absent: they are node rows, not links.
-  // The CUDA backend never exposed them, and the two backends disagreeing meant
-  // the same REQ succeeded on one and was rejected on the other.
-  std::unordered_map<std::string, BrokerLinkControl*> out;
-  out.reserve(links_.size());
-  for (auto& [key, link] : links_) {
-    if (rx_model_keys_.count(key) != 0) {
-      continue;
-    }
-    out.emplace(key, &link.control);
-  }
-  return out;
+  // Receiver-model rows are absent because they are not physical links: they
+  // are kept outside the channel state manager.
+  return channel_state_.control_links();
 }
 
 } // namespace ocg

@@ -1651,10 +1651,8 @@ int main()
     matrix.lanes[1].taps[0] = {.delay_samples = 0.0,
                                .gain_db = 0.0,
                                .phase_rad = 0.0};
-    control.shadow_matrix_profile = matrix;
-    control.matrix_profile_pending = true;
-    control.profile_pending = false;
-    control.seqno.fetch_add(1, std::memory_order_release);
+    ocg::update_link(control, 0,
+                     [&](ocg::LinkUpdate& update) { update.set_matrix_profile(matrix); });
 
     cpu.process_superposition("ue", lanes, nullptr, 23040000, output);
     require(std::abs(output[0].i) < 2e-5F &&
@@ -2824,9 +2822,8 @@ int main()
         staged.mixing_re[k] = static_cast<float>(mixing[k].real());
         staged.mixing_im[k] = static_cast<float>(mixing[k].imag());
       }
-      ctl->shadow_correlation = staged;
-      ctl->correlation_pending = true;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::update_link(*ctl, 0,
+                       [&](ocg::LinkUpdate& update) { update.set_correlation(staged); });
     }
 
     const double after = measure_window(window_slots);
@@ -3256,26 +3253,22 @@ int main()
       matrix.lane_count = 1;
       matrix.lanes[0].n_taps = 1;
       matrix.lanes[0].taps[0] = {.delay_samples = 0.0, .gain_db = tap_gain_db, .phase_rad = 0.0};
-      it->second->shadow_matrix_profile = matrix;
-      it->second->matrix_profile_pending = true;
-      it->second->profile_pending = false;
-      it->second->seqno.fetch_add(1, std::memory_order_release);
+      ocg::update_link(*it->second, 0,
+                       [&](ocg::LinkUpdate& update) { update.set_matrix_profile(matrix); });
     };
     const auto scalar_swap = [](ocg::ChannelProcessor& proc, const ocg::TopologyConfig& cfg,
                                 double tap_gain_db) {
       auto controls = proc.collect_control_links();
       auto it = controls.find(ocg::link_key(cfg.links[0]));
       require(it != controls.end() && it->second != nullptr, "tx_scale link is on the control surface");
-      ocg::ProfileShadow& sp = it->second->shadow_profile;
+      ocg::ProfileShadow sp;
       sp.n_taps = 1;
       sp.taps[0] = {.delay_samples = 0.0, .gain_db = tap_gain_db, .phase_rad = 0.0};
       sp.fading_enabled = false;
       sp.force = false;
-      // As ControlServer::handle_profile_swap does: a scalar swap supersedes
-      // a pending matrix; the active profile is retained separately after snap.
-      it->second->profile_pending = true;
-      it->second->matrix_profile_pending = false;
-      it->second->seqno.fetch_add(1, std::memory_order_release);
+      // A single profile replaces a matrix profile that is still waiting.
+      ocg::update_link(*it->second, 0,
+                       [&](ocg::LinkUpdate& update) { update.set_profile(sp); });
     };
     const double p_in = mean_power(input);
 

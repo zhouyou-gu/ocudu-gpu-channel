@@ -14,13 +14,15 @@ Reproducible workflows that run on the RTX workstation. Every script sources
 | `bootstrap-sionna.sh` | Install the optional bridge dependencies in the remote workspace’s `venvs/sionna`; requires a synchronized checkout. |
 | `common.sh` | Shared sourcing (sourced by every other script). |
 
-The GPU sequence, performance sweeps and selected smoke scripts upload the local working tree with rsync before running. Their shared `rsync-excludes.txt` keeps local settings, research, tooling and generated artifacts out of the upload; excluded remote files are preserved. Ordinary untracked source is included. This upload is separate from `sync.sh`’s Git update.
+The GPU sequence, CPU tests, fingerprint listing, performance sweeps and selected smoke scripts upload the local working tree with rsync before running. Their shared `rsync-excludes.txt` keeps local settings, research, tooling and generated artifacts out of the upload; excluded remote files are preserved. Ordinary untracked source is included. This upload is separate from `sync.sh`’s Git update.
 
 ## Build + run
 
 | Script | Purpose |
 |---|---|
 | `build-and-bench-cuda-mvp.sh` | Build the CUDA release, run the MVP benchmark, print latency summary. |
+| `cpu-ctest.sh` | Build the library without CUDA and run its unit tests; `--tsan` builds and runs them under ThreadSanitizer, with address randomisation off and with reports inside libzmq left out. Prints the relay stream hash of the broker test. |
+| `fingerprint.sh` | Print output fingerprints of the channel processor for the CPU and CUDA backends, with pruning, hysteresis, noise folding and replayed channel updates. Compare the listing before and after a change that must not alter the output. |
 | `gpu-test-sequence.sh` | **The locked-in 9-step GPU validation.** Build → ctest → clean relay → AWGN relay → 3-node graph → 2-cell multi-gNB → TDL-A profile → 2x2 correlated MIMO → live control-plane swap. Must pass before any broker/CUDA change ships. |
 
 ## OCUDU + srsRAN smokes

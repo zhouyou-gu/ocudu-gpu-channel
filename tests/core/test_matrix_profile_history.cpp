@@ -13,6 +13,8 @@
 #include <memory>
 #include <numbers>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -96,10 +98,14 @@ struct Fixture {
 
   void apply()
   {
-    control->shadow_matrix_profile = matrix;
-    control->matrix_profile_pending = true;
-    control->profile_pending = false;
-    control->seqno.fetch_add(1, std::memory_order_release);
+    ocg::update_link(*control, 0,
+                     [&](ocg::LinkUpdate& update) { update.set_matrix_profile(matrix); });
+  }
+
+  void apply_single(const ocg::ProfileShadow& profile)
+  {
+    ocg::update_link(*control, 0,
+                     [&](ocg::LinkUpdate& update) { update.set_profile(profile); });
   }
 
   void clear_inputs()
@@ -125,9 +131,7 @@ std::vector<ocg::IqBuffer> delayed_output(int nt, int nr, double delay, ocg::Bac
   for (int k = 0; k < f.matrix.lane_count; ++k)
     f.matrix.lanes[k].taps[0].delay_samples = delay;
   if (scalar) {
-    f.control->shadow_profile = f.matrix.lanes[0];
-    f.control->profile_pending = true;
-    f.control->seqno.fetch_add(1, std::memory_order_release);
+    f.apply_single(f.matrix.lanes[0]);
   } else {
     f.apply();
   }
@@ -245,11 +249,8 @@ void check_echoes(int nt, int nr, ocg::Backend backend)
   f.apply(); f.run();
   require(f.telemetry().warmup_event_seq == 3, "tap-count change must start warmup");
   // The existing scalar profile_swap still resets, including when resent.
-  f.control->matrix_profile_pending = false;
-  f.control->shadow_profile = f.matrix.lanes[0];
   for (int i = 0; i < 2; ++i) {
-    f.control->profile_pending = true;
-    f.control->seqno.fetch_add(1, std::memory_order_release);
+    f.apply_single(f.matrix.lanes[0]);
     f.run();
     require(f.telemetry().warmup_event_seq == std::uint64_t(4 + i),
             "scalar profile swap must retain reset behavior");
@@ -318,32 +319,36 @@ void check_pending_activation()
 {
   for (bool matrix : {false, true}) {
     auto link = std::make_unique<ocg::PhysicalLinkRuntime>();
-    link->chain_has_leading_tdl = true;
     auto& ctl = link->control;
-    ctl.shadow_profile.n_taps = 1;
-    ctl.shadow_profile.taps[0].delay_samples = 5;
-    ctl.shadow_matrix_profile.nt = ctl.shadow_matrix_profile.nr = 1;
-    ctl.shadow_matrix_profile.lane_count = 1;
-    ctl.shadow_matrix_profile.lanes[0] = ctl.shadow_profile;
-    ctl.profile_pending = !matrix;
-    ctl.matrix_profile_pending = matrix;
-    ctl.take_effect_at_slot = 2;
-    ctl.seqno.fetch_add(1, std::memory_order_release);
+    ctl.chain_has_leading_tdl = true;
+    ocg::ProfileShadow single;
+    single.n_taps = 1;
+    single.taps[0].delay_samples = 5;
+    ocg::MatrixProfileShadow full;
+    full.nt = full.nr = 1;
+    full.lane_count = 1;
+    full.lanes[0] = single;
+    ocg::update_link(ctl, /*take_effect_at_slot=*/2, [&](ocg::LinkUpdate& update) {
+      if (matrix) {
+        update.set_matrix_profile(full);
+      } else {
+        update.set_profile(single);
+      }
+    });
     for (int slot = 0; slot < 2; ++slot) {
-      require(!ocg::snap_physical_link(*link, "scheduled", 8).values_changed,
+      require(!ocg::snap_physical_link(*link, "scheduled").values_changed,
               "scheduled profile must wait for its eligible call");
       require(matrix ? ctl.matrix_profile_pending : ctl.profile_pending,
               "deferred profile must remain pending");
     }
-    const auto activation = ocg::snap_physical_link(*link, "scheduled", 8);
+    const auto activation = ocg::snap_physical_link(*link, "scheduled");
     require(activation.history_reset_required &&
                 (matrix ? activation.matrix_profile_activated : activation.profile_activated),
             "first eligible profile activation must reset");
     require(!ctl.profile_pending && !ctl.matrix_profile_pending,
             "activation must consume its pending profile");
-    ctl.shadow.path_loss_db = 6;
-    ctl.seqno.fetch_add(1, std::memory_order_release);
-    const auto scalar = ocg::snap_physical_link(*link, "scheduled", 8);
+    ocg::update_link(ctl, 0, [](ocg::LinkUpdate& update) { update.values.path_loss_db = 6; });
+    const auto scalar = ocg::snap_physical_link(*link, "scheduled");
     require(scalar.values_changed && !scalar.profile_activated &&
                 !scalar.matrix_profile_activated && !scalar.history_reset_required,
             "scalar version change must not reactivate either profile type");
@@ -358,19 +363,20 @@ void check_settings()
 {
   const auto check = [](auto mutate) {
     auto link = std::make_unique<ocg::PhysicalLinkRuntime>();
-    link->chain_has_leading_tdl = true;
-    link->control.matrix_profile_pending = true;
-    auto& matrix = link->control.shadow_matrix_profile;
+    link->control.chain_has_leading_tdl = true;
+    ocg::MatrixProfileShadow matrix;
     matrix.nt = matrix.nr = matrix.lane_count = 1;
     matrix.lanes[0].n_taps = 2;
     matrix.lanes[0].taps[0].delay_samples = 5.0;
     matrix.lanes[0].taps[1].delay_samples = 7.0;
-    link->control.seqno.fetch_add(1);
-    ocg::snap_physical_link(*link, "test", 8);
+    const auto apply = [&] {
+      ocg::update_link(link->control, 0,
+                       [&](ocg::LinkUpdate& update) { update.set_matrix_profile(matrix); });
+      ocg::complete_physical_link(*link, "test", ocg::snap_physical_link(*link, "test"), 8);
+    };
+    apply();
     mutate(matrix);
-    link->control.matrix_profile_pending = true;
-    link->control.seqno.fetch_add(1);
-    ocg::snap_physical_link(*link, "test", 8);
+    apply();
     require(ocg::read_telemetry_snapshot(link->control).warmup_event_seq == 2,
             "non-coefficient setting changes must reset");
   };
@@ -403,10 +409,52 @@ int main()
       check_unrelated_updates(nt, nr, ocg::Backend::Cuda);
       check_echoes(nt, nr, ocg::Backend::Cuda);
       Fixture mixed(nt, nr, ocg::Backend::Cuda, true);
-      require(!mixed.control->matrix_profile_supported, "mixed CUDA receiver must reject matrix control");
+      require(!mixed.control->taps_updatable, "mixed CUDA receiver must reject matrix control");
       mixed.inputs[0][0] = {1,0};
       const auto static_output = mixed.run();
       require(ocg::power(static_output[0][5]) > 0.9, "static mixed topology must still work");
+      // Host staging reads the configured taps of the leading tdl step, so no
+      // tap update can take effect on this link. Each one must be refused when
+      // it is sent. A value of the link that is not a tap stays updatable.
+      {
+        ocg::ControlServerConfig quiet;
+        quiet.logger = [](std::string_view) {};
+        quiet.warmup_cap_slots = 0;
+        ocg::ControlServer server(quiet, ocg::ControlServer::LinkMap{{"l", mixed.control}});
+        const auto refused = [&](const std::string& request) {
+          return server.handle_message(request).find("\"ok\":false") != std::string::npos;
+        };
+        require(refused(R"({"link_id":"l","param":"tap0_gain_db","value":-20})"),
+                "a tap 0 update on a host-staged link must be refused");
+        require(refused(R"({"link_id":"l","param":"los_k_db","value":3})"),
+                "a K-factor update on a host-staged link must be refused");
+        require(refused(R"({"type":"profile_swap","link_id":"l","taps":[{"delay_samples":2,"gain_db":-20}]})"),
+                "a tap profile on a host-staged link must be refused");
+        require(!refused(R"({"link_id":"l","param":"path_loss_db","value":3})"),
+                "a link value that is not a tap stays updatable on host staging");
+      }
+      // The device holds each lane's taps. A correlation update changes no
+      // tap, so no lane's device state is rebuilt for it; a tap 0 update
+      // rebuilds every lane's.
+      {
+        Fixture f(nt, nr, ocg::Backend::Cuda, false, 5.0, true);
+        f.run();
+        ocg::CorrelationShadow iid;
+        ocg::update_link(*f.control, 0,
+                         [&](ocg::LinkUpdate& update) { update.set_correlation(iid); });
+        f.run();
+        const auto after_correlation = f.processor->last_timings().device_state_refreshes;
+        ocg::update_link(*f.control, 0,
+                         [&](ocg::LinkUpdate& update) { update.values.tap0_gain_db = -3.0F; });
+        f.run();
+        const auto after_tap = f.processor->last_timings().device_state_refreshes;
+        std::cout << "device tap-state refreshes nt=" << nt << " nr=" << nr
+                  << ": after a correlation update " << after_correlation
+                  << ", after a tap 0 update " << after_tap << "\n";
+        require(after_correlation == 0, "a correlation update must not rebuild device tap state");
+        require(after_tap == static_cast<std::size_t>(nt * nr),
+                "a tap 0 update rebuilds the device tap state of every lane");
+      }
 #endif
     }
     check_pending_activation();

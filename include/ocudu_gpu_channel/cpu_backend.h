@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/delay.h"
 #include "ocudu_gpu_channel/iq.h"
@@ -11,8 +12,6 @@
 #include <array>
 #include <complex>
 #include <mutex>
-#include <optional>
-#include <set>
 #include <random>
 #include <span>
 #include <string>
@@ -31,24 +30,20 @@ class CpuChannelProcessor final : public ChannelProcessor {
 public:
   void prepare(const TopologyConfig& config) override;
 
-  // Keep the base class's single-row convenience overload visible; overriding
-  // the row-vector virtual below would otherwise hide it.
-  using ChannelProcessor::process_superposition;
+  void process_window(const std::string& dst_key,
+                      ChannelWindow& window,
+                      const std::vector<SuperpositionInput>& inputs,
+                      const ModelConfig* rx_model,
+                      std::uint64_t sample_rate_hz,
+                      std::span<std::span<IqSample>> outputs) override;
 
-  void process_superposition(const std::string& dst_key,
-                             const std::vector<SuperpositionInput>& inputs,
-                             const ModelConfig* rx_model,
-                             std::uint64_t sample_rate_hz,
-                             std::span<std::span<IqSample>> outputs) override;
-
-  ProcessorTimings last_timings() const override
-  {
-    std::lock_guard<std::mutex> lock(timings_mutex_);
-    return last_timings_;
-  }
+  // The CPU backend measures none of the GPU phases: every field is zero.
+  ProcessorTimings last_timings() const override { return {}; }
   const char* backend_name() const override { return "cpu"; }
 
   std::unordered_map<std::string, BrokerLinkControl*> collect_control_links() override;
+
+  ChannelStateManager& channel_state() override { return channel_state_; }
 
 private:
   std::unique_ptr<SampleExecutor> sample_executor_;
@@ -77,42 +72,34 @@ private:
     TdlFadingState tdl_fading;
   };
 
-  // All state owned by one LANE: two ping-pong scratch buffers, one StepState
-  // per model-chain step, and its position in the link's matrix. A lane is
+  // The signal-path state of one LANE: two ping-pong scratch buffers, one
+  // StepState per model-chain step, and its LOS coefficient. A lane is
   // processed by a single thread, so it needs no internal locking.
   //
-  // What is NOT here, since M4.2: the runtime-control block, `live`, the slot
-  // counter and the profile state. Those belong to the physical link, because a
-  // lane that could hold its own copy could take a swap in a different slot
-  // from its siblings.
+  // What is NOT here: the values the chain reads, the link's clock, the control
+  // block and the profile state. Those are channel state and live in the
+  // channel state manager; `channel` points at this lane's part of it.
   struct LinkState {
     IqBuffer scratch_a;
     IqBuffer scratch_b;
     std::vector<StepState> steps;
 
-    // The lane's materialised view of the runtime-mutable parameters.
-    //
-    // The DECISION to change them is the link's (one shadow, one seqno, one
-    // slot gate); the VALUES are per lane, and the snap writes the link's
-    // snapped view into every lane of the link in the same slot. Keeping the
-    // values per lane is what preserves a fixed_mimo matrix: its per-lane tap
-    // weights are folded into per-lane model clones at load time, so a single
-    // shared `live` would overwrite them all with one lane's numbers before any
-    // control plane was even wired. An actual control update DOES flatten them
-    // -- which is why a tap-scope update is rejected on a fixed_mimo model.
-    MutableParams live;
-
-    // The link this lane belongs to. Borrowed from `links_`, which outlives
-    // every LinkState; all lanes of a link share one, and none of them advances
-    // its clock or snaps its control -- process_superposition does, once per
-    // slot per link.
-    PhysicalLinkRuntime* link = nullptr;
-    int lane_index = 0;
-    int lane_count = 1;
+    // The lane's channel state: the values the chain reads, the lane's index
+    // in its link's matrix, and the physical link it belongs to. Bound once,
+    // when the state is created.
+    LaneChannelState* channel = nullptr;
     // M3.5: this lane's entry in the link's LOS matrix. 1 + 0j when the model
     // declares none, which is the all-ones rank-1 LOS -- one specular path
     // seen with the same phase by every antenna pair.
     std::complex<float> los_coefficient{1.0F, 0.0F};
+  };
+
+  // A receiver-model row runs the same chain code as a lane, so it needs the
+  // same kind of state. It is not a physical link: no channel update can name
+  // it, and it is kept out of the channel state manager.
+  struct ReceiverRowChannel {
+    PhysicalLinkRuntime link;
+    LaneChannelState lane;
   };
 
   // `physical_link_key` / `rx_port` / `tx_port` name the lane's position in
@@ -123,7 +110,8 @@ private:
   LinkState& ensure_link_state(const std::string& link_key,
                                const ModelConfig& model,
                                std::size_t sample_count,
-                               const LaneIdentity& identity);
+                               const LaneIdentity& identity,
+                               bool receiver_row = false);
 
   // Builds this slot's fading grids for one lane, into the row its physical
   // link owns. Runs for every lane of the slot BEFORE any lane is shaped, so
@@ -138,33 +126,21 @@ private:
   static void prepare_tdl_step(StepState& state, const ModelStep& step,
                                std::uint64_t fading_seed);
 
-  // Internal helper used by process_superposition() to shape one edge's
-  // input through its model chain into the provided output span. This is
-  // what process_into() used to be -- now private since the public API only
-  // exposes the per-node superposition entry point.
-  // Returns the physical link the shaped lane read its time and parameters
-  // from, so the caller can advance its clock once the slot is complete.
-  PhysicalLinkRuntime* apply_chain_to_link(const std::string& link_key,
-                                         const ModelConfig& model,
-                                         std::span<const IqSample> input,
-                                         std::span<IqSample> output,
-                                         std::uint64_t sample_rate_hz,
-                                         double extra_awgn_noise_power = 0.0);
+  // Internal helper used by process_window() to shape one lane's or
+  // one receiver row's input through its model chain into the provided output
+  // span. It reads the state's time and values and does not advance the clock.
+  void apply_chain_to_link(LinkState& state,
+                           const ModelConfig& model,
+                           std::span<const IqSample> input,
+                           std::span<IqSample> output,
+                           std::uint64_t sample_rate_hz,
+                           double extra_awgn_noise_power = 0.0);
 
-  std::optional<double> prune_threshold_db_;
-  double prune_hysteresis_db_ = 0.0;
-  bool prune_fold_to_awgn_ = false;
-  mutable std::mutex timings_mutex_;
-  ProcessorTimings last_timings_;
+  ChannelStateManager channel_state_;
   std::unordered_map<std::string, LinkState> states_;
-  // Keyed by physical link identity (LaneConfig::physical_link_key). Node-based
-  // storage, so a LinkState may hold a pointer into it across insertions.
-  std::unordered_map<std::string, PhysicalLinkRuntime> links_;
-  // Which state keys are receiver-model rows rather than lanes. They are not
-  // links, so M4.2 keeps them off the control surface (the CUDA backend never
-  // exposed them, and the two disagreeing was a REQ succeeding on one backend
-  // and failing on the other).
-  std::set<std::string> rx_model_keys_;
+  // Channel-like state of the receiver-model rows, keyed like `states_`.
+  // Node-based storage, so a LinkState may hold a pointer into it.
+  std::unordered_map<std::string, ReceiverRowChannel> rx_row_channels_;
 };
 
 } // namespace ocg

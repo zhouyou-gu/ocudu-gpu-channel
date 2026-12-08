@@ -1,4 +1,5 @@
 #include "ocudu_gpu_channel/broker.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/timing_metrics.h"
 #include "ocudu_gpu_channel/pacing.h"
 #include "ocudu_gpu_channel/ring.h"
@@ -39,10 +40,11 @@
 // `radio_nodes` schema arrives in M1, so a node is currently its port.
 //
 // Three thread roles, nodes + 2 x ports in total. A puller per port drains the
-// peer TX into that port's ring. A producer per node picks one common window
-// across every incoming lane, calls the channel exactly once, advances all
-// source cursors by that same count, throttles to the node sample rate, and
-// pushes each output row into its RX port's ring. A REP worker per port owns
+// peer TX into that port's ring. A producer per node opens the window in the
+// channel state, picks one common window across every incoming lane, calls
+// the channel exactly once, advances all source cursors by that same count,
+// throttles to the node sample rate, and pushes each output row into its RX
+// port's ring. A REP worker per port owns
 // only the socket state machine: receive a request, pop a row, reply.
 //
 // Splitting the window choice away from the request-driven thread is the point:
@@ -621,6 +623,11 @@ struct WorkerDiag {
   // Atomically stored as bit-cast uint64 so the heartbeat thread can read them
   // lock-free.
   std::array<std::atomic<std::uint64_t>, 8> stage_us_bits{};
+  // A producer's pruning result for its node's last window: active lanes, all
+  // lanes, and the mean noise power that pruned lanes add to an RX port.
+  std::atomic<std::uint64_t> active_lanes{0};
+  std::atomic<std::uint64_t> total_lanes{0};
+  std::atomic<std::uint64_t> folded_noise_bits{0};
 
   // Per-slot histogram of the producer's process stage.
   //
@@ -937,6 +944,13 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     }
   }
 
+  // The lanes that read each port's TX ring. The puller frees ring samples up
+  // to the slowest of their cursors.
+  std::vector<std::vector<std::size_t>> port_outgoing(ports.size());
+  for (std::size_t l = 0; l != links.size(); ++l) {
+    port_outgoing[links[l].src_index].push_back(l);
+  }
+
   // Resolve each destination node to the unique physical-link controls that
   // feed it. Multi-port lanes share one control block and therefore receive
   // one receiver-scoped timing update per completed superposition.
@@ -1052,12 +1066,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           std::lock_guard<std::mutex> lk(dev.ring_mutex);
           std::uint64_t min_cursor = dev.tx_ring.next_sequence();
           bool has_consumer = false;
-          bool has_outgoing = false;
-          for (const auto& link : links) {
-            if (link.src_index != d) {
-              continue;
-            }
-            has_outgoing = true;
+          const bool has_outgoing = !port_outgoing[d].empty();
+          for (const std::size_t l : port_outgoing[d]) {
+            const auto& link = links[l];
             if (!link.cursor_init.load()) {
               min_cursor = dev.tx_ring.earliest_sequence();
               continue;
@@ -1193,9 +1204,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       std::vector<char> row_in_ring(node.rx_ports.size(), 0);
 
       // Fixed description of this node's incoming lanes; the `samples` span is
-      // repointed at the freshly read ring data each slot. process_superposition
-      // shapes every lane through its model and accumulates it into the row its
-      // rx_port names = the node's RX signal.
+      // repointed at the freshly read ring data each window. The processor
+      // shapes every active lane through its model and accumulates it into the
+      // row its rx_port names = the node's RX signal.
       std::vector<SuperpositionInput> superposition(incoming.size());
       for (std::size_t k = 0; k != incoming.size(); ++k) {
         superposition[k].link_key = links[incoming[k]].key;
@@ -1206,6 +1217,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
 
       // Optional receiver model (thermal-noise floor) applied once per row.
       const ModelConfig* rx_model = node.rx_model;
+
+      // The channel state of this node's links: which update is in effect and
+      // which links are active. Decided per window, before the inputs are
+      // aligned, because it needs no samples.
+      ChannelStateManager& channel_state = processor_->channel_state();
 
       const std::uint64_t rate = std::max<std::uint64_t>(1, node.sample_rate_hz);
       bool epoch_set = false;
@@ -1280,6 +1296,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           }
           epoch_set = true;
         }
+        // Open the window in the channel state: due channel updates take
+        // effect here, and each incoming link is active or pruned from here to
+        // the end of the window.
+        ChannelWindow& channel_window =
+            channel_state.begin_window(node.id, superposition, node.rx_ports.size());
         const auto t_data_start = std::chrono::steady_clock::now();
         const double align_us =
             std::chrono::duration<double, std::micro>(t_data_start - t_align_start).count();
@@ -1290,6 +1311,12 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         // A fixed-batch serve strands the partial final chunk every lock-step
         // radio leaves on its ring; in a multi-device fan-in/fan-out topology
         // no radio can advance to refill it, so the whole relay dead-locks.
+        //
+        // A pruned lane is waited for like any other, although its samples are
+        // not read. Waiting keeps every node in step with every one of its
+        // sources. Without it, two cells joined only by pruned links drift
+        // apart until the rings between them are full, as measured on the live
+        // two-cell gate.
         std::size_t count = 0;
         if (incoming.empty()) {
           count = room; // no lanes -> zero-fill, still paced and bounded
@@ -1354,11 +1381,17 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         const double data_us =
             std::chrono::duration<double, std::micro>(t_read_start - t_data_start).count();
 
-        // (D) Read the window from every incoming lane. Cursors do NOT move
+        // (D) Read the window from every needed lane. Cursors do NOT move
         // here; the window was sized against each ring's live frontier above
         // and this thread is the only one that advances a cursor, so the ring
-        // cannot shift under the read.
+        // cannot shift under the read. A lane that is not needed (a pruned
+        // lane whose power does not go into the noise) is not read and
+        // carries no samples.
         for (std::size_t k = 0; k != incoming.size(); ++k) {
+          if (!channel_window.lanes[k].needed) {
+            superposition[k].samples = {};
+            continue;
+          }
           auto& link = links[incoming[k]];
           PortRuntime& src = *ports[link.src_index];
           const std::span<IqSample> window(inputs[k].data(), count);
@@ -1377,6 +1410,14 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           }
           superposition[k].samples =
               in_place.empty() ? std::span<const IqSample>(window.data(), window.size()) : in_place;
+        }
+        // Pruned lanes are not shaped. With noise folding on, their power in
+        // this window goes into the noise of the RX port they end at.
+        channel_state.fold(channel_window, superposition);
+        if (channel_state.pruning()) {
+          diag.active_lanes.store(channel_window.active_lanes, std::memory_order_relaxed);
+          diag.total_lanes.store(channel_window.lanes.size(), std::memory_order_relaxed);
+          store_us(diag.folded_noise_bits, channel_window.mean_extra_noise());
         }
 
         // (E) One channel call per node per slot, producing every row. On the
@@ -1400,11 +1441,13 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         const auto t_process_start = std::chrono::steady_clock::now();
         const double read_us =
             std::chrono::duration<double, std::micro>(t_process_start - t_read_start).count();
-        processor_->process_superposition(node.id, superposition, rx_model, node.sample_rate_hz,
-                                          std::span<std::span<IqSample>>(rows));
+        processor_->process_window(node.id, channel_window, superposition, rx_model,
+                                   node.sample_rate_hz, std::span<std::span<IqSample>>(rows));
         const auto t_commit_start = std::chrono::steady_clock::now();
         const double process_us =
             std::chrono::duration<double, std::micro>(t_commit_start - t_process_start).count();
+        // The window's sample count is now part of every link's time.
+        channel_state.complete_window(channel_window, count);
 
         // The backend shapes and sums every incoming lane in one call, so the
         // truthful execution measurement is receiver-scoped. Publish the same
@@ -1443,7 +1486,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
 
         // (F) Commit: advance every lane cursor by the SAME count, in one
         // loop, in the one thread that owns them. This is the statement that
-        // makes sibling-port alignment a structural invariant.
+        // makes sibling-port alignment a structural invariant. A lane that was
+        // not read advances too, so it returns at the sample of this node's
+        // own time.
         for (std::size_t k = 0; k != incoming.size(); ++k) {
           links[incoming[k]].cursor.fetch_add(count);
         }
@@ -1726,7 +1771,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     // subset is reported separately by event=gpu_timings above. room_us and
     // data_us are the two waits the producer can block on (output headroom and
     // a common input window); throttle_us is the real-time pacing sleep;
-    // align_us is non-zero only on the first slot.
+    // align_us is the epoch selection of the first slot and, in every slot,
+    // the opening of the channel window (due channel updates, pruning).
     for (std::size_t n = 0; n != nodes.size(); ++n) {
       const WorkerDiag& s = producer_diag[n];
       std::cout << "event=cpu_stage_timings t=" << elapsed_s << " node=" << nodes[n].id
@@ -1737,6 +1783,17 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                 << " process_us=" << load_us(s.stage_us_bits[kProducerStageProcess])
                 << " throttle_us=" << load_us(s.stage_us_bits[kProducerStageThrottle])
                 << " push_us=" << load_us(s.stage_us_bits[kProducerStagePush]) << "\n";
+    }
+    // Per-node pruning result of the node's last window. Printed only when
+    // pruning is on, so a default run's output is unchanged.
+    if (processor_->channel_state().pruning()) {
+      for (std::size_t n = 0; n != nodes.size(); ++n) {
+        const WorkerDiag& s = producer_diag[n];
+        std::cout << "event=pruning t=" << elapsed_s << " node=" << nodes[n].id
+                  << " active_lanes=" << s.active_lanes.load(std::memory_order_relaxed)
+                  << " total_lanes=" << s.total_lanes.load(std::memory_order_relaxed)
+                  << " folded_noise_power=" << load_us(s.folded_noise_bits) << "\n";
+      }
     }
     // RX output-ring occupancy translated into the latency it adds. This ring
     // is the only buffer the pre-MIMO broker did not have, so its steady-state

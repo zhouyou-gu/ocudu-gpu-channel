@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. All seven stages are committed; nothing is merged or pushed. With pruning off, the relay stream and processor output are bit-identical to `0da9653`, except after an update on a fixed-matrix link, which `6509d6d` corrects. A node still waits for every edge.
+
 - Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
 
 - The reviewed demo and dashboard changes are published in `44deafd` on `origin/main`. Review also fixed chart canvases being cleared by status-card rebuilds; the functional regression and existing frontend checks pass on RTX.
@@ -85,6 +87,39 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### Channel state manager — 2026-12-07
+
+- Started `feat/channel-state-manager` under a user-approved plan: one channel state manager, activation before alignment, alignment over needed edges, and review fixes. Merge requires a passing live two-cell gate; nothing is pushed.
+- Added `ocudu-channel-fingerprint`, `scripts/remote/fingerprint.sh`, `scripts/remote/cpu-ctest.sh`, a relay stream hash and a two-cell noise-floor topology. RTX 5090 baselines at `0da9653`: 135 fingerprints, CTest 15/15 on CPU and CUDA, GPU sequence passed (`validation/channel-state-manager-20261207/`).
+- Stage 1: `ChannelStateManager` now holds link clocks, values, control blocks and the pruning decision for both backends. RTX 5090: 135 fingerprints and the relay stream hash equal the baseline, CTest 15/15 on CPU and CUDA, GPU sequence passed.
+- Baseline runs exposed two defects, both queued for a failing test first: a `profile_swap` with a different tap count throws on a CPU fading link, and a `path_loss_db` update alters fixed-matrix output without a path-loss step.
+- Stage 2: every channel update goes through `update_link()` under a per-link mutex, which also computes the link gain. `tests/core/test_channel_update.cpp` failed 15 checks and a ThreadSanitizer race before, and passes now.
+- Stage 2 control API changes: one `applied_at_slot` rule, `retimed_pending`, `correlation_swap` in batches with a slot check, ineligible profiles rejected on arrival. RTX 5090: CTest 16/16 on CPU, ThreadSanitizer and CUDA; 135 fingerprints equal the baseline.
+- Stage 3: the broker opens the channel window before alignment, folds after the read, and backends implement only `process_window`. RTX 5090: relay hash `29fbe10544e31b0` and 135 fingerprints unchanged, CTest 16/16 three ways, GPU sequence passed.
+- Stage 3 moved warmup sizing and link telemetry to the end of the window. `perf-backend-compare.sh` shows CPU and CUDA still match on eight configurations; no sweep from before the change exists for a p99 comparison.
+- Stage 4 (uncommitted): a node waits only for needed edges; a returning edge waits for its source. Five new broker scenarios failed before and pass now; three mutation probes fail as intended.
+- Stage 4 evidence on RTX 5090: CTest 16/16 on CPU, ThreadSanitizer and CUDA, relay hash and 135 fingerprints unchanged, GPU sequence passed. Spark: 15/16 on both builds (old `cpu_parallel` failure), fingerprints unchanged, GPU sequence passed.
+- Stage 4 live two-cell gate, RTX 5090, 60 s each: default, noise-floor and pruned-folded topologies passed. Pruned without folding failed once (8 ring-full events, lead 2442240 samples) and passed once (lead 783360).
+- Stage 4 finding: with pruned edges not folded, nothing keeps two cells in step; the faster cell runs to the `queue_samples` bound and is throttled there.
+- User decision (2026-12-08): a node waits for every edge, pruned or not. The broker waits for all lanes again and reads only needed ones; the lead statistic and the free-running scenarios are removed.
+- After the decision, RTX 5090: CTest 16/16 three ways, relay hash and 135 fingerprints unchanged, GPU sequence passed, pruned live gate passed twice. Spark: `cpu_parallel` fails as on the base, everything else passed.
+- `perf-fanin-sweep.sh 5` ran its bench for 23 configurations, but its `nsys` tracing step failed on every one. The cause is not investigated.
+- The live gate counts starvations with pruning off on `0da9653` too (13 in one run; 5 to 19 after stage 4). The plan's zero-starvation merge condition is not met by the base revision.
+- A base-revision run in the shared remote CUDA build directory leaves newer objects behind; clean that build before the next run of the working tree.
+- Stage 5 (2026-12-08), committed locally: `449619c` gives the puller its port's outgoing lanes. `6509d6d` keeps each lane's own tap 0 when a fixed-matrix link takes an update; before, the link gain read -21.05 dB for -5.03 dB.
+- `66e2d41`: a tap profile with more taps than a fading link is rejected (`fading_taps_hint`); one with fewer now runs on CPU as on CUDA. Before, CPU stopped and CUDA ran extra taps without sub-ray state.
+- `e672fa1`: CPU receiver rows no longer open a channel-update window. `a6ac428`: the CUDA receiver model loads its configured values (error 1.02 before), and CUDA refuses receiver `awgn` with `snr_db`, which added no noise.
+- `e358b99`: tap updates are refused on links the CUDA backend stages on the host (`taps_updatable`); a -20 dB tap update changed no output there. `6b72828`: device tap state is rebuilt only for a tap change or a return (`taps_changed`).
+- `1fcb25d`: a pruned lane's CFO phase keeps running (difference 0.25 before, 0 after). `4c51821`: pruning is reported per node (`ChannelStateManager::window`, `event=pruning`) and per link in telemetry; the last-call counters are removed.
+- Stage 5 on the RTX 5090: CTest 16/16 in the CPU, TSan and CUDA builds, relay hash unchanged, GPU sequence passed, pruned live gate passed (9 starvations, no overflow, gap or ZMQ error).
+- Stage 5 fingerprints: 90 of 135 lines equal the baseline. The 45 changed lines are the nine update cases touched by `6509d6d`, `1fcb25d` and `6b72828`; with those three switched off all 135 are identical.
+- Stage 5 logs are `validation/channel-state-manager-20261207/logs/stage5-*`; listings are `fingerprints/stage5*.txt`.
+- Stage 5 on the Spark: the same nine fingerprint cases change (45 lines), and the relay stages pass. `cpu_parallel` fails in both builds; the base fails it only in the CPU build.
+- Spark `cpu_parallel` (#13) passes for base and branch when built with `-ffp-contract=off`, so the cause is fused multiply-add in one path. Recorded in `docs/issues/0013-spark-cpu-iq-equality.md`; not posted to GitHub.
+- `7e6fe2e`: `take_effect_at_slot` must be a whole number from 0 to 2^53; `1e30` and `2.5` were accepted before. RTX 5090: CTest 16/16 in the CPU, TSan and CUDA builds, GPU sequence passed.
+- Stage 6: current-state pages follow the new order (backends, broker loop, control API, device pipeline, configuration, profiling, testing, glossary). Added a design page and a validation report; the docs site builds and `check_site.py` reports no error.
+- User decisions (2026-12-08): merge when the live run is not worse than the base, push `main`, post the #13 finding, and run the Spark check at every stage. Follow-ups: the `nsys` step and the paper.
 
 ### Pull-request integration — 2026-12-03
 
@@ -576,6 +611,8 @@ Historical ledgers:
 - [Sionna contributor at 066a702](archive/progress/AGENT_PROGRESS-ehs0-066a702.md).
 
 ## Next Resume Point
+
+Channel state manager: all stages of the approved plan are committed on local `feat/channel-state-manager`. Open for the user: merge and push, the plan's zero-starvation merge condition (base counts 13), posting the #13 finding, and the `nsys` failure of `perf-fanin-sweep.sh`. Evidence: `docs/reports/validation/channel-state-manager-20261208.md`. The paper repo's Section IV, Algorithm 1 and Fig. 3 still describe the old order.
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 

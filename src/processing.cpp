@@ -1,4 +1,5 @@
 #include "ocudu_gpu_channel/processing.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/cpu_backend.h"
 #include "ocudu_gpu_channel/cuda_backend.h"
 #include <memory>
@@ -10,6 +11,24 @@
 // build, but contains no channel-processing code itself.
 
 namespace ocg {
+
+void ChannelProcessor::process_superposition(const std::string& dst_key,
+                                             const std::vector<SuperpositionInput>& inputs,
+                                             const ModelConfig* rx_model,
+                                             std::uint64_t sample_rate_hz,
+                                             std::span<std::span<IqSample>> outputs)
+{
+  // A call with no rows or no samples is not a window: it changes nothing.
+  if (outputs.empty() || outputs[0].empty()) {
+    return;
+  }
+  ChannelStateManager& state = channel_state();
+  ChannelWindow& window = state.begin_window(dst_key, inputs, outputs.size());
+  state.fold(window, inputs);
+  process_window(dst_key, window, inputs, rx_model, sample_rate_hz, outputs);
+  state.complete_window(window, outputs[0].size());
+}
+
 namespace {
 
 // Per-sample steps the GPU runs unconditionally, anywhere in a chain. The
@@ -130,6 +149,12 @@ std::vector<std::string> validate_cuda_support(const TopologyConfig& config)
       } else if (!cuda_step_supported(step.type)) {
         errors.emplace_back("CUDA backend does not support receiver model " + rx->id + " step " +
                             to_string(step.type));
+      } else if (step.type == ModelStepType::Awgn && step.params.count("noise_power") == 0) {
+        // The sum exists only on the device, and the receiver steps are built
+        // on the host before it: the power that snr_db refers to is not known
+        // there, and the step would add no noise.
+        errors.emplace_back("CUDA backend supports an awgn step in receiver model " + rx->id +
+                            " only with an explicit noise_power");
       }
     }
   }

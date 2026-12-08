@@ -8,7 +8,11 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ocg { struct BrokerLinkControl; }
+namespace ocg {
+struct BrokerLinkControl;
+struct ChannelWindow;
+class ChannelStateManager;
+} // namespace ocg
 
 // Channel-processing backend interface and selection.
 //
@@ -48,15 +52,16 @@ struct ProcessorTimings {
   double host_prep_us = 0.0;
   double host_out_us = 0.0;
   double call_us = 0.0;
-  // Interference pruning accounting for the most recent process_superposition
-  // call: active_lanes <= total_lanes, and folded_noise_power >= 0.0.
-  std::size_t active_lanes = 0;
-  std::size_t total_lanes = 0;
-  double folded_noise_power = 0.0;
+  // Lanes whose tap state on the device was rebuilt in the most recent CUDA
+  // call. Each costs a copy from the device, a stream synchronisation and a
+  // copy back.
+  std::size_t device_state_refreshes = 0;
 };
 
 // One incoming lane of a superposition: the lane's channel model and the
 // source port's current TX batch. `samples` is borrowed for the call only.
+// A lane that the window does not need (ChannelWindow, WindowLane::needed)
+// carries no samples; every needed lane carries the window's sample count.
 //
 // A lane is the (rx_port, tx_port) pair of one physical link. For a scalar
 // 1x1 link there is exactly one lane and both indices are 0, which is the
@@ -78,11 +83,11 @@ class ChannelProcessor {
 public:
   virtual ~ChannelProcessor() = default;
 
-  // prepare() must be called once for the whole topology before
-  // process_superposition(). It preallocates all per-link and per-node state,
-  // so process_superposition() can then be called concurrently from different
-  // threads as long as each thread uses a distinct dst_key (one server thread
-  // per destination device, in the broker).
+  // prepare() must be called once for the whole topology before the first
+  // window. It preallocates all per-link and per-node state, so windows can
+  // then be processed concurrently from different threads as long as each
+  // thread uses a distinct dst_key (one producer thread per destination node,
+  // in the broker).
   virtual void prepare(const TopologyConfig& config) = 0;
 
   // Processes every incoming lane of destination node `dst_key` through its
@@ -101,18 +106,31 @@ public:
   //
   // Single-lane processing is just the N=1 case: pass a one-element inputs
   // list with rx_model = nullptr.
-  virtual void process_superposition(const std::string& dst_key,
-                                     const std::vector<SuperpositionInput>& inputs,
-                                     const ModelConfig* rx_model,
-                                     std::uint64_t sample_rate_hz,
-                                     std::span<std::span<IqSample>> outputs) = 0;
+  //
+  // This is one whole window for a caller that already holds the samples. It
+  // makes the four calls of a window in order: the channel state manager's
+  // begin_window and fold, then process_window, then complete_window. The
+  // broker makes the same four calls itself, because it opens the window
+  // before it has aligned the samples.
+  void process_superposition(const std::string& dst_key,
+                             const std::vector<SuperpositionInput>& inputs,
+                             const ModelConfig* rx_model,
+                             std::uint64_t sample_rate_hz,
+                             std::span<std::span<IqSample>> outputs);
 
-  // Single-row adapter for scalar destinations. This is a non-virtual
-  // convenience wrapper over the row-vector entry point above, not a second
-  // processing path: it forwards to the same virtual call with Nr = 1.
-  // Derived classes must pull it back into scope with
-  //   using ChannelProcessor::process_superposition;
-  // because overriding the virtual otherwise hides this overload.
+  // The backend's part of a window: shapes every active lane of `window`
+  // through its model, sums the lanes per RX port, and applies the receiver
+  // model with the noise that pruned lanes added. `window` is what the channel
+  // state manager's begin_window returned for `inputs`, after fold. The
+  // backend changes no channel state.
+  virtual void process_window(const std::string& dst_key,
+                              ChannelWindow& window,
+                              const std::vector<SuperpositionInput>& inputs,
+                              const ModelConfig* rx_model,
+                              std::uint64_t sample_rate_hz,
+                              std::span<std::span<IqSample>> outputs) = 0;
+
+  // Single-row adapter for scalar destinations: the same window with Nr = 1.
   void process_superposition(const std::string& dst_key,
                              const std::vector<SuperpositionInput>& inputs,
                              const ModelConfig* rx_model,
@@ -127,14 +145,17 @@ public:
   virtual ProcessorTimings last_timings() const = 0;
   virtual const char* backend_name() const = 0;
 
-  // Phase 3 C3: return a non-owning map from link_id (e.g. "ue0-gnb0") to
-  // the BrokerLinkControl the backend allocated for that link. The broker
-  // hands this to the ControlServer so REQs can find the right shadow.
-  // Pointers stay valid for the life of the processor; map is built by
-  // walking the backend's per-link state after prepare(). Default impl
-  // returns an empty map for backends that have not yet wired it.
+  // Returns a non-owning map from link_id (e.g. "ue0-gnb0") to the
+  // BrokerLinkControl the channel state manager holds for that physical link.
+  // The broker hands this to the ControlServer so REQs can find the right
+  // shadow. Pointers stay valid for the life of the processor.
   virtual std::unordered_map<std::string, BrokerLinkControl*>
-  collect_control_links() { return {}; }
+  collect_control_links() = 0;
+
+  // The channel state manager this processor reads its channel state from:
+  // every physical link's values, pending channel updates, and the decision
+  // which links are active. See channel_state.h.
+  virtual ChannelStateManager& channel_state() = 0;
 };
 
 // Returns the model steps in `config` the CUDA backend cannot run; empty when

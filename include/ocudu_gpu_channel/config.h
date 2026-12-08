@@ -475,6 +475,9 @@ struct LaneIdentity {
   int tx_port = 0;
   int nt = 1;
   int nr = 1;
+  // The link's model declares a fixed matrix: the lane runs its own clone of
+  // the model, whose taps carry the lane's matrix coefficient.
+  bool fixed_matrix = false;
 
   int lane_index() const { return rx_port * nt + tx_port; }
   int lane_count() const { return nt * nr; }

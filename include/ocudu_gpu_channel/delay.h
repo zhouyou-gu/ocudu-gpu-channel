@@ -391,8 +391,11 @@ inline void apply_tdl_step_fading(const IqSample* in,
   const std::size_t n_taps = taps.size();
   const double sr = static_cast<double>(sample_rate_hz);
   const double two_pi = 2.0 * std::numbers::pi;
-  if (grid.taps != n_taps || grid.points == 0) {
-    throw std::runtime_error("tdl fading grid does not match the step's tap count");
+  // The grid has one row for each tap the step was configured with. A tap
+  // profile may bring fewer taps; tap k then reads the grid's row k. It may
+  // not bring more (profile_fits_fading).
+  if (grid.taps < n_taps || grid.points == 0) {
+    throw std::runtime_error("tdl fading grid has fewer taps than the step");
   }
   const std::size_t grid_stride = grid.stride;
   const std::size_t grid_count = grid.points;

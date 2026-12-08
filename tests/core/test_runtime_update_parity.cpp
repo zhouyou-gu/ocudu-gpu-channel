@@ -25,6 +25,7 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -128,39 +129,33 @@ ocg::BrokerLinkControl* lookup_ctl(ocg::ChannelProcessor& proc,
 void write_shadow_path_loss(ocg::ChannelProcessor& proc,
                             const ocg::ModelConfig& model, float new_db)
 {
-  auto* ctl = lookup_ctl(proc, model);
-  ctl->shadow.path_loss_db = new_db;
-  ctl->seqno.fetch_add(1, std::memory_order_release);
+  ocg::update_link(*lookup_ctl(proc, model), 0,
+                   [&](ocg::LinkUpdate& update) { update.values.path_loss_db = new_db; });
 }
 
 void write_shadow_awgn_snr(ocg::ChannelProcessor& proc,
                            const ocg::ModelConfig& model, float snr_db)
 {
-  auto* ctl = lookup_ctl(proc, model);
-  ctl->shadow.awgn_snr_db = snr_db;
-  ctl->seqno.fetch_add(1, std::memory_order_release);
+  ocg::update_link(*lookup_ctl(proc, model), 0,
+                   [&](ocg::LinkUpdate& update) { update.values.awgn_snr_db = snr_db; });
 }
 
 void write_shadow_tap0_gain(ocg::ChannelProcessor& proc,
                             const ocg::ModelConfig& model, float gain_db)
 {
-  auto* ctl = lookup_ctl(proc, model);
-  ctl->shadow.tap0_gain_db = gain_db;
-  ctl->seqno.fetch_add(1, std::memory_order_release);
+  ocg::update_link(*lookup_ctl(proc, model), 0,
+                   [&](ocg::LinkUpdate& update) { update.values.tap0_gain_db = gain_db; });
 }
 
-// v2.0-F3a: write a 2-tap profile_swap into the link's shadow. Caller
-// passes raw tap params; helper writes shadow_profile + profile_pending
-// and bumps seqno (mirrors what ControlServer's handle_profile_swap
-// does without going through ZMQ).
+// Sends a 2-tap profile to the link through the update entry, which is what
+// ControlServer's handle_profile_swap does after it has checked the request.
 void write_shadow_profile_swap_2tap(
     ocg::ChannelProcessor& proc,
     const ocg::ModelConfig& model,
     double delay0, double gain_db0,
     double delay1, double gain_db1)
 {
-  auto* ctl = lookup_ctl(proc, model);
-  ocg::ProfileShadow& sp = ctl->shadow_profile;
+  ocg::ProfileShadow sp;
   sp.n_taps = 2;
   sp.taps[0].delay_samples = delay0;
   sp.taps[0].gain_db       = gain_db0;
@@ -172,8 +167,8 @@ void write_shadow_profile_swap_2tap(
   sp.taps[1].is_los        = false;
   sp.fading_enabled = false;
   sp.force = false;
-  ctl->profile_pending = true;
-  ctl->seqno.fetch_add(1, std::memory_order_release);
+  ocg::update_link(*lookup_ctl(proc, model), 0,
+                   [&](ocg::LinkUpdate& update) { update.set_profile(sp); });
 }
 
 double mean_power(const std::vector<ocg::IqSample>& samples)
@@ -271,6 +266,186 @@ std::set<std::string> control_keys(ocg::ChannelProcessor& proc)
   return keys;
 }
 
+// One fading link, gNB to UE, whose tdl step has the first `n_taps` of three
+// taps. The model keeps one id, so the link keeps one key and one fading seed
+// whatever its tap count.
+ocg::TopologyConfig make_fading_topology(ocg::Backend backend, std::size_t n_taps)
+{
+  ocg::TopologyConfig cfg = make_topology(backend);
+  cfg.runtime.batch_samples = 256;
+  cfg.runtime.queue_samples = 1024;
+  ocg::ModelConfig& m = cfg.models.at("chain");
+  ocg::ModelStep& tdl = m.chain.front();
+  const std::vector<ocg::TapSpec> taps = {
+      {.delay_samples = 0.0, .gain_db = 0.0, .phase_rad = 0.0},
+      {.delay_samples = 2.0, .gain_db = -3.0, .phase_rad = 0.0},
+      {.delay_samples = 5.0, .gain_db = -6.0, .phase_rad = 0.0}};
+  tdl.taps.assign(taps.begin(), taps.begin() + static_cast<std::ptrdiff_t>(n_taps));
+  tdl.fading_enabled = true;
+  tdl.fading_f_d_max_hz = 300.0;
+  tdl.fading_grid_us = 100.0;
+  return cfg;
+}
+
+ocg::ProfileShadow first_taps_profile(const ocg::ModelConfig& model, int n_taps)
+{
+  ocg::ProfileShadow profile;
+  profile.n_taps = n_taps;
+  const auto& taps = model.chain.front().taps;
+  for (int k = 0; k < n_taps; ++k) {
+    profile.taps[k] = k < static_cast<int>(taps.size())
+        ? taps[static_cast<std::size_t>(k)]
+        : ocg::TapSpec{.delay_samples = 7.0 + k, .gain_db = -9.0, .phase_rad = 0.0};
+  }
+  return profile;
+}
+
+// A fading link has a fading process for each tap it was configured with. A
+// profile with fewer taps uses the processes of its first taps, and the output
+// is that of a link configured with those taps. A profile with more taps has
+// no process for the extra taps and is rejected when it is sent.
+void fading_link_takes_a_profile_within_its_taps(ocg::Backend backend, const char* name)
+{
+  std::vector<ocg::IqSample> input(256);
+  for (std::size_t i = 0; i != input.size(); ++i) {
+    const float angle = 0.21F * static_cast<float>(i);
+    input[i] = {std::cos(angle), std::sin(angle)};
+  }
+
+  auto two_cfg = make_fading_topology(backend, 2);
+  auto two = ocg::create_channel_processor(two_cfg);
+  const ocg::ModelConfig& two_model = two_cfg.models.at("chain");
+
+  auto three_cfg = make_fading_topology(backend, 3);
+  auto three = ocg::create_channel_processor(three_cfg);
+  const ocg::ModelConfig& three_model = three_cfg.models.at("chain");
+
+  bool rejected = false;
+  try {
+    ocg::update_link(*lookup_ctl(*three, three_model), 0, [&](ocg::LinkUpdate& update) {
+      update.set_profile(first_taps_profile(three_model, 4));
+    });
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  require(rejected, "a profile with more taps than the fading link has must be rejected");
+
+  ocg::update_link(*lookup_ctl(*three, three_model), 0, [&](ocg::LinkUpdate& update) {
+    update.set_profile(first_taps_profile(three_model, 2));
+  });
+  for (int window = 0; window != 2; ++window) {
+    const auto expected = run_slot(*two, two_model, input);
+    std::vector<ocg::IqSample> got;
+    try {
+      got = run_slot(*three, three_model, input);
+    } catch (const std::exception& e) {
+      std::cerr << name << ": " << e.what() << "\n";
+      require(false, "a fading link must take a profile with fewer taps");
+    }
+    const float diff = max_abs_diff(expected, got);
+    std::cout << name << ": fading link with a 2-tap profile, window " << window
+              << ", max difference to a link configured with 2 taps = " << diff << "\n";
+    require(diff < 1e-6F,
+            "a profile with fewer taps must give the output of a link configured with them");
+  }
+}
+
+// A receiver model is a chain like any other: its path loss and its CFO are
+// the configured ones. The expected output is the link's output without a
+// receiver model, scaled and rotated here.
+void receiver_model_reads_its_configured_values(ocg::Backend backend, const char* name)
+{
+  constexpr std::size_t kCount = 256;
+  constexpr double kPathLossDb = 6.0;
+  constexpr double kCfoHz = 20000.0;
+  constexpr double kSampleRate = 23040000.0;
+  std::vector<ocg::IqSample> input(kCount);
+  for (std::size_t i = 0; i != kCount; ++i) {
+    const float angle = 0.21F * static_cast<float>(i);
+    input[i] = {std::cos(angle), std::sin(angle)};
+  }
+
+  const auto make_cfg = [&](bool with_rx_model) {
+    ocg::TopologyConfig cfg = make_topology(backend);
+    cfg.runtime.batch_samples = kCount;
+    cfg.runtime.queue_samples = kCount * 4;
+    if (with_rx_model) {
+      ocg::ModelConfig rx;
+      rx.id = "rx";
+      ocg::ModelStep loss;
+      loss.type = ocg::ModelStepType::PathLoss;
+      loss.params["path_loss_db"] = kPathLossDb;
+      rx.chain.push_back(loss);
+      ocg::ModelStep cfo;
+      cfo.type = ocg::ModelStepType::Cfo;
+      cfo.params["cfo_hz"] = kCfoHz;
+      rx.chain.push_back(cfo);
+      cfg.models.emplace(rx.id, rx);
+      cfg.devices[1].rx_model = "rx";
+    }
+    return cfg;
+  };
+  const auto run = [&](const ocg::TopologyConfig& cfg, const ocg::ModelConfig* rx_model) {
+    auto proc = ocg::create_channel_processor(cfg);
+    const ocg::ModelConfig& model = cfg.models.at("chain");
+    std::vector<ocg::IqSample> output(kCount);
+    std::vector<ocg::SuperpositionInput> edges;
+    edges.push_back({.link_key = test_link_key(model), .model = &model, .samples = input});
+    proc->process_superposition("ue0", edges, rx_model, 23040000ULL,
+                                std::span<ocg::IqSample>(output.data(), output.size()));
+    return output;
+  };
+
+  const auto plain_cfg = make_cfg(false);
+  const auto plain = run(plain_cfg, nullptr);
+  const auto rx_cfg = make_cfg(true);
+  const auto got = run(rx_cfg, &rx_cfg.models.at("rx"));
+
+  const double scale = std::pow(10.0, -kPathLossDb / 20.0);
+  float diff = 0.0F;
+  for (std::size_t n = 0; n != kCount; ++n) {
+    const double phase = 2.0 * 3.14159265358979323846 * kCfoHz * static_cast<double>(n) / kSampleRate;
+    const double c = std::cos(phase);
+    const double sn = std::sin(phase);
+    const double i = scale * (plain[n].i * c - plain[n].q * sn);
+    const double q = scale * (plain[n].i * sn + plain[n].q * c);
+    diff = std::max(diff, static_cast<float>(std::fabs(i - got[n].i)));
+    diff = std::max(diff, static_cast<float>(std::fabs(q - got[n].q)));
+  }
+  std::cout << name << ": receiver model with " << kPathLossDb << " dB path loss and " << kCfoHz
+            << " Hz CFO, max difference to the expected output = " << diff << "\n";
+  require(diff < 1e-4F, "a receiver model must apply its configured path loss and CFO");
+}
+
+// A receiver model's noise can be given relative to the power of the summed
+// signal (awgn with snr_db). The CUDA backend sums on the device and builds
+// the receiver steps on the host before that, so it cannot know that power:
+// it added no noise at all. It must refuse the topology instead.
+ocg::TopologyConfig make_relative_rx_noise_topology(ocg::Backend backend)
+{
+  ocg::TopologyConfig cfg = make_topology(backend);
+  cfg.runtime.batch_samples = 256;
+  cfg.runtime.queue_samples = 1024;
+  ocg::ModelConfig rx;
+  rx.id = "rx";
+  ocg::ModelStep noise;
+  noise.type = ocg::ModelStepType::Awgn;
+  noise.params["snr_db"] = 10.0;
+  rx.chain.push_back(noise);
+  cfg.models.emplace(rx.id, rx);
+  cfg.devices[1].rx_model = "rx";
+  return cfg;
+}
+
+void cuda_rejects_receiver_noise_relative_to_the_sum()
+{
+  const auto cfg = make_relative_rx_noise_topology(ocg::Backend::Cuda);
+  require(!ocg::validate_cuda_support(cfg).empty(),
+          "CUDA must reject receiver noise given relative to the sum's power");
+  require(ocg::validate_cpu_support(make_relative_rx_noise_topology(ocg::Backend::Cpu)).empty(),
+          "the CPU backend takes receiver noise given relative to the sum's power");
+}
+
 } // namespace
 
 int main()
@@ -350,7 +525,7 @@ int main()
       auto it = map.find(link_id);
       require(it != map.end() && it->second != nullptr, "M4.3: the link is addressable");
       ocg::BrokerLinkControl* ctl = it->second;
-      ocg::ProfileShadow& sp = ctl->shadow_profile;
+      ocg::ProfileShadow sp;
       sp.n_taps = 1;
       sp.taps[0].delay_samples = 3.0;
       sp.taps[0].gain_db = 0.0;
@@ -358,9 +533,8 @@ int main()
       sp.taps[0].is_los = false;
       sp.fading_enabled = false;
       sp.force = false;
-      ctl->profile_pending = true;
-      ctl->take_effect_at_slot = 1;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::update_link(*ctl, /*take_effect_at_slot=*/1,
+                       [&](ocg::LinkUpdate& update) { update.set_profile(sp); });
     }
 
     const auto rows_tx0 = run(proc_tx0, lanes_tx0);
@@ -638,15 +812,10 @@ int main()
     auto warm = run_slot(tea_cpu, tea_model, unit);
     require(near_float(warm[0].i, 1.0F), "v2.1: warm-up slot 0 sees default");
 
-    // Write the deferred update directly into the link's shadow with
-    // take_effect_at_slot=4. Mirrors what ControlServer's
-    // handle_scalar_update + v2.1 take_effect_at_slot does, without ZMQ.
-    {
-      auto* ctl = lookup_ctl(tea_cpu, tea_model);
-      ctl->shadow.path_loss_db = -20.0F;
-      ctl->take_effect_at_slot = 4;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
-    }
+    // Send the deferred update with take_effect_at_slot=4, which is what
+    // ControlServer's handle_scalar_update does after it has checked the request.
+    ocg::update_link(*lookup_ctl(tea_cpu, tea_model), /*take_effect_at_slot=*/4,
+                     [](ocg::LinkUpdate& update) { update.values.path_loss_db = -20.0F; });
 
     // Slots 1, 2, 3: gate not yet open → unit gain.
     auto sa = run_slot(tea_cpu, tea_model, unit);
@@ -736,6 +905,7 @@ int main()
     // ControlServer test seam (no ZMQ) — synthesised link + a profile_
     // swap REQ. Confirms the REP envelope grew the new field.
     auto ctl = std::make_unique<ocg::BrokerLinkControl>();
+    ctl->chain_has_leading_tdl = true; // a tap profile needs a leading tdl step
     ocg::ControlServer::LinkMap link_map = {{"foo", ctl.get()}};
     ocg::ControlServerConfig cfg;
     cfg.endpoint = "inproc://test-v22";
@@ -793,19 +963,18 @@ int main()
     std::ostringstream captured;
     std::streambuf* const old_buf = std::cout.rdbuf(captured.rdbuf());
 
-    // Manually stage a profile_swap shadow with force=true (mirrors what
-    // ControlServer::handle_profile_swap does under the hood).
+    // Send a profile with force=true, which is what
+    // ControlServer::handle_profile_swap does after it has checked the request.
     {
       auto* ctl = lookup_ctl(proc, model);
-      ocg::ProfileShadow& sp = ctl->shadow_profile;
+      ocg::ProfileShadow sp;
       sp.n_taps = 1;
       sp.taps[0].delay_samples = 0.0;
       sp.taps[0].gain_db       = 0.0;
       sp.taps[0].phase_rad     = 0.0;
       sp.taps[0].is_los        = false;
       sp.force = true;
-      ctl->profile_pending = true;
-      ctl->seqno.fetch_add(1, std::memory_order_release);
+      ocg::update_link(*ctl, 0, [&](ocg::LinkUpdate& update) { update.set_profile(sp); });
     }
 
     // One more slot → snap fires.
@@ -826,6 +995,16 @@ int main()
     require(ctl->force_inert_warnings.load() == 1,
             "v3.1: force_inert_warnings should increment to 1");
   }
+
+  receiver_model_reads_its_configured_values(ocg::Backend::Cpu, "CPU");
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+  receiver_model_reads_its_configured_values(ocg::Backend::Cuda, "CUDA");
+#endif
+  cuda_rejects_receiver_noise_relative_to_the_sum();
+  fading_link_takes_a_profile_within_its_taps(ocg::Backend::Cpu, "CPU");
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+  fading_link_takes_a_profile_within_its_taps(ocg::Backend::Cuda, "CUDA");
+#endif
 
   std::cout << "test_runtime_update_parity OK\n";
   return 0;
