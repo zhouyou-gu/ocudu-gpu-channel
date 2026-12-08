@@ -718,7 +718,8 @@ void alloc_host_device_pair(bool zero_copy, T** host, T** device, std::size_t by
 
 class CudaChannelProcessor final : public ChannelProcessor {
 public:
-  explicit CudaChannelProcessor(int device) : device_(device)
+  CudaChannelProcessor(int device, ChannelStateManager& channel_state)
+      : ChannelProcessor(channel_state), device_(device)
   {
     check(cudaSetDevice(device_), "cudaSetDevice");
   }
@@ -796,7 +797,7 @@ public:
           *model, lane.rx_port, link_model != nullptr && link_model->fixed_mimo_declared);
       PhysicalLinkRuntime& link = *slot.model.channel->link;
       // A tap profile can take effect only on a chain that starts with a tdl
-      // step. The control server checks a request against this.
+      // step. The channel state manager checks a request against this.
       link.control.chain_has_leading_tdl =
           !model->chain.empty() && model->chain.front().type == ModelStepType::Tdl;
       link.control.fading_taps_hint =
@@ -1877,13 +1878,6 @@ public:
   }
   const char* backend_name() const override { return "cuda"; }
 
-  std::unordered_map<std::string, BrokerLinkControl*> collect_control_links() override
-  {
-    return channel_state_.control_links();
-  }
-
-  ChannelStateManager& channel_state() override { return channel_state_; }
-
 private:
   void record_timings(cudaEvent_t h2d_start,
                       cudaEvent_t h2d_done,
@@ -2029,9 +2023,6 @@ private:
   ZeroCopyParts zc_parts_;
   bool zc_multirow_direct_ = false;
   CudaStreamPriority stream_priority_ = CudaStreamPriority::Default;
-  // Channel state of every physical link and lane: values, clocks, pending
-  // channel updates and the active or pruned decision.
-  ChannelStateManager channel_state_;
   mutable std::mutex timings_mutex_;
   ProcessorTimings last_timings_;
   std::unordered_map<std::string, CudaLinkSlot> link_slots_;
@@ -2088,9 +2079,10 @@ HardwareProbe probe_cuda_hardware(int device_id)
   return p;
 }
 
-std::unique_ptr<ChannelProcessor> make_cuda_processor(const TopologyConfig& config)
+std::unique_ptr<ChannelProcessor> make_cuda_processor(const TopologyConfig& config,
+                                                      ChannelStateManager& channel_state)
 {
-  return std::make_unique<CudaChannelProcessor>(config.runtime.gpu_device);
+  return std::make_unique<CudaChannelProcessor>(config.runtime.gpu_device, channel_state);
 }
 
 } // namespace ocg

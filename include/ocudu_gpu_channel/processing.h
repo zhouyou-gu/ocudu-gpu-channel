@@ -81,6 +81,12 @@ struct SuperpositionInput {
 
 class ChannelProcessor {
 public:
+  // `channel_state` is the channel state manager this processor reads its
+  // channel state from: every physical link's values, pending channel
+  // updates, and the decision which links are active. See channel_state.h.
+  // The application owns it, and it must outlive the processor. A manager
+  // serves one processor.
+  explicit ChannelProcessor(ChannelStateManager& channel_state) : channel_state_(channel_state) {}
   virtual ~ChannelProcessor() = default;
 
   // prepare() must be called once for the whole topology before the first
@@ -145,17 +151,11 @@ public:
   virtual ProcessorTimings last_timings() const = 0;
   virtual const char* backend_name() const = 0;
 
-  // Returns a non-owning map from link_id (e.g. "ue0-gnb0") to the
-  // BrokerLinkControl the channel state manager holds for that physical link.
-  // The broker hands this to the ControlServer so REQs can find the right
-  // shadow. Pointers stay valid for the life of the processor.
-  virtual std::unordered_map<std::string, BrokerLinkControl*>
-  collect_control_links() = 0;
+  // The channel state manager given at construction.
+  ChannelStateManager& channel_state() { return channel_state_; }
 
-  // The channel state manager this processor reads its channel state from:
-  // every physical link's values, pending channel updates, and the decision
-  // which links are active. See channel_state.h.
-  virtual ChannelStateManager& channel_state() = 0;
+protected:
+  ChannelStateManager& channel_state_;
 };
 
 // Returns the model steps in `config` the CUDA backend cannot run; empty when
@@ -170,7 +170,9 @@ std::vector<std::string> validate_cuda_support(const TopologyConfig& config);
 // so external builders of TopologyConfig can pre-check.
 std::vector<std::string> validate_cpu_support(const TopologyConfig& config);
 
-// Builds the processor for config.runtime.backend (Backend::Cuda by default).
-std::unique_ptr<ChannelProcessor> create_channel_processor(const TopologyConfig& config);
+// Builds the processor for config.runtime.backend (Backend::Cuda by default)
+// and prepares it, which registers the topology's links in `channel_state`.
+std::unique_ptr<ChannelProcessor> create_channel_processor(const TopologyConfig& config,
+                                                           ChannelStateManager& channel_state);
 
 } // namespace ocg

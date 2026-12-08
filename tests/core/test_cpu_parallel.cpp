@@ -1,5 +1,6 @@
 #include "ocudu_gpu_channel/cpu_backend.h"
 #include "ocudu_gpu_channel/sample_executor.h"
+#include "test_processors.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -84,11 +85,11 @@ ocg::TopologyConfig fixture(bool fading, bool los)
 void backend_checks(bool fading, bool los)
 {
   auto c = fixture(fading, los);
-  ocg::CpuChannelProcessor serial, parallel;
+  ocgtest::CpuProcessor serial, parallel;
   serial.prepare(c);
   c.runtime.cpu_threads = 24;
   parallel.prepare(c);
-  auto sc = serial.collect_control_links(), pc = parallel.collect_control_links();
+  auto sc = serial.channel_state().control_links(), pc = parallel.channel_state().control_links();
   const auto topology = ocg::resolve_topology(c);
   std::uint64_t fingerprint = 14695981039346656037ULL;
   for (unsigned batch = 0; batch < 20; ++batch) {

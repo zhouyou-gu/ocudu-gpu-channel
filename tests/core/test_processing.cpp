@@ -4,6 +4,7 @@
 #include "ocudu_gpu_channel/delay.h"
 #include "ocudu_gpu_channel/processing.h"
 #include "ocudu_gpu_channel/runtime_control.h"
+#include "test_processors.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -134,7 +135,7 @@ int main()
   latest["ue0"] = {{0.5F, 0.0F}, {0.0F, 0.5F}, {0.5F, 0.5F}, {0.0F, 0.0F}};
 
   // prepare() + a prepared link key: the path the broker exercises.
-  ocg::CpuChannelProcessor processor;
+  ocgtest::CpuProcessor processor;
   processor.prepare(config);
 
   ocg::IqBuffer output(4);
@@ -180,9 +181,9 @@ int main()
     cuda_model.chain.push_back({.type = ocg::ModelStepType::Cfo, .params = {{"cfo_hz", 250.0}}});
     cuda_config.models.emplace(cuda_model.id, cuda_model);
 
-    ocg::CpuChannelProcessor cpu_reference;
+    ocgtest::CpuProcessor cpu_reference;
     cpu_reference.prepare(cuda_config);
-    auto cuda_processor = ocg::create_channel_processor(cuda_config);
+    auto cuda_processor = ocgtest::create_processor(cuda_config);
 
     ocg::IqBuffer first_batch = {{0.10F, -0.20F}, {0.25F, 0.30F},  {-0.40F, 0.15F}, {0.50F, -0.35F},
                                  {0.00F, 0.75F},  {-0.60F, -0.10F}, {0.90F, 0.05F},  {-0.15F, 0.45F}};
@@ -219,7 +220,7 @@ int main()
     awgn_model.chain.push_back({.type = ocg::ModelStepType::Awgn, .params = {{"noise_power", target_noise_power}}});
     awgn_config.models.emplace(awgn_model.id, awgn_model);
 
-    auto awgn_processor = ocg::create_channel_processor(awgn_config);
+    auto awgn_processor = ocgtest::create_processor(awgn_config);
     const ocg::IqBuffer zeros(8192, ocg::IqSample{0.0F, 0.0F});
     ocg::IqBuffer noisy(zeros.size());
     shape_link(*awgn_processor, "ue0", "gnb0>ue0:awgn", awgn_model, zeros, noisy, 23040000);
@@ -276,8 +277,8 @@ int main()
     sp_config.models.emplace("edge_a", edge_a);
     sp_config.models.emplace("edge_b", edge_b);
 
-    auto sp_processor = ocg::create_channel_processor(sp_config);
-    ocg::CpuChannelProcessor sp_reference;
+    auto sp_processor = ocgtest::create_processor(sp_config);
+    ocgtest::CpuProcessor sp_reference;
     sp_reference.prepare(sp_config);
 
     const ocg::IqBuffer in_a = {{0.30F, -0.10F}, {0.45F, 0.25F}, {-0.20F, 0.60F}, {0.15F, -0.55F},
@@ -323,9 +324,9 @@ int main()
                                  .taps_declared = true});
     delay_config.models.emplace(delay_chain.id, delay_chain);
 
-    ocg::CpuChannelProcessor delay_reference;
+    ocgtest::CpuProcessor delay_reference;
     delay_reference.prepare(delay_config);
-    auto delay_processor = ocg::create_channel_processor(delay_config);
+    auto delay_processor = ocgtest::create_processor(delay_config);
     const std::string delay_key = "gnb0>ue0:delay_chain";
     ocg::IqBuffer delay_cpu(8);
     ocg::IqBuffer delay_cuda(8);
@@ -361,8 +362,8 @@ int main()
     spd_config.models.emplace("delayed_edge", delayed_edge);
     spd_config.models.emplace("edge_a", edge_a);
 
-    auto spd_processor = ocg::create_channel_processor(spd_config);
-    ocg::CpuChannelProcessor spd_reference;
+    auto spd_processor = ocgtest::create_processor(spd_config);
+    ocgtest::CpuProcessor spd_reference;
     spd_reference.prepare(spd_config);
     ocg::IqBuffer spd_ref_a(8);
     ocg::IqBuffer spd_ref_b(8);
@@ -411,7 +412,7 @@ int main()
     ref_cfg.models.emplace(with_delay.id, with_delay);
     ref_cfg.models.emplace(plain.id, plain);
 
-    ocg::CpuChannelProcessor ref_proc;
+    ocgtest::CpuProcessor ref_proc;
     ref_proc.prepare(ref_cfg);
     ocg::IqBuffer ref_out(8);
     shape_link(ref_proc, ref_cfg.links[0].to, ocg::link_key(ref_cfg.links[0]), with_delay, in, ref_out, 1000);
@@ -439,7 +440,7 @@ int main()
     // model; look it up rather than using the raw name.
     const auto* off_model = ocg::find_model(off_cfg, off_cfg.links[0].model);
     require(off_model != nullptr, "effective model must exist after offset apply");
-    ocg::CpuChannelProcessor off_proc;
+    ocgtest::CpuProcessor off_proc;
     off_proc.prepare(off_cfg);
     ocg::IqBuffer off_out(8);
     shape_link(off_proc, off_cfg.links[0].to, ocg::link_key(off_cfg.links[0]), *off_model, in, off_out, 1000);
@@ -453,7 +454,7 @@ int main()
       cuda_ref.runtime.backend = ocg::Backend::Cuda;
       cuda_ref.devices[0].sample_rate_hz = 23040000;
       cuda_ref.devices[1].sample_rate_hz = 23040000;
-      auto cuda_ref_proc = ocg::create_channel_processor(cuda_ref);
+      auto cuda_ref_proc = ocgtest::create_processor(cuda_ref);
       ocg::IqBuffer cuda_ref_out(8);
       shape_link(*cuda_ref_proc, cuda_ref.links[0].to, ocg::link_key(cuda_ref.links[0]), with_delay, in,
                  cuda_ref_out, 23040000);
@@ -466,7 +467,7 @@ int main()
       // copied into cuda_off, so the effective model is in place.
       const auto* cuda_off_model = ocg::find_model(cuda_off, cuda_off.links[0].model);
       require(cuda_off_model != nullptr, "CUDA effective model must exist");
-      auto cuda_off_proc = ocg::create_channel_processor(cuda_off);
+      auto cuda_off_proc = ocgtest::create_processor(cuda_off);
       ocg::IqBuffer cuda_off_out(8);
       shape_link(*cuda_off_proc, cuda_off.links[0].to, ocg::link_key(cuda_off.links[0]), *cuda_off_model, in,
                  cuda_off_out, 23040000);
@@ -504,7 +505,7 @@ int main()
     ref_cfg.models.emplace(with_delay.id, with_delay);
     ref_cfg.models.emplace(plain.id, plain);
 
-    ocg::CpuChannelProcessor ref_proc;
+    ocgtest::CpuProcessor ref_proc;
     ref_proc.prepare(ref_cfg);
     ocg::IqBuffer ref_out(8);
     shape_link(ref_proc, ref_cfg.links[0].to, ocg::link_key(ref_cfg.links[0]), with_delay, in, ref_out, 1000);
@@ -524,7 +525,7 @@ int main()
 
     const auto* prop_model = ocg::find_model(prop_cfg, prop_cfg.links[0].model);
     require(prop_model != nullptr, "propagation_delay effective model must exist");
-    ocg::CpuChannelProcessor prop_proc;
+    ocgtest::CpuProcessor prop_proc;
     prop_proc.prepare(prop_cfg);
     ocg::IqBuffer prop_out(8);
     shape_link(prop_proc, prop_cfg.links[0].to, ocg::link_key(prop_cfg.links[0]), *prop_model, in, prop_out, 1000);
@@ -543,7 +544,7 @@ int main()
     with_delay_6.chain.front().taps.front().delay_samples = 6.0;
     ref6_cfg.models.emplace(with_delay_6.id, with_delay_6);
     ref6_cfg.links[0].model = with_delay_6.id;
-    ocg::CpuChannelProcessor ref6_proc;
+    ocgtest::CpuProcessor ref6_proc;
     ref6_proc.prepare(ref6_cfg);
     ocg::IqBuffer ref6_out(8);
     shape_link(ref6_proc, ref6_cfg.links[0].to, ocg::link_key(ref6_cfg.links[0]), with_delay_6, in, ref6_out, 1000);
@@ -574,7 +575,7 @@ int main()
             "composed leading step must be a single-tap tdl");
     require(compose_model->chain.front().taps.front().delay_samples == 6.0,
             "composed leading tdl tap delay must be tx_timing_offset + propagation_delay");
-    ocg::CpuChannelProcessor compose_proc;
+    ocgtest::CpuProcessor compose_proc;
     compose_proc.prepare(compose_cfg);
     ocg::IqBuffer compose_out(8);
     shape_link(compose_proc, compose_cfg.links[0].to, ocg::link_key(compose_cfg.links[0]), *compose_model, in,
@@ -588,7 +589,7 @@ int main()
   // runs `model` on a 1 MS/s loop between gnb0 and ue0. Each call returns a
   // fresh processor so cross-slot history is isolated per test case.
   auto make_tdl_processor = [](const ocg::ModelConfig& model, std::size_t batch)
-      -> std::unique_ptr<ocg::CpuChannelProcessor> {
+      -> std::unique_ptr<ocgtest::CpuProcessor> {
     ocg::TopologyConfig cfg;
     cfg.runtime.batch_samples_auto = false;
     cfg.runtime.batch_samples = batch;
@@ -598,7 +599,7 @@ int main()
     cfg.links = {{.from = "gnb0", .to = "ue0", .model = model.id},
                  {.from = "ue0", .to = "gnb0", .model = model.id}};
     cfg.models.emplace(model.id, model);
-    auto proc = std::make_unique<ocg::CpuChannelProcessor>();
+    auto proc = std::make_unique<ocgtest::CpuProcessor>();
     proc->prepare(cfg);
     return proc;
   };
@@ -775,9 +776,9 @@ int main()
       const auto cfg = build_cuda_tdl_config(model, slot_inputs.front().size());
       // Same config drives both backends; the CPU reference ignores
       // runtime.backend and just uses the device/link/model layout.
-      ocg::CpuChannelProcessor cpu;
+      ocgtest::CpuProcessor cpu;
       cpu.prepare(cfg);
-      auto cuda = ocg::create_channel_processor(cfg);
+      auto cuda = ocgtest::create_processor(cfg);
       const std::string key = ocg::link_key({.from = "gnb0", .to = "ue0", .model = model.id});
       for (std::size_t s = 0; s < slot_inputs.size(); ++s) {
         ocg::IqBuffer cpu_out(slot_inputs[s].size());
@@ -985,9 +986,9 @@ int main()
                          .tx_port = lane.tx_port});
       }
 
-      ocg::CpuChannelProcessor cpu;
+      ocgtest::CpuProcessor cpu;
       cpu.prepare(cfg);
-      auto cuda = ocg::create_channel_processor(cfg);
+      auto cuda = ocgtest::create_processor(cfg);
       for (int slot = 0; slot != 2; ++slot) {
         ocg::IqBuffer cpu0(batch), cpu1(batch), gpu0(batch), gpu1(batch);
         std::span<ocg::IqSample> cpu_rows[2] = {cpu0, cpu1};
@@ -1083,9 +1084,9 @@ int main()
       }
       require(lanes.size() == 4, "M2.4 MIMO fading parity: 2x2 expands to four lanes");
 
-      ocg::CpuChannelProcessor cpu;
+      ocgtest::CpuProcessor cpu;
       cpu.prepare(cfg);
-      auto cuda = ocg::create_channel_processor(cfg);
+      auto cuda = ocgtest::create_processor(cfg);
       for (int slot = 0; slot != 2; ++slot) {
         ocg::IqBuffer cpu0(batch), cpu1(batch), gpu0(batch), gpu1(batch);
         std::span<ocg::IqSample> cpu_rows[2] = {cpu0, cpu1};
@@ -1117,7 +1118,7 @@ int main()
       step.taps_declared = true;
       m.chain.push_back(step);
       const auto cfg = build_cuda_tdl_config(m, 64);
-      auto cuda = ocg::create_channel_processor(cfg);
+      auto cuda = ocgtest::create_processor(cfg);
       const std::string key = ocg::link_key({.from = "gnb0", .to = "ue0", .model = m.id});
       ocg::IqBuffer in(64, ocg::IqSample{1.0F, 0.0F});
       ocg::IqBuffer out(64);
@@ -1142,7 +1143,7 @@ int main()
       m.id = "leading_phase";
       m.chain.push_back({.type = ocg::ModelStepType::Phase, .params = {{"phase_rad", 0.1}}});
       cfg.models.emplace(m.id, m);
-      auto cuda = ocg::create_channel_processor(cfg);
+      auto cuda = ocgtest::create_processor(cfg);
       const std::string key = ocg::link_key({.from = "gnb0", .to = "ue0", .model = m.id});
       ocg::IqBuffer in(64, ocg::IqSample{1.0F, 0.0F});
       ocg::IqBuffer out(64);
@@ -1189,9 +1190,9 @@ int main()
       cfg.models.emplace("desired", desired);
       cfg.models.emplace("crosstalk", crosstalk);
 
-      ocg::CpuChannelProcessor cpu;
+      ocgtest::CpuProcessor cpu;
       cpu.prepare(cfg);
-      auto cuda_proc = ocg::create_channel_processor(cfg);
+      auto cuda_proc = ocgtest::create_processor(cfg);
 
       // Same source samples on both edges (since they read the same ring at
       // the same cursor in production).
@@ -1248,7 +1249,7 @@ int main()
           probe.runtime.cuda_host_memory = ocg::CudaHostMemory::ZeroCopy;
           setenv("OCG_ZC_PARTS", "in,out,meta,direct", 1);
           try {
-            (void)ocg::create_channel_processor(probe);
+            (void)ocgtest::create_processor(probe);
             parts.push_back("in,out,meta,direct");
             parts.push_back("in,out,direct");
             parts.push_back("direct_in");
@@ -1266,7 +1267,7 @@ int main()
           if (mode != 0 && parts[static_cast<std::size_t>(mode - 1)] != nullptr) {
             setenv("OCG_ZC_PARTS", parts[static_cast<std::size_t>(mode - 1)], 1);
           }
-          auto cuda = ocg::create_channel_processor(cfg);
+          auto cuda = ocgtest::create_processor(cfg);
           unsetenv("OCG_ZC_PARTS");
           for (int s = 0; s != slots; ++s) {
             const int n_sources = 1 + *std::max_element(source_of.begin(), source_of.end());
@@ -1401,7 +1402,7 @@ int main()
           auto cfg_p = device_cfg;
           cfg_p.runtime.cuda_host_memory = ocg::CudaHostMemory::Copy;
           cfg_p.runtime.cuda_stream_priority = levels[mode];
-          auto cuda = ocg::create_channel_processor(cfg_p);
+          auto cuda = ocgtest::create_processor(cfg_p);
           for (int s = 0; s != slots; ++s) {
             ocg::IqBuffer src(batch);
             for (std::size_t n = 0; n != batch; ++n) {
@@ -1513,7 +1514,7 @@ int main()
     ocg::IqBuffer row0(8), row1(8);
     std::span<ocg::IqSample> rows[2] = {row0, row1};
 
-    ocg::CpuChannelProcessor cpu;
+    ocgtest::CpuProcessor cpu;
     cpu.prepare(cfg);
     cpu.process_superposition("ue", lanes, nullptr, 23040000,
                               std::span<std::span<ocg::IqSample>>(rows));
@@ -1529,7 +1530,7 @@ int main()
     if (ocg::cuda_compiled()) {
       ocg::TopologyConfig cuda_cfg = cfg;
       cuda_cfg.runtime.backend = ocg::Backend::Cuda;
-      auto cuda_proc = ocg::create_channel_processor(cuda_cfg);
+      auto cuda_proc = ocgtest::create_processor(cuda_cfg);
       ocg::IqBuffer c0(8), c1(8);
       std::span<ocg::IqSample> crows[2] = {c0, c1};
       cuda_proc->process_superposition("ue", lanes, nullptr, 23040000,
@@ -1554,7 +1555,7 @@ int main()
         ocg::TopologyConfig mcfg = cuda_cfg;
         mcfg.runtime.cuda_host_memory = mode == 0 ? ocg::CudaHostMemory::Copy : ocg::CudaHostMemory::ZeroCopy;
         setenv("OCG_ZC_MULTIROW_DIRECT", mode == 2 ? "1" : "0", 1);
-        auto proc = ocg::create_channel_processor(mcfg);
+        auto proc = ocgtest::create_processor(mcfg);
         unsetenv("OCG_ZC_MULTIROW_DIRECT");
         ocg::IqBuffer r0(8), r1(8);
         std::span<ocg::IqSample> mrows[2] = {r0, r1};
@@ -1627,7 +1628,7 @@ int main()
                        .rx_port = lane.rx_port,
                        .tx_port = lane.tx_port});
     }
-    ocg::CpuChannelProcessor cpu;
+    ocgtest::CpuProcessor cpu;
     cpu.prepare(cfg);
     ocg::IqBuffer output(8);
     cpu.process_superposition("ue", lanes, nullptr, 23040000, output);
@@ -1635,7 +1636,7 @@ int main()
             std::abs(output[0].q - 1.0F) < 1e-6F,
             "startup 2x1 profile passes both lanes");
 
-    auto controls = cpu.collect_control_links();
+    auto controls = cpu.channel_state().control_links();
     auto control_it = controls.find("gnb>ue:dynamic");
     require(control_it != controls.end(), "dynamic physical link is on the control surface");
     auto& control = *control_it->second;
@@ -1750,7 +1751,7 @@ int main()
     for (auto& row : rows_out) {
       rows.push_back(row);
     }
-    ocg::CpuChannelProcessor cpu;
+    ocgtest::CpuProcessor cpu;
     cpu.prepare(cfg);
     cpu.process_superposition("ue", lanes, nullptr, 23040000,
                               std::span<std::span<ocg::IqSample>>(rows));
@@ -1891,7 +1892,7 @@ int main()
                          .tx_port = lane.tx_port});
       }
       ocg::IqBuffer out(8);
-      ocg::CpuChannelProcessor cpu;
+      ocgtest::CpuProcessor cpu;
       cpu.prepare(cfg);
       // Two slots, so the CFO phase accumulator and the delay line both carry
       // across -- a state-keying difference would only show from slot 2.
@@ -1914,7 +1915,7 @@ int main()
   auto build_fading_processor = [](const ocg::ModelConfig& model,
                                    std::size_t batch,
                                    std::uint64_t sample_rate)
-      -> std::unique_ptr<ocg::CpuChannelProcessor> {
+      -> std::unique_ptr<ocgtest::CpuProcessor> {
     ocg::TopologyConfig cfg;
     cfg.runtime.batch_samples_auto = false;
     cfg.runtime.batch_samples = batch;
@@ -1926,7 +1927,7 @@ int main()
     cfg.links = {{.from = "gnb0", .to = "ue0", .model = model.id},
                  {.from = "ue0", .to = "gnb0", .model = model.id}};
     cfg.models.emplace(model.id, model);
-    auto proc = std::make_unique<ocg::CpuChannelProcessor>();
+    auto proc = std::make_unique<ocgtest::CpuProcessor>();
     proc->prepare(cfg);
     return proc;
   };
@@ -2148,7 +2149,7 @@ int main()
     }
     require(lanes.size() == n_rx, "Bessel ensemble: one lane per RX port");
 
-    ocg::CpuChannelProcessor proc;
+    ocgtest::CpuProcessor proc;
     proc.prepare(cfg);
 
     // Streamed autocorrelation: keep only the previous slot's last `max_lag`
@@ -2320,7 +2321,7 @@ int main()
 
     // One call over `full`, then the same stream as two calls over `half`.
     const auto run = [&](std::size_t chunk, std::vector<ocg::IqBuffer>& rows_out) {
-      ocg::CpuChannelProcessor proc;
+      ocgtest::CpuProcessor proc;
       proc.prepare(cfg);
       rows_out.assign(2, ocg::IqBuffer(full));
       for (std::size_t offset = 0; offset < full; offset += chunk) {
@@ -2442,8 +2443,8 @@ int main()
     const auto lanes_tx0 = build_lanes(0);
     const auto lanes_tx1 = build_lanes(1);
 
-    ocg::CpuChannelProcessor proc_tx0;
-    ocg::CpuChannelProcessor proc_tx1;
+    ocgtest::CpuProcessor proc_tx0;
+    ocgtest::CpuProcessor proc_tx1;
     proc_tx0.prepare(cfg);
     proc_tx1.prepare(cfg);
 
@@ -2588,8 +2589,8 @@ int main()
       const auto lanes_tx0 = build_lanes(0);
       const auto lanes_tx1 = build_lanes(1);
 
-      ocg::CpuChannelProcessor proc_tx0;
-      ocg::CpuChannelProcessor proc_tx1;
+      ocgtest::CpuProcessor proc_tx0;
+      ocgtest::CpuProcessor proc_tx1;
       proc_tx0.prepare(cfg);
       proc_tx1.prepare(cfg);
 
@@ -2765,8 +2766,8 @@ int main()
     const auto lanes_tx0 = build_lanes(0);
     const auto lanes_tx1 = build_lanes(1);
 
-    ocg::CpuChannelProcessor proc_tx0;
-    ocg::CpuChannelProcessor proc_tx1;
+    ocgtest::CpuProcessor proc_tx0;
+    ocgtest::CpuProcessor proc_tx1;
     proc_tx0.prepare(cfg);
     proc_tx1.prepare(cfg);
 
@@ -2812,7 +2813,7 @@ int main()
     const std::string link_id =
         ocg::link_key({.from = "gnb", .to = "ue", .model = m.id});
     for (auto* proc : {&proc_tx0, &proc_tx1}) {
-      auto map = proc->collect_control_links();
+      auto map = proc->channel_state().control_links();
       auto it = map.find(link_id);
       require(it != map.end(), "the link is addressable by its own key");
       ocg::BrokerLinkControl* ctl = it->second;
@@ -2911,7 +2912,7 @@ int main()
                        .rx_port = lane.rx_port,
                        .tx_port = lane.tx_port});
     }
-    ocg::CpuChannelProcessor proc;
+    ocgtest::CpuProcessor proc;
     proc.prepare(cfg);
     ocg::IqBuffer row0(batch), row1(batch);
     std::span<ocg::IqSample> rows[2] = {row0, row1};
@@ -2984,7 +2985,7 @@ int main()
   // the CPU reference is caught without depending on the GPU path.
   auto build_single_step_cpu = [](const ocg::ModelConfig& model, std::size_t batch,
                                   std::uint64_t sample_rate)
-      -> std::unique_ptr<ocg::CpuChannelProcessor> {
+      -> std::unique_ptr<ocgtest::CpuProcessor> {
     ocg::TopologyConfig cfg;
     cfg.runtime.batch_samples_auto = false;
     cfg.runtime.batch_samples = batch;
@@ -2996,7 +2997,7 @@ int main()
     cfg.links = {{.from = "gnb0", .to = "ue0", .model = model.id},
                  {.from = "ue0", .to = "gnb0", .model = model.id}};
     cfg.models.emplace(model.id, model);
-    auto proc = std::make_unique<ocg::CpuChannelProcessor>();
+    auto proc = std::make_unique<ocgtest::CpuProcessor>();
     proc->prepare(cfg);
     return proc;
   };
@@ -3244,7 +3245,7 @@ int main()
     // happened".
     const auto matrix_swap = [](ocg::ChannelProcessor& proc, const ocg::TopologyConfig& cfg,
                                 double tap_gain_db) {
-      auto controls = proc.collect_control_links();
+      auto controls = proc.channel_state().control_links();
       auto it = controls.find(ocg::link_key(cfg.links[0]));
       require(it != controls.end() && it->second != nullptr, "tx_scale link is on the control surface");
       ocg::MatrixProfileShadow matrix{};
@@ -3258,7 +3259,7 @@ int main()
     };
     const auto scalar_swap = [](ocg::ChannelProcessor& proc, const ocg::TopologyConfig& cfg,
                                 double tap_gain_db) {
-      auto controls = proc.collect_control_links();
+      auto controls = proc.channel_state().control_links();
       auto it = controls.find(ocg::link_key(cfg.links[0]));
       require(it != controls.end() && it->second != nullptr, "tx_scale link is on the control surface");
       ocg::ProfileShadow sp;
@@ -3292,9 +3293,9 @@ int main()
     ocg::IqBuffer cpu_absent;
     ocg::IqBuffer cpu_scaled;
     {
-      auto proc_absent = ocg::create_channel_processor(cfg_absent);
-      auto proc_zero = ocg::create_channel_processor(cfg_zero);
-      auto proc_scaled = ocg::create_channel_processor(cfg_cpu);
+      auto proc_absent = ocgtest::create_processor(cfg_absent);
+      auto proc_zero = ocgtest::create_processor(cfg_zero);
+      auto proc_scaled = ocgtest::create_processor(cfg_cpu);
       cpu_absent = run(*proc_absent, cfg_absent);
       const auto cpu_zero = run(*proc_zero, cfg_zero);
       require_equal_buffer(cpu_zero, cpu_absent, "CPU: tx_scale_db = 0 is bit-identical to no key");
@@ -3337,9 +3338,9 @@ int main()
       const auto cuda_absent_cfg = make_cfg(ocg::Backend::Cuda, 0.0, /*set_key=*/false);
       const auto cuda_zero_cfg = make_cfg(ocg::Backend::Cuda, 0.0, /*set_key=*/true);
       const auto cuda_cfg = make_cfg(ocg::Backend::Cuda, -20.0, /*set_key=*/true);
-      auto proc_absent = ocg::create_channel_processor(cuda_absent_cfg);
-      auto proc_zero = ocg::create_channel_processor(cuda_zero_cfg);
-      auto proc_scaled = ocg::create_channel_processor(cuda_cfg);
+      auto proc_absent = ocgtest::create_processor(cuda_absent_cfg);
+      auto proc_zero = ocgtest::create_processor(cuda_zero_cfg);
+      auto proc_scaled = ocgtest::create_processor(cuda_cfg);
       const auto cuda_absent = run(*proc_absent, cuda_absent_cfg);
       const auto cuda_zero = run(*proc_zero, cuda_zero_cfg);
       require_equal_buffer(cuda_zero, cuda_absent, "CUDA: tx_scale_db = 0 is bit-identical to no key");
@@ -3409,8 +3410,8 @@ int main()
     auto check = [&](ocg::Backend backend, const char* label) {
       const auto cfg_both = make_config(backend, "both", true);
       const auto cfg_cfo = make_config(backend, "cfo_only", false);
-      auto proc_both = ocg::create_channel_processor(cfg_both);
-      auto proc_cfo = ocg::create_channel_processor(cfg_cfo);
+      auto proc_both = ocgtest::create_processor(cfg_both);
+      auto proc_cfo = ocgtest::create_processor(cfg_cfo);
       const auto out_both = shape_link_buf(*proc_both, "ue0", "gnb0>ue0:both", cfg_both.models.at("both"), input, fs);
       const auto out_cfo =
           shape_link_buf(*proc_cfo, "ue0", "gnb0>ue0:cfo_only", cfg_cfo.models.at("cfo_only"), input, fs);

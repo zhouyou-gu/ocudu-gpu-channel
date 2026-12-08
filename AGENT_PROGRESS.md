@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- Local branch `refactor/manager-owns-updates` (from `e362524`): the channel state manager checks channel update requests and is created by the application. Output is bit-identical to `main`; not merged.
+
 - Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. All seven stages are merged into `main` and pushed (`9875d94`). With pruning off, the relay stream and processor output are bit-identical to `0da9653`, except after an update on a fixed-matrix link, which `6509d6d` corrects. A node still waits for every edge.
 
 - Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
@@ -123,6 +125,11 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 - Merged `feat/channel-state-manager` into `main` (`9875d94`) and pushed it. The Spark check on the merged tree repeats the stage 5 result; the #13 finding is posted as a comment on GitHub.
 - `perf-fanin-sweep.sh`: `nsys` stopped the 3 s bench after 2 s (status 143) and the reader failed on decimal kernel times. Fixed on local branch `fix/perf-fanin-nsys`, with `PERF_FANIN_REVISION` to sweep a committed revision.
 - Fan-in sweep, RTX 5090, 5 s per configuration: call p50 of the merged tree is within 0.6 µs of `0da9653` in 20 of 23 configurations and at most 4.2 µs higher in three. One run each.
+- Merged `fix/perf-fanin-nsys` into `main` (`e362524`) and pushed it on the user's word.
+- User decisions (2026-12-08): the channel state manager checks channel update requests, the application owns the manager, and the manager is not part of the broker.
+- Local branch `refactor/manager-owns-updates`: `ChannelStateManager::handle_update()` takes requests (`src/channel_update.cpp`), `ControlServer` is ZMQ transport only, and the application hands one manager to the broker and the backend.
+- That branch on the RTX 5090: CTest 16/16 in the CPU, TSan and CUDA builds, GPU sequence passed. All 135 fingerprint cases and the relay hash `29fbe10544e31b0` equal `main`.
+- That branch on the Spark: 135 fingerprint cases equal `main`, relay stages pass. `cpu_parallel` fails in both builds for `main` and for the branch (#13).
 
 ### Pull-request integration — 2026-12-03
 
@@ -615,7 +622,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-Channel state manager: merged and pushed in `9875d94`. The sweep fix waits on local branch `fix/perf-fanin-nsys` for the user's word on merge and push. Open: whether the code should follow the paper's Fig. 3, where update validation sits inside the channel state manager and the manager belongs to the broker (in code the `ControlServer` is a separate class and each backend holds the manager).
+Channel state manager: merged and pushed in `9875d94`, the sweep fix in `e362524`. Local branch `refactor/manager-owns-updates` moves the request checks into the manager and gives the application the manager; it waits for the user's word on merge and push.
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 

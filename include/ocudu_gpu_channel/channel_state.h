@@ -2,8 +2,9 @@
 // Channel state manager.
 //
 // The channel state is the set of channel model values of every physical link
-// at a stated time. One object holds it for the whole processor, so both
-// backends read the same values and take the same decisions:
+// at a stated time. One object holds it. The application creates that object
+// and hands it to the broker, to the backend and to the control server, so the
+// request checks and these decisions have one home for both backends:
 //
 //   - which values each lane's model chain reads in this window,
 //   - whether a pending channel update takes effect in this window,
@@ -13,9 +14,11 @@
 // A backend keeps only what its own signal path needs: delay lines, phase and
 // noise counters, and on CUDA the device copies of those.
 //
-// A channel update enters through update_link() (runtime_control.h), on the
-// update thread. It changes a link's pending state and computes the power gain
-// of that state.
+// A channel update enters through handle_update(), on the update thread. The
+// manager checks the request, and for an accepted one update_link()
+// (runtime_control.h) changes the link's pending state and computes the power
+// gain of that state. The request format and the checks are in
+// channel_update.cpp.
 //
 // One window of one radio node goes through three calls, in this order and on
 // the node's producer thread, with the backend's processing call between the
@@ -42,16 +45,55 @@
 #include "ocudu_gpu_channel/physical_link.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace ocg {
 
+struct ChannelUpdateState;
 struct ModelConfig;
 struct SuperpositionInput;
+
+// How the manager handles channel update requests.
+struct ChannelUpdateOptions {
+  // Receives one line per applied update or rejection, in the broker's k=v
+  // format (event=control_update / event=control_error). When it is empty the
+  // manager writes the lines to std::cout. To log nothing, pass a function
+  // that does nothing.
+  std::function<void(std::string_view)> logger;
+
+  // The largest number of warmup windows a profile_swap may need. A request
+  // whose warmup span (ceil(dl_size_samples_hint / slot_count_hint)) is larger
+  // is rejected with the span in the message. 0 turns the check off.
+  int warmup_cap_slots = 3;
+
+  // Name of the backend that reads the channel state ("cuda" or "cpu"),
+  // reported in batch replies and in telemetry. Empty is reported as
+  // "unknown".
+  std::string backend_name;
+};
+
+// Counters of the requests handled so far.
+struct ChannelUpdateStats {
+  std::uint64_t msgs_received        = 0;
+  std::uint64_t updates_applied      = 0;
+  std::uint64_t updates_rejected     = 0;
+  // Updates that moved the time of effect of an earlier update that was
+  // still waiting on the same link.
+  std::uint64_t updates_retimed      = 0;
+  std::uint64_t batches_committed    = 0;
+  std::uint64_t batches_aborted      = 0;
+  // Sum over all links of profiles that were forced onto a link whose model
+  // chain cannot use them.
+  std::uint64_t force_inert_warnings = 0;
+};
 
 // The channel state of one lane: the values its model chain reads, and its
 // place in its physical link.
@@ -120,6 +162,27 @@ struct ChannelWindow {
 
 class ChannelStateManager {
 public:
+  ChannelStateManager();
+  ~ChannelStateManager();
+
+  // Sets how handle_update() logs, limits warmup and names the backend. Call
+  // it before the update thread starts.
+  void configure_updates(ChannelUpdateOptions options);
+  const std::string& backend_name() const;
+
+  // Handles one channel update request, a JSON object, and returns the JSON
+  // reply. A request that passes every check changes the pending state of its
+  // link, or joins the open batch it names. A request that fails a check
+  // changes nothing, and the reply says which check failed. The message types
+  // are "scalar" (the default), "profile_swap", "matrix_profile_swap",
+  // "correlation_swap", "batch_begin", "batch_commit" and "batch_abort".
+  //
+  // Call it from one thread at a time: the update thread, or a test. It reads
+  // the link table, so every link must exist before the first call that runs
+  // beside a node thread.
+  std::string handle_update(const std::string& request_body);
+  ChannelUpdateStats update_stats() const;
+
   void configure_pruning(std::optional<double> threshold_db, double hysteresis_db,
                          bool fold_to_awgn);
   bool pruning() const { return prune_threshold_db_.has_value(); }
@@ -171,7 +234,7 @@ public:
   // `count`: sizes warmup, publishes telemetry and advances the link's clock.
   void complete_window(ChannelWindow& window, std::size_t count) const;
 
-  // Link id to the control block of each physical link, for the control server.
+  // Link id to the control block of each physical link.
   std::unordered_map<std::string, BrokerLinkControl*> control_links();
 
 private:
@@ -182,6 +245,8 @@ private:
   std::unordered_map<std::string, PhysicalLinkRuntime> links_;
   std::unordered_map<std::string, LaneChannelState> lanes_;
   std::unordered_map<std::string, ChannelWindow> windows_;
+  // Options, counters and open batches of handle_update().
+  std::unique_ptr<ChannelUpdateState> updates_;
 };
 
 } // namespace ocg

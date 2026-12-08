@@ -16,6 +16,7 @@
 #include "ocudu_gpu_channel/interference_pruning.h"
 #include "ocudu_gpu_channel/processing.h"
 #include "ocudu_gpu_channel/runtime_control.h"
+#include "test_processors.h"
 
 #include <atomic>
 #include <cmath>
@@ -351,7 +352,7 @@ void test_static_1x1_pruning_and_negative_control()
   auto run_one = [&](ocg::Backend backend, std::optional<double> threshold_db,
                      WindowCounts& timings_out) {
     auto cfg = make_multicell_1x1(backend, kCount, threshold_db);
-    auto proc = ocg::create_channel_processor(cfg);
+    auto proc = ocgtest::create_processor(cfg);
     std::vector<ocg::SuperpositionInput> inputs = {
         {.link_key = "gnb0>ue0:serving",   .model = &cfg.models.at("serving"),   .samples = s0},
         {.link_key = "gnb1>ue0:strong_if", .model = &cfg.models.at("strong_if"), .samples = s1},
@@ -449,7 +450,7 @@ void test_mimo_2x2_pruning_parity()
   auto run_mimo = [&](ocg::Backend backend, std::optional<double> threshold_db,
                       WindowCounts& timings_out) {
     auto cfg = make_mimo_cfg(backend, threshold_db);
-    auto proc = ocg::create_channel_processor(cfg);
+    auto proc = ocgtest::create_processor(cfg);
     const auto resolved = ocg::resolve_topology(cfg);
     std::vector<ocg::SuperpositionInput> inputs;
     for (const auto& lane : resolved.lanes) {
@@ -522,8 +523,8 @@ void test_dynamic_hysteresis_and_reactivation()
 
   auto run_sequence = [&](ocg::Backend backend) {
     auto cfg = make_dyn_cfg(backend);
-    auto proc = ocg::create_channel_processor(cfg);
-    auto ctl_map = proc->collect_control_links();
+    auto proc = ocgtest::create_processor(cfg);
+    auto ctl_map = proc->channel_state().control_links();
     ocg::BrokerLinkControl* ctl = ctl_map.at("gnb1>ue0:dyn_if");
     std::vector<ocg::SuperpositionInput> inputs = {
         {.link_key = "gnb0>ue0:serving", .model = &cfg.models.at("serving"), .samples = s0},
@@ -646,7 +647,7 @@ void test_residual_awgn_folding()
     cfg.models.emplace("weak_if", make_tdl_pathloss_model("weak_if", kWeakPathLossDb, 0.0));
     cfg.models.emplace("rx_noise", make_rx_noise_model("rx_noise", kBaseNoise));
 
-    auto proc = ocg::create_channel_processor(cfg);
+    auto proc = ocgtest::create_processor(cfg);
     std::vector<std::vector<ocg::IqSample>> sigs(kWeakCells);
     std::vector<ocg::SuperpositionInput> inputs;
     for (int c = 0; c < kWeakCells; ++c) {
@@ -718,7 +719,7 @@ void test_window_reads_needed_lanes_only()
 
   auto run = [&](ocg::Backend backend, bool fold, Samples samples, std::size_t& needed_out) {
     auto cfg = make_multicell_1x1(backend, kCount, -60.0, 0.0, fold, fold ? 1.0e-6 : -1.0);
-    auto proc = ocg::create_channel_processor(cfg);
+    auto proc = ocgtest::create_processor(cfg);
     std::vector<ocg::SuperpositionInput> inputs = {
         {.link_key = "gnb0>ue0:serving",   .model = &cfg.models.at("serving"),   .samples = signals[0]},
         {.link_key = "gnb1>ue0:strong_if", .model = &cfg.models.at("strong_if"), .samples = signals[1]},
@@ -827,7 +828,7 @@ void test_update_keeps_fixed_matrix_tap_weights()
   // that value by a channel update.
   auto run = [&](ocg::Backend backend, double configured_db, std::optional<float> update_db) {
     const auto cfg = make_cfg(backend, configured_db);
-    auto proc = ocg::create_channel_processor(cfg);
+    auto proc = ocgtest::create_processor(cfg);
     const auto resolved = ocg::resolve_topology(cfg);
     std::vector<ocg::SuperpositionInput> inputs;
     std::string link_key;
@@ -842,7 +843,7 @@ void test_update_keeps_fixed_matrix_tap_weights()
     }
     require(inputs.size() == 4, "the fixed-matrix link has four lanes");
     if (update_db.has_value()) {
-      ocg::update_link(*proc->collect_control_links().at(link_key), 0,
+      ocg::update_link(*proc->channel_state().control_links().at(link_key), 0,
                        [&](ocg::LinkUpdate& update) { update.values.path_loss_db = *update_db; });
     }
     Result result;
@@ -931,8 +932,8 @@ void test_cfo_keeps_running_while_pruned()
   };
   auto run = [&](ocg::Backend backend, bool prune) {
     auto cfg = make_cfg(backend, prune);
-    auto proc = ocg::create_channel_processor(cfg);
-    ocg::BrokerLinkControl* ctl = proc->collect_control_links().at("gnb1>ue0:drifting");
+    auto proc = ocgtest::create_processor(cfg);
+    ocg::BrokerLinkControl* ctl = proc->channel_state().control_links().at("gnb1>ue0:drifting");
     std::vector<ocg::SuperpositionInput> inputs = {
         {.link_key = "gnb0>ue0:serving",  .model = &cfg.models.at("serving"),  .samples = s0},
         {.link_key = "gnb1>ue0:drifting", .model = &cfg.models.at("drifting"), .samples = s1},
@@ -1009,7 +1010,7 @@ void test_pruning_counts_are_per_node()
   };
   cfg.models.emplace("near", make_tdl_pathloss_model("near", 6.0));
   cfg.models.emplace("far", make_tdl_pathloss_model("far", 85.0));
-  auto proc = ocg::create_channel_processor(cfg);
+  auto proc = ocgtest::create_processor(cfg);
 
   const auto run_node = [&](const std::string& node, const char* second_model) {
     std::vector<ocg::SuperpositionInput> inputs = {
@@ -1030,7 +1031,7 @@ void test_pruning_counts_are_per_node()
   require(ue1.active_lanes == 2 && ue1.total_lanes == 2, "ue1 has 2 of 2 lanes active");
 
   // The link's telemetry says whether it is calculated, and its gain.
-  const auto controls = proc->collect_control_links();
+  const auto controls = proc->channel_state().control_links();
   const auto far = ocg::read_telemetry_snapshot(*controls.at("gnb1>ue0:far"));
   const auto near = ocg::read_telemetry_snapshot(*controls.at("gnb1>ue1:near"));
   require(!far.active && std::fabs(far.gain_db + 85.0) < 1e-3,

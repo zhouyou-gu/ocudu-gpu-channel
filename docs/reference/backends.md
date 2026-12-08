@@ -64,7 +64,7 @@ There are two backends behind a common `ChannelProcessor` interface (`include/oc
 
 - `process_window(dst_node, window, edges, rx_model, rate, out)` shapes every active edge of `dst_node` through that edge's own channel model, sums the edges per RX port, and applies the node's optional `rx_model` once to each sum. `window` comes from the channel state manager and says which edges are active.
 
-The channel state belongs to neither backend. The **channel state manager** (`include/ocudu_gpu_channel/channel_state.h`) holds every physical link's values, its pending channel update and the decision which links are active. One window of one node is four calls, in this order:
+The channel state belongs to neither backend. The **channel state manager** (`include/ocudu_gpu_channel/channel_state.h`) checks channel update requests and holds every physical link's values, its pending channel update and the decision which links are active. The application creates one manager and hands it to the broker, which creates the backend with it, and to the control server. A backend registers the topology's links in the manager when it is prepared. One window of one node is four calls, in this order:
 
 | Call | Made on | What it does |
 |----|----|----|

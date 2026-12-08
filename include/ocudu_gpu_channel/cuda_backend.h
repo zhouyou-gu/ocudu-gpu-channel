@@ -14,7 +14,9 @@ namespace ocg {
 // True if a usable CUDA device is present at runtime.
 bool cuda_runtime_probe();
 
-// Builds the GPU channel processor for the given topology.
-std::unique_ptr<ChannelProcessor> make_cuda_processor(const TopologyConfig& config);
+// Builds the GPU channel processor for the given topology. It reads its
+// channel state from `channel_state`, which must outlive it.
+std::unique_ptr<ChannelProcessor> make_cuda_processor(const TopologyConfig& config,
+                                                      ChannelStateManager& channel_state);
 
 } // namespace ocg

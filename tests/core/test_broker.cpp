@@ -14,8 +14,8 @@
 // test for the variable-size relay.
 
 #include "ocudu_gpu_channel/broker.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/config.h"
-#include "ocudu_gpu_channel/control_server.h"
 #include "ocudu_gpu_channel/iq.h"
 #include "ocudu_gpu_channel/pacing.h"
 #include "ocudu_gpu_channel/runtime_control.h"
@@ -191,7 +191,8 @@ void scenario_loopback(std::size_t cpu_threads = 1)
   peers.emplace_back(run_sink, context, config.devices[0].rx_endpoint, std::ref(stop), std::ref(gnb_received));
   peers.emplace_back(run_sink, context, config.devices[1].rx_endpoint, std::ref(stop), std::ref(ue_received));
 
-  ocg::Broker broker(config);
+  ocg::ChannelStateManager channel_state;
+  ocg::Broker broker(config, channel_state);
   // Capture the actual summary, including writes from broker workers.
   std::cout.flush();
   std::FILE* summary_file = std::tmpfile();
@@ -211,7 +212,7 @@ void scenario_loopback(std::size_t cpu_threads = 1)
   }
   std::fclose(summary_file);
   std::cout << summary;
-  const auto control_links = broker.collect_control_links();
+  const auto control_links = channel_state.control_links();
 
   stop.store(true);
   for (auto& peer : peers) {
@@ -596,7 +597,8 @@ std::vector<ocg::IqBuffer> run_parity_relay(const ocg::TopologyConfig& config)
     peers.emplace_back(run_recording_rx, context, config.devices[d].rx_endpoint, std::ref(radios[d]),
                        std::ref(stop), std::ref(records[d]));
   }
-  ocg::Broker broker(config);
+  ocg::ChannelStateManager channel_state;
+  ocg::Broker broker(config, channel_state);
   const auto stats = broker.run(std::chrono::milliseconds(800));
   stop.store(true);
   for (auto& peer : peers) {
@@ -738,7 +740,8 @@ void scenario_late_ready_input_is_counted()
     zmq_close(socket);
   });
   std::thread sink(run_sink, context, config.devices[0].rx_endpoint, std::ref(stop), std::ref(received));
-  ocg::Broker broker(config);
+  ocg::ChannelStateManager channel_state;
+  ocg::Broker broker(config, channel_state);
   const auto stats = broker.run(std::chrono::milliseconds(300));
   stop.store(true);
   source.join();
@@ -784,7 +787,8 @@ void scenario_multi_ue_lockstep()
   peers.emplace_back(run_lockstep_rx, context, config.devices[2].rx_endpoint, std::ref(ue1_radio), std::ref(stop),
                      std::ref(ue1_received));
 
-  ocg::Broker broker(config);
+  ocg::ChannelStateManager channel_state;
+  ocg::Broker broker(config, channel_state);
   const auto stats = broker.run(std::chrono::milliseconds(800));
 
   stop.store(true);
@@ -853,7 +857,8 @@ void scenario_multi_ue_lockstep_wedge_fails_fast()
   // The knob is read at run(); 300 ms keeps the test short while staying far
   // above the broker's 100 ms socket timeouts and the peers' sleeps.
   setenv("OCG_BROKER_WEDGE_TIMEOUT_MS", "300", 1);
-  ocg::Broker broker(config);
+  ocg::ChannelStateManager channel_state;
+  ocg::Broker broker(config, channel_state);
   const auto t0 = std::chrono::steady_clock::now();
   const auto stats = broker.run(std::chrono::milliseconds(8000));
   const auto elapsed = std::chrono::steady_clock::now() - t0;
@@ -899,6 +904,8 @@ struct LockstepRelay {
   std::vector<std::atomic<std::uint64_t>> received;
   std::vector<Levels> levels;
   std::vector<std::thread> peers;
+  // The manager outlives the broker: it is declared first.
+  ocg::ChannelStateManager channel_state;
   std::unique_ptr<ocg::Broker> broker;
   std::thread broker_thread;
   ocg::BrokerStats stats;
@@ -921,8 +928,8 @@ struct LockstepRelay {
   }
 
   // Creates the broker without running it, for a caller that needs the
-  // broker's control links before the run starts.
-  void make_broker() { broker = std::make_unique<ocg::Broker>(config); }
+  // topology's links in the channel state manager before the run starts.
+  void make_broker() { broker = std::make_unique<ocg::Broker>(config, channel_state); }
 
   void start_broker(std::chrono::milliseconds duration)
   {
@@ -1120,15 +1127,13 @@ void scenario_returning_link_comes_in_once()
     relay.start_radio(d);
   }
   relay.make_broker();
-  ocg::ControlServerConfig control_config;
-  control_config.logger = [](std::string_view) {};
-  ocg::ControlServer control(control_config, relay.broker->collect_control_links());
+  relay.channel_state.configure_updates({.logger = [](std::string_view) {}});
   relay.start_broker(std::chrono::milliseconds(1000));
   relay.wait_for_flow(10 * batch);
   sleep_ms(100);
   // The link from UE B to gNB A returns: its path loss drops to 0 dB.
   const auto reply =
-      control.handle_message(R"({"link_id":"ueB>gnbA:far","param":"path_loss_db","value":0})");
+      relay.channel_state.handle_update(R"({"link_id":"ueB>gnbA:far","param":"path_loss_db","value":0})");
   require(reply.find("\"ok\":true") != std::string::npos, "the channel update was rejected");
   const auto stats = relay.finish();
   const Levels& heard = relay.levels[kGnbA];

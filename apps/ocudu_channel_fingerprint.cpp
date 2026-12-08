@@ -16,12 +16,12 @@
 //     batch=<samples>   runtime.batch_samples
 //     hostmem=<mode>    runtime.cuda_host_memory
 //     updates=<file>    channel updates, one per line: "<window> <JSON request>".
-//                       Each request is handed to the control server before the
-//                       first call of that window. Lines starting with # are
+//                       Each request is handed to the channel state manager
+//                       before the first call of that window. Lines starting with # are
 //                       skipped.
 //     dump=<file>       also write the raw output samples
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/config.h"
-#include "ocudu_gpu_channel/control_server.h"
 #include "ocudu_gpu_channel/processing.h"
 
 #include <cmath>
@@ -143,13 +143,12 @@ int run(int argc, char** argv)
     }
   }
 
-  auto proc = create_channel_processor(cfg);
+  // The tool calls the manager's request entry directly, so the requests take
+  // the same checks as a request received over ZMQ.
+  ChannelStateManager channel_state;
+  channel_state.configure_updates({.logger = [](std::string_view) {}});
+  auto proc = create_channel_processor(cfg, channel_state);
   const ResolvedTopology res = resolve_topology(cfg);
-  // Never started: the tool calls handle_message() directly, so the requests
-  // take the same checks as a request received over ZMQ.
-  ControlServerConfig control_config;
-  control_config.logger = [](std::string_view) {};
-  ControlServer control(std::move(control_config), proc->collect_control_links());
 
   std::map<std::string, std::uint64_t> seed_of;
   for (const auto& d : cfg.devices) {
@@ -168,7 +167,7 @@ int run(int argc, char** argv)
   for (int window = 0; window != windows; ++window) {
     const auto due = updates.equal_range(window);
     for (auto it = due.first; it != due.second; ++it) {
-      const std::string reply = control.handle_message(it->second);
+      const std::string reply = channel_state.handle_update(it->second);
       if (reply.find("\"ok\":true") == std::string::npos) {
         std::fprintf(stderr, "update at window %d was rejected: %s\n", window, reply.c_str());
         return 6;

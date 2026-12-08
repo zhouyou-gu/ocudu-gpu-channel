@@ -7,15 +7,16 @@
 //   2. Output actually changes after each update — proving the snap
 //      mechanism in fact threaded the new value into the kernel.
 //
-// The test bypasses ControlServer and writes directly to BrokerLinkControl::
-// shadow so the test does not depend on the ZMQ wire layer; ControlServer
-// is already covered by tests/core/test_control_server.cpp.
+// The test bypasses the request checks and calls update_link() directly, so it
+// does not depend on the request format. The checks are covered by
+// tests/core/test_control_server.cpp.
 
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/cpu_backend.h"
 #include "ocudu_gpu_channel/processing.h"
-#include "ocudu_gpu_channel/control_server.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/runtime_control.h"
+#include "test_processors.h"
 
 #include <atomic>
 #include <set>
@@ -120,7 +121,7 @@ std::vector<ocg::IqSample> run_slot(ocg::ChannelProcessor& proc,
 ocg::BrokerLinkControl* lookup_ctl(ocg::ChannelProcessor& proc,
                                    const ocg::ModelConfig& model)
 {
-  auto map = proc.collect_control_links();
+  auto map = proc.channel_state().control_links();
   auto it = map.find(test_link_key(model));
   require(it != map.end() && it->second != nullptr, "link found in control map");
   return it->second;
@@ -148,7 +149,7 @@ void write_shadow_tap0_gain(ocg::ChannelProcessor& proc,
 }
 
 // Sends a 2-tap profile to the link through the update entry, which is what
-// ControlServer's handle_profile_swap does after it has checked the request.
+// the manager's handle_profile_swap does after it has checked the request.
 void write_shadow_profile_swap_2tap(
     ocg::ChannelProcessor& proc,
     const ocg::ModelConfig& model,
@@ -259,7 +260,7 @@ ocg::TopologyConfig make_2x2_topology(ocg::Backend backend)
 std::set<std::string> control_keys(ocg::ChannelProcessor& proc)
 {
   std::set<std::string> keys;
-  for (const auto& [key, ctl] : proc.collect_control_links()) {
+  for (const auto& [key, ctl] : proc.channel_state().control_links()) {
     require(ctl != nullptr, "a control entry must point at a control block");
     keys.insert(key);
   }
@@ -313,11 +314,11 @@ void fading_link_takes_a_profile_within_its_taps(ocg::Backend backend, const cha
   }
 
   auto two_cfg = make_fading_topology(backend, 2);
-  auto two = ocg::create_channel_processor(two_cfg);
+  auto two = ocgtest::create_processor(two_cfg);
   const ocg::ModelConfig& two_model = two_cfg.models.at("chain");
 
   auto three_cfg = make_fading_topology(backend, 3);
-  auto three = ocg::create_channel_processor(three_cfg);
+  auto three = ocgtest::create_processor(three_cfg);
   const ocg::ModelConfig& three_model = three_cfg.models.at("chain");
 
   bool rejected = false;
@@ -386,7 +387,7 @@ void receiver_model_reads_its_configured_values(ocg::Backend backend, const char
     return cfg;
   };
   const auto run = [&](const ocg::TopologyConfig& cfg, const ocg::ModelConfig* rx_model) {
-    auto proc = ocg::create_channel_processor(cfg);
+    auto proc = ocgtest::create_processor(cfg);
     const ocg::ModelConfig& model = cfg.models.at("chain");
     std::vector<ocg::IqSample> output(kCount);
     std::vector<ocg::SuperpositionInput> edges;
@@ -494,14 +495,14 @@ int main()
       return lanes;
     };
 
-    ocg::CpuChannelProcessor proc_tx0;
-    ocg::CpuChannelProcessor proc_tx1;
+    ocgtest::CpuProcessor proc_tx0;
+    ocgtest::CpuProcessor proc_tx1;
     proc_tx0.prepare(cfg);
     proc_tx1.prepare(cfg);
     const auto lanes_tx0 = lanes_for(0);
     const auto lanes_tx1 = lanes_for(1);
 
-    const auto run = [&](ocg::CpuChannelProcessor& proc,
+    const auto run = [&](ocgtest::CpuProcessor& proc,
                          const std::vector<ocg::SuperpositionInput>& lanes) {
       std::vector<ocg::IqBuffer> rows(2, ocg::IqBuffer(batch));
       std::span<ocg::IqSample> spans[2] = {rows[0], rows[1]};
@@ -521,7 +522,7 @@ int main()
     // Addressed by the physical link's own key -- the point of M4.2.
     const std::string link_id = ocg::link_key({.from = "gnb", .to = "ue", .model = model.id});
     for (auto* proc : {&proc_tx0, &proc_tx1}) {
-      auto map = proc->collect_control_links();
+      auto map = proc->channel_state().control_links();
       auto it = map.find(link_id);
       require(it != map.end() && it->second != nullptr, "M4.3: the link is addressable");
       ocg::BrokerLinkControl* ctl = it->second;
@@ -565,7 +566,7 @@ int main()
   // link is one endpoint now, and the address is the link's own key.
   {
     auto cfg_2x2 = make_2x2_topology(ocg::Backend::Cpu);
-    ocg::CpuChannelProcessor cpu_2x2;
+    ocgtest::CpuProcessor cpu_2x2;
     cpu_2x2.prepare(cfg_2x2);
     const auto keys = control_keys(cpu_2x2);
     require(keys.size() == 2, "a 2x2 link pair is TWO control endpoints, not eight");
@@ -579,7 +580,7 @@ int main()
     // Back-compat: at 1x1 the lane key and the link key are the same string, so
     // an existing deployment's link_id does not change at all.
     auto cfg_1x1 = make_topology(ocg::Backend::Cpu);
-    ocg::CpuChannelProcessor cpu_1x1;
+    ocgtest::CpuProcessor cpu_1x1;
     cpu_1x1.prepare(cfg_1x1);
     const auto keys_1x1 = control_keys(cpu_1x1);
     const std::string legacy =
@@ -593,7 +594,7 @@ int main()
       // receiver-model rows, CUDA did not -- so the same REQ succeeded on one
       // and was rejected as an unknown link_id on the other.
       auto cuda_cfg = make_2x2_topology(ocg::Backend::Cuda);
-      auto cuda_2x2 = ocg::create_channel_processor(cuda_cfg);
+      auto cuda_2x2 = ocgtest::create_processor(cuda_cfg);
       require(control_keys(*cuda_2x2) == keys,
               "both backends must expose the same control addresses");
     }
@@ -602,7 +603,7 @@ int main()
 
   // ── CPU backend: drive 3 slots with path_loss updates between them ─────
   auto cpu_cfg = make_topology(ocg::Backend::Cpu);
-  ocg::CpuChannelProcessor cpu;
+  ocgtest::CpuProcessor cpu;
   cpu.prepare(cpu_cfg);
   const ocg::ModelConfig& cpu_model = cpu_cfg.models["chain"];
 
@@ -630,7 +631,7 @@ int main()
   if (ocg::cuda_compiled()) {
     // ── CUDA backend: same script, expect bit-similar outputs ────────────
     auto cuda_cfg = make_topology(ocg::Backend::Cuda);
-    auto cuda = ocg::create_channel_processor(cuda_cfg);  // calls prepare()
+    auto cuda = ocgtest::create_processor(cuda_cfg);  // calls prepare()
     const ocg::ModelConfig& cuda_model = cuda_cfg.models["chain"];
 
     auto out0_cuda = run_slot(*cuda, cuda_model, input);
@@ -673,7 +674,7 @@ int main()
                        .taps_declared = true});
     tap_cfg.models.emplace(m.id, m);
 
-    ocg::CpuChannelProcessor tap_cpu;
+    ocgtest::CpuProcessor tap_cpu;
     tap_cpu.prepare(tap_cfg);
     const ocg::ModelConfig& tap_model = tap_cfg.models["tap-only"];
 
@@ -710,7 +711,7 @@ int main()
     }
 
     auto awgn_cfg = make_awgn_topology(ocg::Backend::Cpu);
-    ocg::CpuChannelProcessor awgn_cpu;
+    ocgtest::CpuProcessor awgn_cpu;
     awgn_cpu.prepare(awgn_cfg);
     const ocg::ModelConfig& awgn_model = awgn_cfg.models["awgn-chain"];
 
@@ -761,7 +762,7 @@ int main()
                        .taps_declared = true});
     prof_cfg.models.emplace(m.id, m);
 
-    ocg::CpuChannelProcessor proc_cpu;
+    ocgtest::CpuProcessor proc_cpu;
     proc_cpu.prepare(prof_cfg);
     const ocg::ModelConfig& prof_model = prof_cfg.models["pass"];
 
@@ -798,7 +799,7 @@ int main()
   // the deferred update (-20 dB → 10x amplitude).
   {
     auto tea_cfg = make_topology(ocg::Backend::Cpu);
-    ocg::CpuChannelProcessor tea_cpu;
+    ocgtest::CpuProcessor tea_cpu;
     tea_cpu.prepare(tea_cfg);
     const ocg::ModelConfig& tea_model = tea_cfg.models["chain"];
 
@@ -813,7 +814,7 @@ int main()
     require(near_float(warm[0].i, 1.0F), "v2.1: warm-up slot 0 sees default");
 
     // Send the deferred update with take_effect_at_slot=4, which is what
-    // ControlServer's handle_scalar_update does after it has checked the request.
+    // the manager's handle_scalar_update does after it has checked the request.
     ocg::update_link(*lookup_ctl(tea_cpu, tea_model), /*take_effect_at_slot=*/4,
                      [](ocg::LinkUpdate& update) { update.values.path_loss_db = -20.0F; });
 
@@ -837,7 +838,7 @@ int main()
   // event=control_warmup_begin/end. We capture stdout to count events.
   {
     auto warm_cfg = make_topology(ocg::Backend::Cpu);
-    ocg::CpuChannelProcessor warm_cpu;
+    ocgtest::CpuProcessor warm_cpu;
     warm_cpu.prepare(warm_cfg);
     const ocg::ModelConfig& warm_model = warm_cfg.models["chain"];
 
@@ -902,17 +903,13 @@ int main()
 
   // ── v2.2-W3: profile_swap REP carries warmup_until_slot ───────────────
   {
-    // ControlServer test seam (no ZMQ) — synthesised link + a profile_
+    // The manager's request entry (no ZMQ) — synthesised link + a profile_
     // swap REQ. Confirms the REP envelope grew the new field.
-    auto ctl = std::make_unique<ocg::BrokerLinkControl>();
-    ctl->chain_has_leading_tdl = true; // a tap profile needs a leading tdl step
-    ocg::ControlServer::LinkMap link_map = {{"foo", ctl.get()}};
-    ocg::ControlServerConfig cfg;
-    cfg.endpoint = "inproc://test-v22";
-    cfg.recv_timeout_ms = 100;
-    ocg::ControlServer server(std::move(cfg), std::move(link_map));
+    ocg::ChannelStateManager state;
+    // A tap profile needs a leading tdl step.
+    state.link("foo").control.chain_has_leading_tdl = true;
 
-    const std::string reply = server.handle_message(R"({
+    const std::string reply = state.handle_update(R"({
       "type":"profile_swap",
       "link_id":"foo",
       "taps":[{"delay_samples":0,"gain_db":0}]
@@ -950,7 +947,7 @@ int main()
     m.chain.push_back(pl);   // chain.front() is PathLoss → not eligible
     cfg.models.emplace(m.id, m);
 
-    ocg::CpuChannelProcessor proc;
+    ocgtest::CpuProcessor proc;
     proc.prepare(cfg);
     const ocg::ModelConfig& model = cfg.models["no-tdl"];
 
@@ -964,7 +961,7 @@ int main()
     std::streambuf* const old_buf = std::cout.rdbuf(captured.rdbuf());
 
     // Send a profile with force=true, which is what
-    // ControlServer::handle_profile_swap does after it has checked the request.
+    // the manager's handle_profile_swap does after it has checked the request.
     {
       auto* ctl = lookup_ctl(proc, model);
       ocg::ProfileShadow sp;

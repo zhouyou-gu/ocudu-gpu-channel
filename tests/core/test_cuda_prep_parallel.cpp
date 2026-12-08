@@ -4,6 +4,7 @@
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/prep_executor.h"
 #include "ocudu_gpu_channel/processing.h"
+#include "test_processors.h"
 
 #include <atomic>
 #include <barrier>
@@ -260,8 +261,8 @@ void verify_fanin_bit_exact(std::size_t n_ues,
 {
   const auto cfg1 = build_fanin_cfg(n_ues, batch, 1, leading_tdl, snr_awgn, explicit_awgn);
   const auto cfg8 = build_fanin_cfg(n_ues, batch, 8, leading_tdl, snr_awgn, explicit_awgn);
-  auto p1 = ocg::create_channel_processor(cfg1);
-  auto p8 = ocg::create_channel_processor(cfg8);
+  auto p1 = ocgtest::create_processor(cfg1);
+  auto p8 = ocgtest::create_processor(cfg8);
 
   std::vector<std::vector<ocg::IqSample>> txs;
   txs.reserve(n_ues);
@@ -335,8 +336,8 @@ void test_mimo_4x4_parallel_copy_and_out()
 
   const auto cfg1 = make_cfg(1);
   const auto cfg8 = make_cfg(8);
-  auto p1 = ocg::create_channel_processor(cfg1);
-  auto p8 = ocg::create_channel_processor(cfg8);
+  auto p1 = ocgtest::create_processor(cfg1);
+  auto p8 = ocgtest::create_processor(cfg8);
   const auto res1 = ocg::resolve_topology(cfg1);
   const auto res8 = ocg::resolve_topology(cfg8);
 
@@ -415,8 +416,8 @@ void test_concurrent_multi_rx_nodes()
 
   const auto cfg1 = make_cfg(1);
   const auto cfg8 = make_cfg(8);
-  auto p1 = ocg::create_channel_processor(cfg1);
-  auto p8 = ocg::create_channel_processor(cfg8);
+  auto p1 = ocgtest::create_processor(cfg1);
+  auto p8 = ocgtest::create_processor(cfg8);
 
   std::unordered_map<std::string, std::vector<ocg::IqSample>> txs;
   for (std::size_t i = 0; i < cfg1.devices.size(); ++i) {
