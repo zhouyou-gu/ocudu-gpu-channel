@@ -1,10 +1,13 @@
-// ControlServer test — two halves:
-//   C3a: handle_message() exercised directly (no ZMQ). Covers JSON parse,
-//        whitelist validation, range checks, shadow → seqno write-back.
+// Channel update requests — two halves:
+//   C3a: ChannelStateManager::handle_update() exercised directly (no ZMQ).
+//        Covers JSON parse, whitelist validation, range checks, shadow →
+//        seqno write-back.
 //   C3b: full loop exercised through a real ZMQ REQ client over inproc://
-//        or tcp://127.0.0.1 — verifies the REP socket binding, the
-//        background thread lifecycle, and the wire-format round-trip.
+//        or tcp://127.0.0.1 — verifies the ControlServer's REP socket
+//        binding, the background thread lifecycle, and the wire-format
+//        round-trip.
 
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/control_server.h"
 #include "ocudu_gpu_channel/runtime_control.h"
 
@@ -37,9 +40,9 @@ bool contains(const std::string& haystack, const std::string& needle)
 }
 
 // A link whose chain starts with a tdl step, so it accepts tap profiles.
-std::unique_ptr<ocg::BrokerLinkControl> make_control()
+ocg::BrokerLinkControl* make_control(ocg::ChannelStateManager& state, const std::string& link_id)
 {
-  auto control = std::make_unique<ocg::BrokerLinkControl>();
+  ocg::BrokerLinkControl* control = &state.link(link_id).control;
   control->chain_has_leading_tdl = true;
   return control;
 }
@@ -53,15 +56,11 @@ bool nearly(float a, float b, float tol = 1e-6F)
 
 int main()
 {
-  // Allocate two link controls — heap-allocated so the link_map can hold
-  // stable pointers across re-binds.
-  auto ctl_a = make_control();
-  auto ctl_b = make_control();
-
-  ocg::ControlServer::LinkMap link_map = {
-      {"ue0-gnb0", ctl_a.get()},
-      {"ue1-gnb0", ctl_b.get()},
-  };
+  // Two links in one channel state manager. The manager holds each link's
+  // control block at a stable address.
+  ocg::ChannelStateManager state;
+  ocg::BrokerLinkControl* const ctl_a = make_control(state, "ue0-gnb0");
+  ocg::BrokerLinkControl* const ctl_b = make_control(state, "ue1-gnb0");
 
   // Capture log lines so C4 assertions can grep them.
   std::vector<std::string> log_lines;
@@ -71,15 +70,11 @@ int main()
     log_lines.emplace_back(line);
   };
 
-  ocg::ControlServerConfig cfg;
-  cfg.endpoint = "inproc://test-c3a-not-bound";
-  cfg.recv_timeout_ms = 100;
-  cfg.logger = recording_logger;
-  ocg::ControlServer server(std::move(cfg), std::move(link_map));
+  state.configure_updates({.logger = recording_logger});
 
   // ── Case 1: well-formed REQ updates shadow + bumps seqno + returns seqno
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"path_loss_db","value":-12.5})");
     require(contains(reply, "\"ok\":true"), "expected ok:true for valid request");
     require(contains(reply, "\"seqno\":1"), "expected seqno to be 1 after first apply");
@@ -90,7 +85,7 @@ int main()
 
   // ── Case 2: subsequent valid REQ on same link advances seqno
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"cfo_hz","value":250.0})");
     require(contains(reply, "\"ok\":true"), "expected ok:true for second valid request");
     require(contains(reply, "\"seqno\":2"), "expected seqno to be 2");
@@ -100,7 +95,7 @@ int main()
 
   // ── Case 3: separate link, independent seqno counter
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue1-gnb0","param":"los_k_db","value":9.0})");
     require(contains(reply, "\"ok\":true"), "expected ok:true");
     require(contains(reply, "\"seqno\":1"), "ctl_b's seqno tracks independently");
@@ -109,7 +104,7 @@ int main()
 
   // ── Case 4: fractional tap0_delay accepted (v1-fin-C — used to be int-only)
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"tap0_delay_samples","value":3.5})");
     require(contains(reply, "\"ok\":true"), "fractional tap0_delay should be accepted");
     require(nearly(ctl_a->shadow.tap0_delay_samples, 3.5F),
@@ -118,7 +113,7 @@ int main()
 
   // ── Case 5: integer value still accepted (no regression)
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"tap0_delay_samples","value":7})");
     require(contains(reply, "\"ok\":true"), "integer value should still work");
     require(nearly(ctl_a->shadow.tap0_delay_samples, 7.0F),
@@ -127,7 +122,7 @@ int main()
 
   // ── Case 6: out-of-range → rejected with informative message
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"path_loss_db","value":9999.0})");
     require(contains(reply, "\"ok\":false"), "out-of-range should fail");
     require(contains(reply, "out of range"), "error should say out of range");
@@ -136,7 +131,7 @@ int main()
 
   // ── Case 7: unknown param → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"reverse_polarity","value":1.0})");
     require(contains(reply, "\"ok\":false"), "unknown param should fail");
     require(contains(reply, "unknown param"), "error should say unknown param");
@@ -144,7 +139,7 @@ int main()
 
   // ── Case 8: unknown link_id → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"nope","param":"path_loss_db","value":-5.0})");
     require(contains(reply, "\"ok\":false"), "unknown link should fail");
     require(contains(reply, "unknown link_id"), "error should say unknown link_id");
@@ -152,7 +147,7 @@ int main()
 
   // ── Case 9: missing field → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"path_loss_db"})");
     require(contains(reply, "\"ok\":false"), "missing field should fail");
     require(contains(reply, "missing required field"), "error should mention missing field");
@@ -160,14 +155,14 @@ int main()
 
   // ── Case 10: malformed JSON → rejected
   {
-    const std::string reply = server.handle_message("not json at all");
+    const std::string reply = state.handle_update("not json at all");
     require(contains(reply, "\"ok\":false"), "garbage input should fail");
     require(contains(reply, "malformed JSON"), "error should mention JSON parse");
   }
 
   // ── Case 11: type mismatch (value as string) → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"path_loss_db","value":"oops"})");
     require(contains(reply, "\"ok\":false"), "string value should be rejected");
     require(contains(reply, "type error"), "error should mention type");
@@ -175,7 +170,7 @@ int main()
 
   // ── Case 12: counters reflect all attempted REQs
   {
-    const auto s = server.stats();
+    const auto s = state.update_stats();
     require(s.msgs_received == 11, "msgs_received should equal total handled messages");
     require(s.updates_applied == 5, "5 successful updates: cases 1, 2, 3, 4, 5");
     require(s.updates_rejected == 6, "6 rejections: cases 6, 7, 8, 9, 10, 11");
@@ -208,7 +203,7 @@ int main()
 
   // Case 14: valid profile_swap (2 taps, no fading) → accepted, shadow populated
   {
-    const std::string reply = server.handle_message(R"({
+    const std::string reply = state.handle_update(R"({
       "type":"profile_swap",
       "link_id":"ue0-gnb0",
       "taps":[
@@ -229,7 +224,7 @@ int main()
 
   // Case 15: valid profile_swap with fading sub-config
   {
-    const std::string reply = server.handle_message(R"({
+    const std::string reply = state.handle_update(R"({
       "type":"profile_swap",
       "link_id":"ue1-gnb0",
       "taps":[{"delay_samples":0.0,"gain_db":0.0}],
@@ -249,14 +244,14 @@ int main()
       req += R"({"delay_samples":0,"gain_db":0})";
     }
     req += "]}";
-    const std::string reply = server.handle_message(req);
+    const std::string reply = state.handle_update(req);
     require(contains(reply, "\"ok\":false"), ">max-taps should be rejected");
     require(contains(reply, "exceeds kDeviceMaxTaps"), "error names the limit");
   }
 
   // Case 17: empty taps array → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"type":"profile_swap","link_id":"ue0-gnb0","taps":[]})");
     require(contains(reply, "\"ok\":false"), "empty taps should be rejected");
     require(contains(reply, "must not be empty"), "error names the constraint");
@@ -264,7 +259,7 @@ int main()
 
   // Case 18: profile_swap missing 'taps' → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"type":"profile_swap","link_id":"ue0-gnb0"})");
     require(contains(reply, "\"ok\":false"), "missing taps should be rejected");
     require(contains(reply, "missing or non-array"), "error names the issue");
@@ -272,7 +267,7 @@ int main()
 
   // Case 19: profile_swap with non-jakes spectrum → rejected
   {
-    const std::string reply = server.handle_message(R"({
+    const std::string reply = state.handle_update(R"({
       "type":"profile_swap","link_id":"ue0-gnb0",
       "taps":[{"delay_samples":0,"gain_db":0}],
       "fading":{"spectrum":"flat"}
@@ -283,7 +278,7 @@ int main()
 
   // Case 20: scalar update with explicit "type":"scalar" works (back-compat)
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"type":"scalar","link_id":"ue0-gnb0","param":"cfo_hz","value":-150.0})");
     require(contains(reply, "\"ok\":true"), "explicit type=scalar should work");
     require(nearly(ctl_a->shadow.cfo_hz, -150.0F), "shadow.cfo_hz should update");
@@ -291,7 +286,7 @@ int main()
 
   // Case 21: unknown type → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"type":"future","link_id":"ue0-gnb0"})");
     require(contains(reply, "\"ok\":false"), "unknown type should be rejected");
     require(contains(reply, "unknown message type"), "error names the dispatch failure");
@@ -301,7 +296,7 @@ int main()
 
   // Case 22: scalar update with explicit take_effect_at_slot — REP echoes
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"cfo_hz","value":-200.0,"take_effect_at_slot":42})");
     require(contains(reply, "\"ok\":true"), "scalar+take_effect should be accepted");
     require(contains(reply, "\"applied_at_slot\":42"),
@@ -313,7 +308,7 @@ int main()
   // Case 23: scalar update with no take_effect_at_slot. The link has opened
   // no window, so the update takes effect in window 0.
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue1-gnb0","param":"path_loss_db","value":3.0})");
     require(contains(reply, "\"ok\":true"), "scalar without take_effect should work");
     require(contains(reply, "\"applied_at_slot\":"),
@@ -322,7 +317,7 @@ int main()
 
   // Case 24: negative take_effect_at_slot → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"path_loss_db","value":0.0,"take_effect_at_slot":-1})");
     require(contains(reply, "\"ok\":false"), "negative take_effect should be rejected");
     require(contains(reply, "take_effect_at_slot must be >= 0"),
@@ -331,7 +326,7 @@ int main()
 
   // Case 25: counters after v2.1 cases
   {
-    const auto s = server.stats();
+    const auto s = state.update_stats();
     // 13 priors + 8 v2.0 (14-21) + 3 v2.1 (22-24) = 24
     require(s.msgs_received == 22, "msgs_received tracks all v2.1 cases");
     // Successes: 1,2,3,4,5 (=5) + 14,15,20 (=3) + 22,23 (=2) = 10
@@ -350,15 +345,15 @@ int main()
     const std::uint32_t a_seqno_before = ctl_a->seqno.load();
     const std::uint32_t b_seqno_before = ctl_b->seqno.load();
 
-    auto r1 = server.handle_message(R"({"type":"batch_begin","id":"exp-26"})");
+    auto r1 = state.handle_update(R"({"type":"batch_begin","id":"exp-26"})");
     require(contains(r1, "\"ok\":true"), "batch_begin should succeed");
     require(contains(r1, "\"batch_id\":\"exp-26\""), "REP echoes batch_id");
 
-    auto r2 = server.handle_message(
+    auto r2 = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"path_loss_db","value":-1.5,"batch_id":"exp-26"})");
     require(contains(r2, "\"staged\":true"), "staged scalar should ack staged:true");
 
-    auto r3 = server.handle_message(
+    auto r3 = state.handle_update(
         R"({"link_id":"ue1-gnb0","param":"cfo_hz","value":444.0,"batch_id":"exp-26"})");
     require(contains(r3, "\"staged\":true"), "second staged scalar should ack staged:true");
 
@@ -368,7 +363,7 @@ int main()
     require(ctl_b->seqno.load() == b_seqno_before,
             "staged op should not bump ctl_b seqno until commit");
 
-    auto r4 = server.handle_message(
+    auto r4 = state.handle_update(
         R"({"type":"batch_commit","id":"exp-26","take_effect_at_slot":777})");
     require(contains(r4, "\"ok\":true"), "batch_commit should succeed");
     require(contains(r4, "\"batch_id\":\"exp-26\""),
@@ -397,15 +392,15 @@ int main()
 
   // Case 27: batch_begin with id that's already open → rejected
   {
-    server.handle_message(R"({"type":"batch_begin","id":"dup-27"})");
-    const std::string reply = server.handle_message(R"({"type":"batch_begin","id":"dup-27"})");
+    state.handle_update(R"({"type":"batch_begin","id":"dup-27"})");
+    const std::string reply = state.handle_update(R"({"type":"batch_begin","id":"dup-27"})");
     require(contains(reply, "\"ok\":false"), "duplicate batch_begin rejected");
     require(contains(reply, "already open"), "error names the conflict");
   }
 
   // Case 28: stray scalar with unknown batch_id → rejected
   {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"cfo_hz","value":0.0,"batch_id":"ghost"})");
     require(contains(reply, "\"ok\":false"), "scalar with unknown batch should be rejected");
     require(contains(reply, "unknown batch_id"), "error names the missing batch");
@@ -415,10 +410,10 @@ int main()
   {
     const std::uint32_t a_seqno_before = ctl_a->seqno.load();
     const float path_loss_before = ctl_a->shadow.path_loss_db;
-    server.handle_message(R"({"type":"batch_begin","id":"abrt-29"})");
-    server.handle_message(
+    state.handle_update(R"({"type":"batch_begin","id":"abrt-29"})");
+    state.handle_update(
         R"({"link_id":"ue0-gnb0","param":"path_loss_db","value":42.0,"batch_id":"abrt-29"})");
-    const std::string reply = server.handle_message(R"({"type":"batch_abort","id":"abrt-29"})");
+    const std::string reply = state.handle_update(R"({"type":"batch_abort","id":"abrt-29"})");
     require(contains(reply, "\"ok\":true"), "batch_abort should succeed");
     require(contains(reply, "\"dropped_ops\":1"), "REP reports dropped count");
     require(ctl_a->seqno.load() == a_seqno_before,
@@ -429,15 +424,15 @@ int main()
 
   // Case 30: batch_commit / abort with unknown id → rejected
   {
-    const std::string c = server.handle_message(R"({"type":"batch_commit","id":"nope"})");
+    const std::string c = state.handle_update(R"({"type":"batch_commit","id":"nope"})");
     require(contains(c, "\"ok\":false"), "commit unknown id should be rejected");
-    const std::string a = server.handle_message(R"({"type":"batch_abort","id":"nope"})");
+    const std::string a = state.handle_update(R"({"type":"batch_abort","id":"nope"})");
     require(contains(a, "\"ok\":false"), "abort unknown id should be rejected");
   }
 
   // Case 31: stats reflect v2.3 batch activity
   {
-    const auto s = server.stats();
+    const auto s = state.update_stats();
     require(s.batches_committed == 1, "case 26 contributes one committed batch");
     require(s.batches_aborted == 1, "case 29 contributes one aborted batch");
   }
@@ -448,12 +443,12 @@ int main()
   // to clash. If this test ever flakes from port collisions, switch to
   // ipc://${TMPDIR}/<unique>.
   {
-    auto ctl_z = make_control();
-    ocg::ControlServer::LinkMap zmq_map = {{"ue9-gnb9", ctl_z.get()}};
+    ocg::ChannelStateManager zmq_state;
+    ocg::BrokerLinkControl* const ctl_z = make_control(zmq_state, "ue9-gnb9");
     ocg::ControlServerConfig zmq_cfg;
     zmq_cfg.endpoint = "tcp://127.0.0.1:5570";
     zmq_cfg.recv_timeout_ms = 50;
-    ocg::ControlServer zmq_server(std::move(zmq_cfg), std::move(zmq_map));
+    ocg::ControlServer zmq_server(std::move(zmq_cfg), zmq_state);
     zmq_server.start();
 
     // Construct a REQ client and send one update. Tiny retry/sleep because
@@ -502,43 +497,36 @@ int main()
   // Batch profile ACKs expose the same per-link warm-up hint as a direct
   // profile_swap so read-only observers can distinguish applied from usable.
   {
-    auto ctl = make_control();
+    ocg::ChannelStateManager s;
+    ocg::BrokerLinkControl* const ctl = make_control(s, "batch-warmup");
     ctl->next_slot.store(42); // the link has opened window 41
-    ocg::ControlServer::LinkMap m = {{"batch-warmup", ctl.get()}};
-    ocg::ControlServerConfig c;
-    c.endpoint = "inproc://test-batch-warmup-hint";
-    ocg::ControlServer s(std::move(c), std::move(m));
-    require(contains(s.handle_message(
+    require(contains(s.handle_update(
                          R"({"type":"batch_begin","id":"warmup-batch"})"),
                      "\"ok\":true"),
             "warmup batch should begin");
-    require(contains(s.handle_message(R"({
+    require(contains(s.handle_update(R"({
       "type":"profile_swap","link_id":"batch-warmup","batch_id":"warmup-batch",
       "taps":[{"delay_samples":0,"gain_db":0}]
     })"), "\"staged\":true"),
             "profile should stage inside warmup batch");
-    const std::string r = s.handle_message(
+    const std::string r = s.handle_update(
         R"({"type":"batch_commit","id":"warmup-batch"})");
     require(contains(r, "\"warmup_until_slot\":43"),
             "batch profile ACK reports its per-link warmup end slot");
   }
 
   {
-    auto ctl = make_control();
+    ocg::ChannelStateManager s;
+    ocg::BrokerLinkControl* const ctl = make_control(s, "big-warmup");
     // Mimic what the backend writes at prepare(): a link whose
     // ring is 4096 samples deep but whose slot count is 1024 →
     // warmup span = 4 slots.
     ctl->dl_size_samples_hint = 4096;
     ctl->slot_count_hint      = 1024;
 
-    ocg::ControlServer::LinkMap m = {{"big-warmup", ctl.get()}};
-    ocg::ControlServerConfig c;
-    c.endpoint           = "inproc://test-warmup-cap";
-    c.recv_timeout_ms    = 50;
-    c.warmup_cap_slots   = 3;   // cap < computed span of 4
-    ocg::ControlServer s(std::move(c), std::move(m));
+    s.configure_updates({.warmup_cap_slots = 3});   // cap < computed span of 4
 
-    const std::string r = s.handle_message(R"({
+    const std::string r = s.handle_update(R"({
       "type":"profile_swap","link_id":"big-warmup",
       "taps":[{"delay_samples":0,"gain_db":0}]
     })");
@@ -551,18 +539,14 @@ int main()
 
   // ── v2.2 follow-on: warmup span within cap → accepted ─────────────────
   {
-    auto ctl = make_control();
+    ocg::ChannelStateManager s;
+    ocg::BrokerLinkControl* const ctl = make_control(s, "prod-link");
     ctl->dl_size_samples_hint = 128;
     ctl->slot_count_hint      = 23040;   // production-typical → 1-slot warmup
 
-    ocg::ControlServer::LinkMap m = {{"prod-link", ctl.get()}};
-    ocg::ControlServerConfig c;
-    c.endpoint           = "inproc://test-warmup-cap-ok";
-    c.recv_timeout_ms    = 50;
-    c.warmup_cap_slots   = 3;
-    ocg::ControlServer s(std::move(c), std::move(m));
+    s.configure_updates({.warmup_cap_slots = 3});
 
-    const std::string r = s.handle_message(R"({
+    const std::string r = s.handle_update(R"({
       "type":"profile_swap","link_id":"prod-link",
       "taps":[{"delay_samples":0,"gain_db":0}]
     })");
@@ -575,8 +559,10 @@ int main()
   // backend snap path does), subscribe with a real ZMQ_SUB socket, and
   // assert the JSON frame contents + topic-prefix filtering.
   {
-    auto t_a = make_control();
-    auto t_b = make_control();
+    ocg::ChannelStateManager tstate;
+    ocg::BrokerLinkControl* const t_a = make_control(tstate, "link-A");
+    ocg::BrokerLinkControl* const t_b = make_control(tstate, "link-B");
+    tstate.configure_updates({.backend_name = "cuda"});
 
     // Pre-populate telemetry snapshots so the publisher has something
     // meaningful to emit. The publisher runs at telemetry_rate_hz so
@@ -631,17 +617,12 @@ int main()
       ocg::publish_telemetry_snapshot(*t_b, s);
     }
 
-    ocg::ControlServer::LinkMap tlink = {
-        {"link-A", t_a.get()},
-        {"link-B", t_b.get()},
-    };
     ocg::ControlServerConfig tcfg;
     tcfg.endpoint           = "tcp://127.0.0.1:5571";
     tcfg.telemetry_endpoint = "tcp://127.0.0.1:5572";
     tcfg.telemetry_rate_hz  = 50.0;           // 20 ms tick — plenty of frames in the window
     tcfg.recv_timeout_ms    = 50;
-    tcfg.backend_name       = "cuda";
-    ocg::ControlServer tserver(std::move(tcfg), std::move(tlink));
+    ocg::ControlServer tserver(std::move(tcfg), tstate);
     tserver.start();
 
     // SUB client filtering to "link-B" only.
@@ -756,7 +737,7 @@ int main()
   // refused by the whitelist rather than by a special case. Asserted here so
   // that adding a param called "nt" later has to confront this test.
   for (const char* param : {"nt", "nr", "sample_rate_hz", "rx_ports", "fixed_mimo"}) {
-    const std::string reply = server.handle_message(
+    const std::string reply = state.handle_update(
         std::string(R"({"link_id":"ue0-gnb0","param":")") + param + R"(","value":2})");
     require(contains(reply, "\"ok\":false"),
             "an immutable property must not be settable through the control plane");
@@ -768,18 +749,18 @@ int main()
   // path loss is a property of the link, not of a matrix entry.
   {
     ctl_b->fixed_mimo_declared = true;
-    const std::string tap_reply = server.handle_message(
+    const std::string tap_reply = state.handle_update(
         R"({"link_id":"ue1-gnb0","param":"tap0_gain_db","value":-3.0})");
     require(contains(tap_reply, "\"ok\":false"),
             "a tap-scope update on a fixed_mimo link must be refused");
     require(contains(tap_reply, "fixed_mimo"), "the refusal says why");
 
-    const std::string swap_reply = server.handle_message(
+    const std::string swap_reply = state.handle_update(
         R"({"type":"profile_swap","link_id":"ue1-gnb0","taps":[{"delay_samples":0.0,"gain_db":0.0}]})");
     require(contains(swap_reply, "\"ok\":false"),
             "a profile_swap on a fixed_mimo link must be refused");
 
-    const std::string scalar_reply = server.handle_message(
+    const std::string scalar_reply = state.handle_update(
         R"({"link_id":"ue1-gnb0","param":"path_loss_db","value":-6.0})");
     require(contains(scalar_reply, "\"ok\":true"),
             "a scalar param on a fixed_mimo link stays allowed");
@@ -793,16 +774,16 @@ int main()
     const auto before = ctl_b->seqno.load();
     const bool pending = ctl_b->matrix_profile_pending;
     ctl_b->taps_updatable = false;
-    const auto reply = server.handle_message(request);
+    const auto reply = state.handle_update(request);
     require(contains(reply, "host staging"), "unsupported route rejected explicitly");
     require(ctl_b->seqno.load() == before && ctl_b->matrix_profile_pending == pending,
             "route rejection must not alter control state");
-    server.handle_message(R"({"type":"batch_begin","batch_id":"unsupported"})");
-    require(contains(server.handle_message(request), "host staging"), "batch rejects unsupported route");
-    server.handle_message(R"({"type":"batch_abort","batch_id":"unsupported"})");
+    state.handle_update(R"({"type":"batch_begin","batch_id":"unsupported"})");
+    require(contains(state.handle_update(request), "host staging"), "batch rejects unsupported route");
+    state.handle_update(R"({"type":"batch_abort","batch_id":"unsupported"})");
     require(ctl_b->seqno.load() == before, "aborted batch cannot advance sequence");
     ctl_b->taps_updatable = true;
-    require(contains(server.handle_message(request), "\"ok\":true"), "control recovers after rejected batch");
+    require(contains(state.handle_update(request), "\"ok\":true"), "control recovers after rejected batch");
   }
 
   // Delay boundaries are the same for scalar and matrix profiles.
@@ -810,13 +791,13 @@ int main()
     ctl_b->nt_hint = ctl_b->nr_hint = 1;
     for (const std::string value : {"-1", "1023.01", "1e999"}) {
       const auto before = ctl_b->seqno.load();
-      const auto reply = server.handle_message(
+      const auto reply = state.handle_update(
           "{\"type\":\"matrix_profile_swap\",\"link_id\":\"ue1-gnb0\",\"nt\":1,\"nr\":1,"
           "\"lanes\":[{\"rx_port\":0,\"tx_port\":0,\"taps\":[{\"delay_samples\":" + value + "}]}]}");
       require(contains(reply, "\"ok\":false"), "invalid matrix delay rejected");
       require(ctl_b->seqno.load() == before, "invalid delay cannot advance sequence");
     }
-    const auto reply = server.handle_message(R"({"type":"matrix_profile_swap","link_id":"ue1-gnb0","nt":1,"nr":1,"force":true,
+    const auto reply = state.handle_update(R"({"type":"matrix_profile_swap","link_id":"ue1-gnb0","nt":1,"nr":1,"force":true,
       "lanes":[{"rx_port":0,"tx_port":0,"taps":[{"delay_samples":1023}]}]})");
     require(contains(reply, "\"ok\":true"), "maximum matrix delay accepted");
   }
@@ -826,7 +807,7 @@ int main()
   {
     ctl_a->nt_hint = 2;
     ctl_a->nr_hint = 1;
-    const std::string ok = server.handle_message(R"({
+    const std::string ok = state.handle_update(R"({
       "type":"matrix_profile_swap","link_id":"ue0-gnb0","nt":2,"nr":1,
       "lanes":[
         {"rx_port":0,"tx_port":1,"taps":[{"delay_samples":1.0,"gain_db":-6.0,"phase_rad":0.5}]},
@@ -843,19 +824,19 @@ int main()
                 ctl_a->shadow_matrix_profile.lanes[1].taps[0].phase_rad), 0.5F),
             "lane addressing is canonical rx * Nt + tx order");
 
-    const std::string missing = server.handle_message(R"({
+    const std::string missing = state.handle_update(R"({
       "type":"matrix_profile_swap","link_id":"ue0-gnb0","nt":2,"nr":1,
       "lanes":[{"rx_port":0,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":0}]}]
     })");
     require(contains(missing, "\"ok\":false"), "an incomplete matrix is rejected atomically");
-    const std::string resized = server.handle_message(R"({
+    const std::string resized = state.handle_update(R"({
       "type":"matrix_profile_swap","link_id":"ue0-gnb0","nt":1,"nr":1,
       "lanes":[{"rx_port":0,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":0}]}]
     })");
     require(contains(resized, "\"ok\":false"), "runtime array resizing is rejected");
 
     ctl_b->fixed_mimo_declared = true;
-    const std::string fixed = server.handle_message(R"({
+    const std::string fixed = state.handle_update(R"({
       "type":"matrix_profile_swap","link_id":"ue1-gnb0","nt":1,"nr":1,
       "lanes":[{"rx_port":0,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":0}]}]
     })");
@@ -867,7 +848,7 @@ int main()
   // A correlation_swap needs the link to have declared the block: enabling the
   // machinery on a topology that never asked for it would be the worse default.
   {
-    const std::string undeclared = server.handle_message(
+    const std::string undeclared = state.handle_update(
         R"({"type":"correlation_swap","link_id":"ue0-gnb0","kind":"kronecker","rx":[{"i":0,"j":1,"re":0.5,"im":0.0}]})");
     require(contains(undeclared, "\"ok\":false"),
             "a swap against a link that declared no correlation must be refused");
@@ -875,7 +856,7 @@ int main()
     ctl_a->correlation_declared = true;
     ctl_a->nt_hint = 2;
     ctl_a->nr_hint = 2;
-    const std::string ok = server.handle_message(
+    const std::string ok = state.handle_update(
         R"({"type":"correlation_swap","link_id":"ue0-gnb0","kind":"kronecker","rx":[{"i":0,"j":1,"re":0.5,"im":0.25}]})");
     require(contains(ok, "\"ok\":true"), "a well-formed correlation_swap is accepted");
     require(ctl_a->correlation_pending, "the swap is staged for the next slot boundary");
@@ -884,10 +865,10 @@ int main()
     // Out of range for the link's dimensions, and a magnitude no correlation
     // can have: both refused before anything is staged.
     ctl_a->correlation_pending = false;
-    const std::string bad_index = server.handle_message(
+    const std::string bad_index = state.handle_update(
         R"({"type":"correlation_swap","link_id":"ue0-gnb0","kind":"kronecker","rx":[{"i":0,"j":5,"re":0.5,"im":0.0}]})");
     require(contains(bad_index, "\"ok\":false"), "an index outside the link's ports is refused");
-    const std::string too_big = server.handle_message(
+    const std::string too_big = state.handle_update(
         R"({"type":"correlation_swap","link_id":"ue0-gnb0","kind":"kronecker","rx":[{"i":0,"j":1,"re":1.4,"im":0.0}]})");
     require(contains(too_big, "\"ok\":false"), "a magnitude above 1 is refused");
     require(!ctl_a->correlation_pending, "a refused swap stages nothing");

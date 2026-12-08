@@ -1,14 +1,14 @@
 // Channel updates: what one request changes, when it takes effect, and that a
 // node thread never sees half of it.
 //
-// Every case sends requests through ControlServer::handle_message(), the way a
-// client does, and reads what a node thread reads: the link state after
-// snap_physical_link(). No ZMQ socket is opened.
+// Every case sends requests through ChannelStateManager::handle_update(), the
+// way the update thread does, and reads what a node thread reads: the link
+// state after snap_physical_link(). No ZMQ socket is opened.
 //
 // The last case runs a control thread against a node thread. Run it under
 // ThreadSanitizer (scripts/remote/cpu-ctest.sh --tsan) to check the locking.
 
-#include "ocudu_gpu_channel/control_server.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/physical_link.h"
 
 #include <atomic>
@@ -35,27 +35,19 @@ bool contains(const std::string& haystack, const std::string& needle)
   return haystack.find(needle) != std::string::npos;
 }
 
-// A server over one link, with logging off.
+// A channel state manager with one link, with logging off.
 struct OneLink {
-  ocg::PhysicalLinkRuntime link;
-  ocg::ControlServer server;
+  ocg::ChannelStateManager state;
+  ocg::PhysicalLinkRuntime& link;
 
-  explicit OneLink(bool leading_tdl = true)
-      : server(config(), ocg::ControlServer::LinkMap{{"l", &link.control}})
+  explicit OneLink(bool leading_tdl = true) : link(state.link("l"))
   {
+    state.configure_updates({.logger = [](std::string_view) {}, .warmup_cap_slots = 0});
     link.control.chain_has_leading_tdl = leading_tdl;
   }
 
-  std::string send(const std::string& request) { return server.handle_message(request); }
+  std::string send(const std::string& request) { return state.handle_update(request); }
   ocg::LinkSnapOutcome window() { return ocg::snap_physical_link(link, "l"); }
-
-  static ocg::ControlServerConfig config()
-  {
-    ocg::ControlServerConfig c;
-    c.logger = [](std::string_view) {};
-    c.warmup_cap_slots = 0;
-    return c;
-  }
 };
 
 const char* kProfile = R"("taps":[{"delay_samples":0,"gain_db":-3}])";
@@ -204,7 +196,7 @@ void later_request_reports_that_it_moved_an_earlier_one()
   const auto second = f.send(R"({"link_id":"l","param":"cfo_hz","value":10})");
   check(contains(second, "\"retimed_pending\":true"),
         "a request that moves a waiting update must report it");
-  check(f.server.stats().updates_retimed == 1, "the server counts the moved update");
+  check(f.state.update_stats().updates_retimed == 1, "the manager counts the moved update");
   check(f.window().values_changed, "both updates take effect together in window 0");
   check(f.link.live.path_loss_db == 3.0F && f.link.live.cfo_hz == 10.0F,
         "both values are live after window 0");

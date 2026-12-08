@@ -48,22 +48,22 @@ struct WireCaptureConfig {
 
 class Broker {
 public:
-  explicit Broker(TopologyConfig config);
+  // `channel_state` is the channel state manager of this emulator. The
+  // application owns it, and it must outlive the broker. The broker creates
+  // the backend, which registers the topology's links in it, and calls it
+  // around each window: begin_window before alignment, fold after the read,
+  // complete_window after the backend's call.
+  Broker(TopologyConfig config, ChannelStateManager& channel_state);
 
   // Must be called before run(); ignored once the workers are up.
   void set_wire_capture(WireCaptureConfig capture);
 
   BrokerStats run(std::chrono::milliseconds duration);
 
-  // Phase 3 C3: expose per-link BrokerLinkControl pointers so the ControlServer
-  // can resolve link_ids in incoming REQs. Forwarded from the underlying
-  // ChannelProcessor. Map ownership is transferred to the caller; pointers
-  // remain valid for the life of this Broker.
-  std::unordered_map<std::string, BrokerLinkControl*> collect_control_links();
-
 private:
   TopologyConfig config_;
   WireCaptureConfig capture_;
+  ChannelStateManager& channel_state_;
   std::unique_ptr<ChannelProcessor> processor_;
 };
 

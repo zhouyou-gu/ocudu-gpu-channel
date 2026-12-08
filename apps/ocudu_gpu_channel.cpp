@@ -1,6 +1,7 @@
 #include "app_support.h"
 #include "ocudu_gpu_channel/backend.h"
 #include "ocudu_gpu_channel/broker.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/control_server.h"
 #include <chrono>
@@ -135,7 +136,11 @@ int main(int argc, char** argv)
       }
     }
 
-    ocg::Broker broker(std::move(config));
+    // The channel state manager is created first and destroyed last: the
+    // broker, the backend the broker creates, and the control server all work
+    // on it.
+    ocg::ChannelStateManager channel_state;
+    ocg::Broker broker(std::move(config), channel_state);
     if (!wire_capture_dir.empty() && wire_capture_samples > 0) {
       broker.set_wire_capture({wire_capture_dir, wire_capture_samples, wire_capture_skip});
     } else if (!wire_capture_dir.empty() || wire_capture_samples > 0) {
@@ -152,10 +157,9 @@ int main(int argc, char** argv)
       ccfg.endpoint = control_endpoint;
       ccfg.telemetry_endpoint = telemetry_endpoint;   // v3.0; empty = disabled
       ccfg.telemetry_rate_hz  = telemetry_rate_hz;
-      ccfg.warmup_cap_slots   = warmup_cap_slots;     // v2.2 follow-on
-      ccfg.backend_name       = backend_name;
-      control_server = std::make_unique<ocg::ControlServer>(
-          std::move(ccfg), broker.collect_control_links());
+      channel_state.configure_updates(
+          {.warmup_cap_slots = warmup_cap_slots, .backend_name = backend_name});
+      control_server = std::make_unique<ocg::ControlServer>(std::move(ccfg), channel_state);
       control_server->start();
       std::cout << "event=control_start endpoint=\"" << control_endpoint << "\"";
       if (!telemetry_endpoint.empty()) {
@@ -170,16 +174,17 @@ int main(int argc, char** argv)
               << " rx_starvations=" << stats.rx_starvations << " tx_queue_overflows=" << stats.tx_queue_overflows
               << " tx_sequence_gaps=" << stats.tx_sequence_gaps << " zmq_errors=" << stats.zmq_errors;
     if (control_server) {
+      const auto us = channel_state.update_stats();
       const auto cs = control_server->stats();
-      std::cout << " control_msgs_received=" << cs.msgs_received
-                << " control_updates_applied=" << cs.updates_applied
-                << " control_updates_rejected=" << cs.updates_rejected
-                << " control_updates_retimed="  << cs.updates_retimed
-                << " control_batches_committed=" << cs.batches_committed
-                << " control_batches_aborted="   << cs.batches_aborted
+      std::cout << " control_msgs_received=" << us.msgs_received
+                << " control_updates_applied=" << us.updates_applied
+                << " control_updates_rejected=" << us.updates_rejected
+                << " control_updates_retimed="  << us.updates_retimed
+                << " control_batches_committed=" << us.batches_committed
+                << " control_batches_aborted="   << us.batches_aborted
                 << " telemetry_frames="          << cs.telemetry_frames
                 << " telemetry_drops="           << cs.telemetry_drops
-                << " force_inert_warnings="      << cs.force_inert_warnings;
+                << " force_inert_warnings="      << us.force_inert_warnings;
     }
     std::cout << "\n" << std::flush;
     if (strict_realtime &&

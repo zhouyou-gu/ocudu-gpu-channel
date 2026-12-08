@@ -749,24 +749,19 @@ inline double load_us(const std::atomic<std::uint64_t>& slot)
 
 } // namespace
 
-Broker::Broker(TopologyConfig config) : config_(std::move(config))
+Broker::Broker(TopologyConfig config, ChannelStateManager& channel_state)
+    : config_(std::move(config)), channel_state_(channel_state)
 {
   auto errors = validate_config(config_);
   if (!errors.empty()) {
     throw std::runtime_error("invalid topology: " + errors.front());
   }
-  processor_ = create_channel_processor(config_);
+  processor_ = create_channel_processor(config_, channel_state_);
 }
 
 void Broker::set_wire_capture(WireCaptureConfig capture)
 {
   capture_ = std::move(capture);
-}
-
-std::unordered_map<std::string, BrokerLinkControl*>
-Broker::collect_control_links()
-{
-  return processor_ ? processor_->collect_control_links() : std::unordered_map<std::string, BrokerLinkControl*>{};
 }
 
 BrokerStats Broker::run(std::chrono::milliseconds duration)
@@ -954,7 +949,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
   // Resolve each destination node to the unique physical-link controls that
   // feed it. Multi-port lanes share one control block and therefore receive
   // one receiver-scoped timing update per completed superposition.
-  const auto control_links = collect_control_links();
+  const auto control_links = channel_state_.control_links();
   std::vector<std::vector<BrokerLinkControl*>> node_controls(nodes.size());
   for (const auto& link : links) {
     const auto ctl_it = control_links.find(link.physical_key);
@@ -1221,7 +1216,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       // The channel state of this node's links: which update is in effect and
       // which links are active. Decided per window, before the inputs are
       // aligned, because it needs no samples.
-      ChannelStateManager& channel_state = processor_->channel_state();
+      ChannelStateManager& channel_state = channel_state_;
 
       const std::uint64_t rate = std::max<std::uint64_t>(1, node.sample_rate_hz);
       bool epoch_set = false;
@@ -1786,7 +1781,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     }
     // Per-node pruning result of the node's last window. Printed only when
     // pruning is on, so a default run's output is unchanged.
-    if (processor_->channel_state().pruning()) {
+    if (channel_state_.pruning()) {
       for (std::size_t n = 0; n != nodes.size(); ++n) {
         const WorkerDiag& s = producer_diag[n];
         std::cout << "event=pruning t=" << elapsed_s << " node=" << nodes[n].id

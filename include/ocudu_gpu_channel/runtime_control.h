@@ -5,8 +5,9 @@
 //
 // Two threads meet in BrokerLinkControl:
 //
-//   - The update thread (the control server, or a test) changes the link's
-//     pending state. Every change goes through update_link().
+//   - The update thread (the channel state manager's handle_update(), or a
+//     test) changes the link's pending state. Every change goes through
+//     update_link().
 //   - The link's node thread takes the pending state at the start of a window,
 //     in snap_physical_link() (physical_link.h).
 //
@@ -256,7 +257,8 @@ struct BrokerLinkControl {
 
   // Count of profiles that took effect on a link whose chain has no leading
   // tdl step (accepted only with force). Such a profile is stored and changes
-  // no output. ControlServer::stats() sums the counters of all links.
+  // no output. ChannelStateManager::update_stats() sums the counters of all
+  // links.
   std::atomic<std::uint64_t> force_inert_warnings{0};
 
   // ---- Fixed when the link is prepared. The update thread checks requests
@@ -287,15 +289,16 @@ struct BrokerLinkControl {
   // it, even as `kind: iid`, is what allows a correlation update at runtime.
   bool                       correlation_declared = false;
   // Length of the leading tdl step's delay line in samples, and the sample
-  // count of one window. The control server sizes a profile's warmup from
-  // them. Both are 0 on a link without a leading tdl step.
+  // count of one window. The channel state manager sizes a profile's warmup
+  // from them when it checks a request. Both are 0 on a link without a leading
+  // tdl step.
   int dl_size_samples_hint = 0;
   int slot_count_hint      = 0;
 
   BrokerLinkControl() = default;
 
-  // Pinned for the life of the processor: the control server and the node
-  // thread both hold its address.
+  // Pinned for the life of the channel state manager: the update thread and
+  // the node thread both hold its address.
   BrokerLinkControl(const BrokerLinkControl&) = delete;
   BrokerLinkControl(BrokerLinkControl&&) = delete;
   BrokerLinkControl& operator=(const BrokerLinkControl&) = delete;

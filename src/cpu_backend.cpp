@@ -110,7 +110,7 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
 
     PhysicalLinkRuntime& link = *state.channel->link;
     // A tap profile can take effect only on a chain that starts with a tdl
-    // step. The control server checks a request against this.
+    // step. The channel state manager checks a request against this.
     link.control.chain_has_leading_tdl =
         !model.chain.empty() && model.chain.front().type == ModelStepType::Tdl;
     link.control.fading_taps_hint =
@@ -605,14 +605,6 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
       rx_link.clock.slot_start_samples += count;
     }
   }
-}
-
-std::unordered_map<std::string, BrokerLinkControl*>
-CpuChannelProcessor::collect_control_links()
-{
-  // Receiver-model rows are absent because they are not physical links: they
-  // are kept outside the channel state manager.
-  return channel_state_.control_links();
 }
 
 } // namespace ocg

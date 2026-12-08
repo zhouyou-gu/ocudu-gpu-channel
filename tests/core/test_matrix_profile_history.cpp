@@ -1,7 +1,8 @@
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/processing.h"
 #include "ocudu_gpu_channel/physical_link.h"
-#include "ocudu_gpu_channel/control_server.h"
+#include "ocudu_gpu_channel/channel_state.h"
+#include "test_processors.h"
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
 #include "ocudu_gpu_channel/cuda_backend.h"
 #endif
@@ -26,7 +27,7 @@ void require(bool ok, const char* message)
 struct Fixture {
   int nt, nr;
   ocg::TopologyConfig config;
-  std::unique_ptr<ocg::ChannelProcessor> processor;
+  ocgtest::Processor processor;
   ocg::BrokerLinkControl* control;
   ocg::MatrixProfileShadow matrix{};
   std::vector<ocg::IqBuffer> inputs;
@@ -77,7 +78,7 @@ struct Fixture {
       config.models.emplace(bypass.id, bypass);
       config.links.push_back({.from="tx", .to="rx", .model=bypass.id});
     }
-    processor = ocg::create_channel_processor(config);
+    processor = ocgtest::create_processor(config);
     for (const auto& lane : ocg::resolve_topology(config).lanes) {
       if (lane.dst_node != "rx") continue;
       lanes.push_back({.link_key = lane.key,
@@ -86,7 +87,7 @@ struct Fixture {
                        .rx_port = lane.rx_port,
                        .tx_port = lane.tx_port});
     }
-    control = processor->collect_control_links().at("tx>rx:dynamic");
+    control = processor->channel_state().control_links().at("tx>rx:dynamic");
     matrix.nt = nt;
     matrix.nr = nr;
     matrix.lane_count = nt * nr;
@@ -264,9 +265,9 @@ void check_echoes(int nt, int nr, ocg::Backend backend)
 void check_unrelated_updates(int nt, int nr, ocg::Backend backend)
 {
   Fixture f(nt, nr, backend, false, 5.0, true);
-  ocg::ControlServer server({}, f.processor->collect_control_links());
+  ocg::ChannelStateManager& state = f.processor->channel_state();
   const auto send = [&](const std::string& request) {
-    const auto reply = server.handle_message(request);
+    const auto reply = state.handle_update(request);
     require(reply.find("\"ok\":true") != std::string::npos, "history update must be accepted");
   };
   const std::string profile = R"({"type":"profile_swap","link_id":"tx>rx:dynamic",
@@ -417,20 +418,18 @@ int main()
       // tap update can take effect on this link. Each one must be refused when
       // it is sent. A value of the link that is not a tap stays updatable.
       {
-        ocg::ControlServerConfig quiet;
-        quiet.logger = [](std::string_view) {};
-        quiet.warmup_cap_slots = 0;
-        ocg::ControlServer server(quiet, ocg::ControlServer::LinkMap{{"l", mixed.control}});
+        ocg::ChannelStateManager& state = mixed.processor->channel_state();
+        state.configure_updates({.logger = [](std::string_view) {}, .warmup_cap_slots = 0});
         const auto refused = [&](const std::string& request) {
-          return server.handle_message(request).find("\"ok\":false") != std::string::npos;
+          return state.handle_update(request).find("\"ok\":false") != std::string::npos;
         };
-        require(refused(R"({"link_id":"l","param":"tap0_gain_db","value":-20})"),
+        require(refused(R"({"link_id":"tx>rx:dynamic","param":"tap0_gain_db","value":-20})"),
                 "a tap 0 update on a host-staged link must be refused");
-        require(refused(R"({"link_id":"l","param":"los_k_db","value":3})"),
+        require(refused(R"({"link_id":"tx>rx:dynamic","param":"los_k_db","value":3})"),
                 "a K-factor update on a host-staged link must be refused");
-        require(refused(R"({"type":"profile_swap","link_id":"l","taps":[{"delay_samples":2,"gain_db":-20}]})"),
+        require(refused(R"({"type":"profile_swap","link_id":"tx>rx:dynamic","taps":[{"delay_samples":2,"gain_db":-20}]})"),
                 "a tap profile on a host-staged link must be refused");
-        require(!refused(R"({"link_id":"l","param":"path_loss_db","value":3})"),
+        require(!refused(R"({"link_id":"tx>rx:dynamic","param":"path_loss_db","value":3})"),
                 "a link value that is not a tap stays updatable on host staging");
       }
       // The device holds each lane's taps. A correlation update changes no

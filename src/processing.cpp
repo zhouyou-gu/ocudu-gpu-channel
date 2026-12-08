@@ -161,7 +161,8 @@ std::vector<std::string> validate_cuda_support(const TopologyConfig& config)
   return errors;
 }
 
-std::unique_ptr<ChannelProcessor> create_channel_processor(const TopologyConfig& config)
+std::unique_ptr<ChannelProcessor> create_channel_processor(const TopologyConfig& config,
+                                                           ChannelStateManager& channel_state)
 {
   if (config.runtime.backend == Backend::Cpu) {
     auto cpu_errors = validate_cpu_support(config);
@@ -173,7 +174,7 @@ std::unique_ptr<ChannelProcessor> create_channel_processor(const TopologyConfig&
       }
       throw std::runtime_error(oss.str());
     }
-    auto processor = std::make_unique<CpuChannelProcessor>();
+    auto processor = std::make_unique<CpuChannelProcessor>(channel_state);
     processor->prepare(config);
     return processor;
   }
@@ -191,7 +192,7 @@ std::unique_ptr<ChannelProcessor> create_channel_processor(const TopologyConfig&
   }
 
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
-  auto processor = make_cuda_processor(config);
+  auto processor = make_cuda_processor(config, channel_state);
   processor->prepare(config);
   return processor;
 #else

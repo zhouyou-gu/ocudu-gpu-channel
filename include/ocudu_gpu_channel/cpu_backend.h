@@ -26,8 +26,13 @@
 
 namespace ocg {
 
-class CpuChannelProcessor final : public ChannelProcessor {
+class CpuChannelProcessor : public ChannelProcessor {
 public:
+  explicit CpuChannelProcessor(ChannelStateManager& channel_state)
+      : ChannelProcessor(channel_state)
+  {
+  }
+
   void prepare(const TopologyConfig& config) override;
 
   void process_window(const std::string& dst_key,
@@ -40,10 +45,6 @@ public:
   // The CPU backend measures none of the GPU phases: every field is zero.
   ProcessorTimings last_timings() const override { return {}; }
   const char* backend_name() const override { return "cpu"; }
-
-  std::unordered_map<std::string, BrokerLinkControl*> collect_control_links() override;
-
-  ChannelStateManager& channel_state() override { return channel_state_; }
 
 private:
   std::unique_ptr<SampleExecutor> sample_executor_;
@@ -136,7 +137,6 @@ private:
                            std::uint64_t sample_rate_hz,
                            double extra_awgn_noise_power = 0.0);
 
-  ChannelStateManager channel_state_;
   std::unordered_map<std::string, LinkState> states_;
   // Channel-like state of the receiver-model rows, keyed like `states_`.
   // Node-based storage, so a LinkState may hold a pointer into it.

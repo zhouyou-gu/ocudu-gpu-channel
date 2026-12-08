@@ -1,5 +1,6 @@
 #include "app_support.h"
 #include "ocudu_gpu_channel/backend.h"
+#include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/latency.h"
 #include "ocudu_gpu_channel/processing.h"
@@ -88,7 +89,8 @@ int main(int argc, char** argv)
 
   try {
     auto config = ocg::load_config_file(config_path);
-    auto processor = ocg::create_channel_processor(config);
+    ocg::ChannelStateManager channel_state;
+    auto processor = ocg::create_channel_processor(config, channel_state);
 
     // M3.7: drive per resolved RADIO NODE, which is what the broker does and
     // what the backends key their state by. Iterating config.devices predates
