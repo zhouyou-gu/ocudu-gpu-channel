@@ -4,7 +4,7 @@
 
 ## Repository State
 
-- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. All seven stages are committed; nothing is merged or pushed. With pruning off, the relay stream and processor output are bit-identical to `0da9653`, except after an update on a fixed-matrix link, which `6509d6d` corrects. A node still waits for every edge.
+- Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. All seven stages are merged into `main` and pushed (`9875d94`). With pruning off, the relay stream and processor output are bit-identical to `0da9653`, except after an update on a fixed-matrix link, which `6509d6d` corrects. A node still waits for every edge.
 
 - Pull requests #22 and #23 are merged into `main` (2026-12-03). Interference pruning and CUDA host-prep workers stay opt-in; default output is unchanged from `c3753c0`.
 
@@ -120,6 +120,9 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 - `7e6fe2e`: `take_effect_at_slot` must be a whole number from 0 to 2^53; `1e30` and `2.5` were accepted before. RTX 5090: CTest 16/16 in the CPU, TSan and CUDA builds, GPU sequence passed.
 - Stage 6: current-state pages follow the new order (backends, broker loop, control API, device pipeline, configuration, profiling, testing, glossary). Added a design page and a validation report; the docs site builds and `check_site.py` reports no error.
 - User decisions (2026-12-08): merge when the live run is not worse than the base, push `main`, post the #13 finding, and run the Spark check at every stage. Follow-ups: the `nsys` step and the paper.
+- Merged `feat/channel-state-manager` into `main` (`9875d94`) and pushed it. The Spark check on the merged tree repeats the stage 5 result; the #13 finding is posted as a comment on GitHub.
+- `perf-fanin-sweep.sh`: `nsys` stopped the 3 s bench after 2 s (status 143) and the reader failed on decimal kernel times. Fixed on local branch `fix/perf-fanin-nsys`, with `PERF_FANIN_REVISION` to sweep a committed revision.
+- Fan-in sweep, RTX 5090, 5 s per configuration: call p50 of the merged tree is within 0.6 µs of `0da9653` in 20 of 23 configurations and at most 4.2 µs higher in three. One run each.
 
 ### Pull-request integration — 2026-12-03
 
@@ -612,7 +615,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-Channel state manager: all stages of the approved plan are committed on local `feat/channel-state-manager`. Open for the user: merge and push, the plan's zero-starvation merge condition (base counts 13), posting the #13 finding, and the `nsys` failure of `perf-fanin-sweep.sh`. Evidence: `docs/reports/validation/channel-state-manager-20261208.md`. The paper repo's Section IV, Algorithm 1 and Fig. 3 still describe the old order.
+Channel state manager: merged and pushed in `9875d94`. The sweep fix waits on local branch `fix/perf-fanin-nsys` for the user's word on merge and push. Open: whether the code should follow the paper's Fig. 3, where update validation sits inside the channel state manager and the manager belongs to the broker (in code the `ControlServer` is a separate class and each backend holds the manager).
 
 Pull requests #22 and #23 are merged. Raise the review follow-ups under “Pull-request integration — 2026-12-03” with the contributor, and rerun live radio gates before relying on pruning or host-prep workers in live runs.
 
