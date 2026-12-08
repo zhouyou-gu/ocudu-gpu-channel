@@ -4,8 +4,15 @@
 # GPU µs, nvidia-smi snapshot during the run, GPU memory delta, PCIe state).
 # For each config: also runs a short nsys trace for kernel-level timing.
 # Output: one results directory on the remote containing JSON + raw CSVs.
+# The script exits 1 when a bench run, a trace or the reading of a trace
+# failed for any config.
 #
 # Usage: scripts/remote/perf-fanin-sweep.sh [duration_seconds]
+#
+# PERF_FANIN_REVISION=<git revision> sweeps that committed revision in place of
+# the working tree, for a comparison with an earlier state. Its source and its
+# build go to their own directories under the remote workspace
+# (revisions/<hash>/), so the working tree's build is left as it is.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,13 +26,31 @@ case "${REMOTE_PROJECT_ROOT}" in
   *) remote_dest="${REMOTE_PROJECT_ROOT}" ;;
 esac
 
-echo "== syncing working tree =="
-rsync -az --delete \
-  --exclude-from="${script_dir}/rsync-excludes.txt" \
-  -e "ssh -i ${REMOTE_SSH_KEY} -o BatchMode=yes -o ConnectTimeout=8" \
-  "${repo_root}/" "${REMOTE_USER}@${REMOTE_HOST}:${remote_dest}/"
+sweep_project_root="${REMOTE_PROJECT_ROOT}"
+sweep_builds_root="${REMOTE_BUILDS_ROOT}"
+if [[ -n "${PERF_FANIN_REVISION:-}" ]]; then
+  revision="$(git -C "${repo_root}" rev-parse --short=12 "${PERF_FANIN_REVISION}^{commit}")"
+  export_dir="$(mktemp -d)"
+  trap 'rm -rf "${export_dir}"' EXIT
+  git -C "${repo_root}" archive "${revision}" | tar -x -C "${export_dir}"
+  sweep_project_root="${REMOTE_WORKSPACE%/}/revisions/${revision}/src"
+  sweep_builds_root="${REMOTE_WORKSPACE%/}/revisions/${revision}/builds"
+  echo "== syncing revision ${revision} =="
+  remote_sh bash -s -- "${sweep_project_root}" <<'MKDIR'
+case "$1" in "~/"*) mkdir -p "${HOME}/${1#~/}" ;; *) mkdir -p "$1" ;; esac
+MKDIR
+  rsync -az --delete \
+    -e "ssh -i ${REMOTE_SSH_KEY} -o BatchMode=yes -o ConnectTimeout=8" \
+    "${export_dir}/" "${REMOTE_USER}@${REMOTE_HOST}:${sweep_project_root#\~/}/"
+else
+  echo "== syncing working tree =="
+  rsync -az --delete \
+    --exclude-from="${script_dir}/rsync-excludes.txt" \
+    -e "ssh -i ${REMOTE_SSH_KEY} -o BatchMode=yes -o ConnectTimeout=8" \
+    "${repo_root}/" "${REMOTE_USER}@${REMOTE_HOST}:${remote_dest}/"
+fi
 
-remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${REMOTE_PROJECT_ROOT}" "${REMOTE_BUILDS_ROOT}" "${REMOTE_RESULTS_ROOT}" "${duration_seconds}" <<'REMOTE'
+remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${sweep_project_root}" "${sweep_builds_root}" "${REMOTE_RESULTS_ROOT}" "${duration_seconds}" <<'REMOTE'
 set -uo pipefail
 
 workspace="$1"
@@ -48,21 +73,20 @@ builds_root="$(expand_remote_path "${builds_root}")"
 results_root="$(expand_remote_path "${results_root}")"
 cuda_build="${builds_root}/ocudu-gpu-channel/cuda-release"
 
-# Ensure bench is built
-if [[ ! -x "${cuda_build}/ocudu-gpu-channel-bench" ]]; then
-  echo "missing ${cuda_build}/ocudu-gpu-channel-bench; building..."
-  mkdir -p "${cuda_build}"
-  cmake -S "${project_root}" -B "${cuda_build}" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DOCUDU_GPU_CHANNEL_ENABLE_CUDA=ON \
-    -DCMAKE_CUDA_COMPILER="${workspace}/tools/cuda-12.8.1/bin/nvcc" \
-    -DOCUDU_GPU_CHANNEL_CUDA_ARCHITECTURES=120 >/dev/null
-  cmake --build "${cuda_build}" -j"$(nproc)" --target ocudu-gpu-channel-bench >/dev/null
-fi
-
 # shellcheck source=/dev/null
 source "${workspace}/tools/env.sh"
 export PATH="${workspace}/tools/cuda-12.8.1/bin:${PATH}"
+
+# Build the bench from the uploaded source on every run, so the sweep never
+# measures a binary of another revision.
+echo "== building the bench from ${project_root} =="
+mkdir -p "${cuda_build}"
+cmake -S "${project_root}" -B "${cuda_build}" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DOCUDU_GPU_CHANNEL_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_COMPILER="${workspace}/tools/cuda-12.8.1/bin/nvcc" \
+  -DOCUDU_GPU_CHANNEL_CUDA_ARCHITECTURES=120 >/dev/null || exit 1
+cmake --build "${cuda_build}" -j"$(nproc)" --target ocudu-gpu-channel-bench >/dev/null || exit 1
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out_dir="${results_root}/perf-fanin/${timestamp}"
@@ -112,6 +136,8 @@ CONFIGS=(
 sweep_json="${out_dir}/sweep.json"
 : > "${sweep_json}"
 
+failures=0
+
 # Idle baseline once
 idle_mem_used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)"
 echo "idle_gpu_mem_MiB=${idle_mem_used}" > "${out_dir}/idle-baseline.txt"
@@ -148,15 +174,20 @@ for cfg in "${CONFIGS[@]}"; do
   sleep 1.5  # warmup so PCIe link is at full speed
   nvidia-smi --query-gpu=memory.used,pcie.link.gen.current,pcie.link.width.current,utilization.gpu,utilization.memory,clocks.current.graphics,clocks.current.memory,power.draw \
     --format=csv,noheader,nounits > "${gpu_snap}"
-  wait "${bench_pid}" || echo "    bench FAILED for ${label}"
+  wait "${bench_pid}" || { echo "    bench FAILED for ${label}"; failures=$((failures + 1)); }
 
-  # Brief nsys trace: another short bench run so we capture kernel + memcpy stats
-  nsys profile --trace=cuda --duration=2 --stats=false \
+  # Brief nsys trace: another short bench run so we capture kernel + memcpy
+  # stats. The trace covers the whole run. nsys returns the bench's exit
+  # status, so the bench must end by itself: a trace shorter than the run
+  # stops the bench with SIGTERM and reads as a failure (status 143).
+  nsys profile --trace=cuda --stats=false \
     --output="${out_dir}/${label}-nsys" --force-overwrite=true \
-    "${cuda_build}/ocudu-gpu-channel-bench" --config "${yaml}" --duration 3s --scs-khz 30 \
-    > "${out_dir}/${label}.nsys.log" 2>&1 || echo "    nsys FAILED for ${label}"
+    "${cuda_build}/ocudu-gpu-channel-bench" --config "${yaml}" --duration 2s --scs-khz 30 \
+    > "${out_dir}/${label}.nsys.log" 2>&1 \
+    || { echo "    nsys FAILED for ${label}"; failures=$((failures + 1)); }
   nsys stats --report cuda_gpu_kern_sum --report cuda_gpu_mem_time_sum --report cuda_gpu_mem_size_sum \
-    "${out_dir}/${label}-nsys.nsys-rep" > "${out_dir}/${label}.nsys-stats.txt" 2>/dev/null || true
+    "${out_dir}/${label}-nsys.nsys-rep" > "${out_dir}/${label}.nsys-stats.txt" 2>"${out_dir}/${label}.nsys-stats.err" \
+    || { echo "    nsys stats FAILED for ${label}"; failures=$((failures + 1)); }
 
   # Aggregate one JSON line per config
   python3 - "${label}" "${mode}" "${M}" "${N}" "${csv}" "${gpu_snap}" "${out_dir}/${label}.nsys-stats.txt" "${idle_mem_used}" <<'PY' >> "${sweep_json}"
@@ -201,8 +232,8 @@ except Exception as e:
 # parse nsys stats: kernel + memcpy avg/median time
 try:
     text = open(nsys_stats).read()
-    m = re.search(r"superpose_kernel.*?\n", text)
     # cuda_gpu_kern_sum columns: Time(%) TotalTime Instances Avg Med Min Max StdDev Name
+    # Avg and Med carry a decimal part.
     krow = None
     for line in text.splitlines():
         if "superpose_kernel" in line:
@@ -211,9 +242,9 @@ try:
     if krow:
         rec["kernel_ns"] = {
             "instances": int(krow[2].replace(",","")),
-            "avg_ns": int(krow[3].replace(",","")),
-            "med_ns": int(krow[4].replace(",","")),
-            "max_ns": int(krow[6].replace(",","")),
+            "avg_ns": float(krow[3].replace(",","")),
+            "med_ns": float(krow[4].replace(",","")),
+            "max_ns": float(krow[6].replace(",","")),
         }
     # parse cuda_gpu_mem_time_sum: H2D / D2H total time
     h2d_total_ns, h2d_count = None, None
@@ -261,7 +292,10 @@ PY
   rm -f "${out_dir}/${label}-nsys.sqlite"   # keep .nsys-rep, drop the giant sqlite
 done
 
+unread="$(grep -c '"nsys_error"' "${sweep_json}" || true)"
 echo "== sweep done =="
 echo "out_dir=${out_dir}"
 echo "configs=$(wc -l < "${sweep_json}")"
+echo "failed_steps=${failures} traces_not_read=${unread}"
+[[ "${failures}" -eq 0 && "${unread}" -eq 0 ]]
 REMOTE

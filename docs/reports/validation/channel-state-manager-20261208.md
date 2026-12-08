@@ -81,7 +81,7 @@ The failure at `25f4a80` is the reason for the decision that a node waits for ev
 
 ## DGX Spark
 
-The same unit tests, fingerprints and relay stages ran on the DGX Spark in a throwaway container, for the base and for `4c51821`.
+The same unit tests, fingerprints and relay stages ran on the DGX Spark in a throwaway container, for the base and for `4c51821`. A second run on the merged tree `9875d94` gave the same results.
 
 | Check | Base | `4c51821` |
 |----|----|----|
@@ -92,10 +92,31 @@ The same unit tests, fingerprints and relay stages ran on the DGX Spark in a thr
 
 `cpu_parallel` compares the serial CPU output with the 24-worker output bit for bit. On this machine it fails in the base revision's CPU build with the message "parallel CPU must match serial IQ bit-for-bit across batches and updates", in the case with fading and a line-of-sight tap. Built with `-ffp-contract=off`, the test passes for the base and for the branch, with equal fingerprints. The failure therefore comes from the compiler joining a multiply and an add into one operation in one of the two code paths, which GCC does by default on this processor. It is present before this work and is tracked as [issue #13](../../issues/0013-spark-cpu-iq-equality.md); the branch does not correct it, and it now also shows in the branch's CUDA build.
 
+## Time of one call, base against merged tree
+
+`scripts/remote/perf-fanin-sweep.sh 5` ran for the merged tree and, with `PERF_FANIN_REVISION=0da9653`, for the base. Each revision was built in its own directory.
+
+Setting: Intel Core Ultra 9 285K, NVIDIA GeForce RTX 5090, CUDA backend, 23.04 MHz sample rate, 30 kHz subcarrier spacing, 5 s per configuration, no pacing. The generated one-to-N and M-to-N topologies use the one-tap model `cuda_mvp`; the two `tdl-a` rows use the 23-tap TDL-A profile with fading. The bench calls `process_superposition`, so the time of a call includes the four calls of the channel state manager design.
+
+| Configuration | Call p50, base (µs) | Call p50, merged (µs) | Call p99, base (µs) | Call p99, merged (µs) |
+|----|----|----|----|----|
+| `one-to-n_N1` | 50.6 | 50.5 | 52.1 | 52.3 |
+| `one-to-n_N16` | 52.9 | 57.1 | 244.7 | 249.3 |
+| `one-to-n_N64` | 53.3 | 53.6 | 851.4 | 849.9 |
+| `m-to-n_M4_N4` | 94.6 | 94.9 | 97.8 | 98.2 |
+| `m-to-n_M16_N16` | 232.9 | 235.5 | 256.0 | 259.0 |
+| `m-to-n_M16_N2` | 70.1 | 69.8 | 306.9 | 246.5 |
+| `tdl-a_E2` | 96.7 | 100.7 | 100.6 | 106.2 |
+| `tdl-a_E16` | 98.1 | 98.1 | 200.0 | 197.4 |
+
+Over all 23 configurations the p50 of the merged tree is within 0.6 µs of the base in 20, and higher by 2.6 µs (`m-to-n_M16_N16`), 4.0 µs (`tdl-a_E2`) and 4.2 µs (`one-to-n_N16`) in the other three. The mean time of `superpose_kernel` from the `nsys` trace differs by at most 2.1 %. With one run per configuration these differences are not separated from run-to-run variation.
+
+Before this work the sweep printed "nsys FAILED" for every configuration and wrote no kernel figures. Two defects caused it, both present since May 2026. The trace was limited to 2 s of a 3 s bench run, so `nsys` stopped the bench with SIGTERM and returned its status 143, although the trace was complete. The reader of the trace summary then converted the mean and median kernel times, which carry a decimal part, to integers and failed. The script now traces a 2 s run to its end, reads the decimal values, builds the bench from the uploaded source on every run, and exits with status 1 when any step fails.
+
 ## Limits of this evidence
 
 - The starvation count is not zero in any live run, including the base revision. The runs show that the branch does not make it worse; they do not show a relay free of starvation.
 - One 60 s run per configuration is not a measurement of rate or latency. No throughput or latency number is claimed.
-- `scripts/remote/perf-fanin-sweep.sh` ran its bench for 23 configurations, but its `nsys` tracing step failed on every one. The cause is not known, and no per-stage timing comparison with the base exists.
+- The fan-in sweep is one 5 s run per configuration and revision. It can show a large change in the time of a call, not a change of a few microseconds.
 - The live runs use the CUDA backend only.
 - Logs and fingerprint listings are kept in the ignored directory `validation/channel-state-manager-20261207/`.
