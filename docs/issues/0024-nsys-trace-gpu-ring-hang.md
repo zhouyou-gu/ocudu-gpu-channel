@@ -10,7 +10,7 @@ GitHub: [#24](https://github.com/zhouyou-gu/ocudu-gpu-channel/issues/24) · Stat
 
 ## Observed and expected behavior
 
-A 2 s bench run under `nsys profile --trace=cuda` sometimes never ends when the bench runs one thread per node with the GPU ring on (`OCG_BENCH_THREADS=1 OCG_BENCH_PACE=1 OCG_BENCH_GPU_RING=1`). All bench threads stay busy and the GPU is idle. In a sweep, the trace runs of `one-to-n_N16` and `m-to-n_M16_N2` hung until they were stopped by hand. The timed runs of the same topologies ended normally.
+A 2 s bench run under `nsys profile --trace=cuda` sometimes never ends when the bench runs one thread per node and its nodes read GPU rings (`OCG_BENCH_THREADS=1 OCG_BENCH_PACE=1`, and `OCG_BENCH_GPU_RING=1` at the revisions where GPU rings were an option). Since GPU rings became the only input of copied host memory, every threaded bench run with the CUDA backend on a discrete GPU is such a run. All bench threads stay busy and the GPU is idle. In a sweep, the trace runs of `one-to-n_N16` and `m-to-n_M16_N2` hung until they were stopped by hand. The timed runs of the same topologies ended normally.
 
 The traced run ends after its 2 s like the untraced run.
 

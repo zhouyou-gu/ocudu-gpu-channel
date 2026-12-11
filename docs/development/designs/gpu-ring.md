@@ -1,23 +1,24 @@
 # GPU ring per TX port
 
-Status: implemented behind `runtime.cuda_gpu_ring`, off by default. The measurements are in the [performance report](../../reports/performance/2026-12-11-gpu-ring/README.md).
+Status: implemented. With copied host memory it is the only input of the nodes on the device kernel path; it has no switch. It was first added behind `runtime.cuda_gpu_ring`, measured against the copy inside the call ([performance report](../../reports/performance/2026-12-11-gpu-ring/README.md)), and then made the single path. The key and the copy inside the call are removed.
 
 ## Problem
 
-With copied host memory, the input samples of a window reach the GPU inside the receiving node's call. The call packs one window per source into pinned memory and copies it to the GPU on the node's CUDA stream.
+Before GPU rings, with copied host memory, the input samples of a window reached the GPU inside the receiving node's call. The call packed one window per source into pinned memory and copied it to the GPU on the node's CUDA stream.
 
-- A TX port that feeds several receiving nodes is packed and copied once per node and window, although every node reads the same samples of that port.
-- The packing and the copy are part of the time of the call, which must fit within the window. At high fan-in they are most of it ([CUDA host preparation](../../reports/performance/2026-11-24-cuda-prep-threads/README.md), [measured boundaries](../../reports/performance/measured-boundaries.md)).
+- A TX port that fed several receiving nodes was packed and copied once per node and window, although every node reads the same samples of that port.
+- The packing and the copy were part of the time of the call, which must fit within the window. At high fan-in they were most of it ([CUDA host preparation](../../reports/performance/2026-11-24-cuda-prep-threads/README.md), [measured boundaries](../../reports/performance/measured-boundaries.md)).
 
-Nothing is copied between receiving nodes. Each node copies its own window from the TX ring.
+Nothing was copied between receiving nodes. Each node copied its own window from the TX ring.
 
 ## Design
 
-A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. There is one per TX port that an edge reads. The unit that moves to the GPU is the port's IQ stream, not a node's window.
+A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. There is one per TX port that a node reading GPU rings has an edge from. The unit that moves to the GPU is the port's IQ stream, not a node's window.
 
 | Part | Thread | What it does |
 |---|---|---|
 | TX ring with wrap extension (`IqRing`) | puller | Storage past the end of the ring repeats the ring's first samples. A window that wraps is then one block of storage. The extension is as long as the longest window. |
+| `reads_gpu_ring(node)` | broker start | True for a node on the device kernel path under copied host memory. The broker gives a GPU ring to every TX port that such a node has an edge from. |
 | `register_gpu_ring(storage)` | broker start | Pins the TX ring's storage, allocates GPU memory of the same size and creates one CUDA stream for the copies. |
 | `copy_to_gpu_ring(samples)` | puller | Copies one block of the TX ring's storage to the same position of the GPU ring and waits for the copy. |
 | `gpu_sequence` of a port | puller writes, producers read | The sequence number up to which the port's samples are in the GPU ring. A producer takes it as the end of the samples it may use. |
@@ -38,22 +39,30 @@ A node's window starts at the node's own cursor into each source ring and has th
 
 ### What stays on the CPU
 
-The TX ring stays the reference copy. Noise folding, the per-source power for `snr_db` noise and wire capture read it. Delay lines stay per edge on the GPU, so the output is bit-identical to the default path.
+The TX ring stays the reference copy. Noise folding, the per-source power for `snr_db` noise and wire capture read it. Delay lines stay per edge on the GPU, so the output is bit-identical to the copy inside the call that GPU rings replaced, and to mapped host memory.
+
+### Nodes without GPU ring input
+
+- With mapped host memory (`cuda_host_memory: zero_copy`, or `auto` on an integrated GPU) the kernels read the TX ring in place. No node reads a GPU ring, and the backend refuses to register one.
+- A node on host staging shapes its input on the CPU and reads the TX ring. A TX port that feeds only such nodes has no GPU ring. A TX port that feeds both kinds of node has one, and every node that reads the port takes `gpu_sequence` as the end of its samples.
+- The CPU backend has no GPU memory and no GPU ring.
+
+### Callers without a broker
+
+A node that reads GPU rings refuses a window whose input samples lie in no GPU ring. A caller that drives a processor directly therefore registers its input buffers and copies them before each window. The tests use `ocgtest::run_window`; the bench and the fingerprint tool keep one buffer per TX port, as the broker keeps one TX ring.
 
 ## Limits
 
 - Pruning does not save the copy of a pruned source. The puller copies before any node decides which edges are active.
-- The option is refused with mapped host memory (`cuda_host_memory: zero_copy`, or `auto` on an integrated GPU). There the kernels already read the TX ring in place.
-- The option is refused when any node uses host staging. That node shapes its input on the CPU and reads nothing from a GPU ring.
-- The option is refused with the CPU backend, which has no GPU memory.
-- A node takes at most 128 sources from GPU rings, the size of the source pointer table.
-- Every puller now calls CUDA, one copy and one wait per message. The report gives the measured time of that copy and its effect on the time of a call.
-- The option is for a discrete GPU. On the DGX Spark, forcing copied host memory to use it made the calls slower than the default mapped host memory.
-- A run of the threaded bench with the option on can hang under `nsys profile --trace=cuda`, inside the trace library. The report gives the counts and the stacks.
+- A node on the device kernel path takes at most 128 source ports under copied host memory, the size of the source pointer table. A larger node is refused at start. Before GPU rings such a node was served by the copy inside the call.
+- `OCG_BROKER_FEWER_COPIES=0` is refused when the broker has a GPU ring. That knob copies windows out of the TX rings.
+- Every puller of a port with a GPU ring calls CUDA, one copy and one wait per message. The report gives the measured time of that copy and its effect on the time of a call.
+- On the DGX Spark, copied host memory with GPU rings is slower than the default mapped host memory.
+- A run of the threaded bench with GPU rings can hang under `nsys profile --trace=cuda`, inside the trace library ([issue 24](../../issues/0024-nsys-trace-gpu-ring-hang.md)).
 
 ## Checks
 
 - `tests/core/test_ring.cpp`: random pushes, views and discards on rings with a wrap extension, against a second buffer that is updated only through `stored()`.
-- `tests/core/test_broker.cpp`, `gpu_ring_relay_bit_identical` (CUDA build): the relayed stream with the option on equals the stream with it off, over windows that wrap in the TX rings. The same scenario checks the three refusals at the backend.
-- `tests/core/test_config.cpp`: the option is a configuration error with the CPU backend.
-- `scripts/remote/fingerprint.sh` with `FINGERPRINT_GPU_RING=1`: every CUDA fingerprint case with its input read from GPU rings.
+- `tests/core/test_broker.cpp`, `gpu_ring_relay_bit_identical` (CUDA build): the relayed stream with copied host memory and GPU rings equals the stream with mapped host memory, over windows that wrap in the TX rings, for a topology with every node on the device kernel path and for one with a node on host staging. The same scenario checks which nodes read GPU rings, that a window with input outside every GPU ring is refused, and that `OCG_BROKER_FEWER_COPIES=0` is refused.
+- `scripts/remote/fingerprint.sh`: on a discrete GPU every CUDA case reads its input from GPU rings. `FINGERPRINT_HOST_MEMORY=zero_copy` adds the same cases with mapped host memory, and on an integrated GPU `FINGERPRINT_HOST_MEMORY=copy` adds them with GPU rings.
+- `scripts/remote/gpu-test-sequence.sh` with `GPU_SEQUENCE_GPU_RING=1`: every relay stage but the AWGN stage must set GPU rings up and copy messages to them.

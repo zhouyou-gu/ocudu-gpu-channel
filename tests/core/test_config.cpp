@@ -1768,38 +1768,6 @@ models:
   }
   require(rejected, "runtime.cuda_stream_priority rejects an unknown level");
 
-  // runtime.cuda_gpu_ring: off unless set.
-  require(!rx_ring_default.runtime.cuda_gpu_ring, "runtime.cuda_gpu_ring is off when omitted");
-  // This topology runs the CPU backend, so `true` parses and is then refused
-  // by name.
-  write_rx_ring_config("  cuda_gpu_ring: true");
-  std::string ring_refusal;
-  try {
-    (void)ocg::load_config_file(rx_ring_path);
-  } catch (const std::exception& e) {
-    ring_refusal = e.what();
-  }
-  require(ring_refusal.find("runtime.cuda_gpu_ring requires runtime.backend: cuda") != std::string::npos,
-          "runtime.cuda_gpu_ring: true is refused with the CPU backend");
-  write_rx_ring_config("  cuda_gpu_ring: false");
-  require(!ocg::load_config_file(rx_ring_path).runtime.cuda_gpu_ring, "runtime.cuda_gpu_ring parses false");
-  // The GPU ring exists only on the CUDA backend: the same configuration
-  // validates with backend cuda and is rejected with backend cpu.
-  {
-    auto ring_config = rx_ring_default;
-    ring_config.runtime.cuda_gpu_ring = true;
-    const auto has_ring_error = [](const ocg::TopologyConfig& c) {
-      const auto errors = ocg::validate_config(c);
-      return std::any_of(errors.begin(), errors.end(), [](const auto& error) {
-        return error.find("runtime.cuda_gpu_ring requires runtime.backend: cuda") != std::string::npos;
-      });
-    };
-    ring_config.runtime.backend = ocg::Backend::Cuda;
-    require(!has_ring_error(ring_config), "runtime.cuda_gpu_ring is accepted with the CUDA backend");
-    ring_config.runtime.backend = ocg::Backend::Cpu;
-    require(has_ring_error(ring_config), "runtime.cuda_gpu_ring is rejected with the CPU backend");
-  }
-
   write_rx_ring_config("  rx_ring_batches: 1");
   rejected = false;
   try {

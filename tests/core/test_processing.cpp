@@ -71,7 +71,7 @@ void shape_link(ocg::ChannelProcessor& proc,
   ocg::SuperpositionInput edge{.link_key = link_key,
                                .model = &model,
                                .samples = std::span<const ocg::IqSample>(input.data(), input.size())};
-  proc.process_superposition(dst_id, {edge}, nullptr, sample_rate_hz,
+  ocgtest::run_window(proc, dst_id, {edge}, nullptr, sample_rate_hz,
                               std::span<ocg::IqSample>(output.data(), output.size()));
 }
 
@@ -298,7 +298,7 @@ int main()
         {.link_key = "gnb0>ue0:edge_a", .model = &edge_a, .samples = in_a},
         {.link_key = "gnb1>ue0:edge_b", .model = &edge_b, .samples = in_b}};
     ocg::IqBuffer superposed(8);
-    sp_processor->process_superposition("ue0", edges, nullptr, 23040000, superposed);
+    ocgtest::run_window(*sp_processor, "ue0", edges, nullptr, 23040000, superposed);
     require_near_buffer(reference, superposed, "CUDA superposition should equal the CPU edge sum");
 
     // Integer/fractional delay: a chain-leading sample delay runs on the CUDA
@@ -377,7 +377,7 @@ int main()
         {.link_key = "gnb0>ue0:delayed_edge", .model = &delayed_edge, .samples = in_a},
         {.link_key = "gnb1>ue0:edge_a", .model = &edge_a, .samples = in_b}};
     ocg::IqBuffer spd_superposed(8);
-    spd_processor->process_superposition("ue0", spd_edges, nullptr, 23040000, spd_superposed);
+    ocgtest::run_window(*spd_processor, "ue0", spd_edges, nullptr, 23040000, spd_superposed);
     require_near_buffer(spd_reference_sum, spd_superposed, "CUDA superposition with a delayed edge should match CPU");
   }
 #endif
@@ -993,9 +993,9 @@ int main()
         ocg::IqBuffer cpu0(batch), cpu1(batch), gpu0(batch), gpu1(batch);
         std::span<ocg::IqSample> cpu_rows[2] = {cpu0, cpu1};
         std::span<ocg::IqSample> gpu_rows[2] = {gpu0, gpu1};
-        cpu.process_superposition("ue", lanes, nullptr, rate,
+        ocgtest::run_window(cpu, "ue", lanes, nullptr, rate,
                                   std::span<std::span<ocg::IqSample>>(cpu_rows));
-        cuda->process_superposition("ue", lanes, nullptr, rate,
+        ocgtest::run_window(*cuda, "ue", lanes, nullptr, rate,
                                     std::span<std::span<ocg::IqSample>>(gpu_rows));
         require_near_buffer(cpu0, gpu0, "M3.4: CUDA row 0 of a correlated 2x2 must match CPU");
         require_near_buffer(cpu1, gpu1, "M3.4: CUDA row 1 of a correlated 2x2 must match CPU");
@@ -1091,9 +1091,9 @@ int main()
         ocg::IqBuffer cpu0(batch), cpu1(batch), gpu0(batch), gpu1(batch);
         std::span<ocg::IqSample> cpu_rows[2] = {cpu0, cpu1};
         std::span<ocg::IqSample> gpu_rows[2] = {gpu0, gpu1};
-        cpu.process_superposition("ue", lanes, nullptr, rate,
+        ocgtest::run_window(cpu, "ue", lanes, nullptr, rate,
                                   std::span<std::span<ocg::IqSample>>(cpu_rows));
-        cuda->process_superposition("ue", lanes, nullptr, rate,
+        ocgtest::run_window(*cuda, "ue", lanes, nullptr, rate,
                                     std::span<std::span<ocg::IqSample>>(gpu_rows));
         require_near_buffer(cpu0, gpu0,
                             "M2.4: CUDA row 0 of a faded 2x2 must match CPU");
@@ -1210,7 +1210,7 @@ int main()
           {.link_key = "gnb0>ue0:desired",   .model = &desired,   .samples = src_iq},
           {.link_key = "gnb0>ue0:crosstalk", .model = &crosstalk, .samples = src_iq}};
       ocg::IqBuffer cuda_out(8);
-      cuda_proc->process_superposition("ue0", edges, nullptr, 23040000, cuda_out);
+      ocgtest::run_window(*cuda_proc, "ue0", edges, nullptr, 23040000, cuda_out);
 
       require(cuda_proc->last_timings().used_device_channel,
               "D4: same-source 2-edge topology must engage the device-channel kernel");
@@ -1285,7 +1285,7 @@ int main()
                                .samples = src[static_cast<std::size_t>(source_of[k])]});
             }
             ocg::IqBuffer out(batch);
-            cuda->process_superposition(dst, edges, rx, 23040000, out);
+            ocgtest::run_window(*cuda, dst, edges, rx, 23040000, out);
             const auto t = cuda->last_timings();
             require(t.zero_copy == (mode != 0), "zero-copy parity: timings must report the resolved mode");
             require(t.used_device_channel == expect_device_channel,
@@ -1413,7 +1413,7 @@ int main()
                 {.link_key = ocg::link_key(device_cfg.links[0]), .model = &faded, .samples = src},
                 {.link_key = ocg::link_key(device_cfg.links[1]), .model = &weak, .samples = src}};
             ocg::IqBuffer out(batch);
-            cuda->process_superposition("ue0", edges, &rx_noise, 23040000, out);
+            ocgtest::run_window(*cuda, "ue0", edges, &rx_noise, 23040000, out);
             outs[static_cast<std::size_t>(mode)].push_back(std::move(out));
           }
         }
@@ -1516,7 +1516,7 @@ int main()
 
     ocgtest::CpuProcessor cpu;
     cpu.prepare(cfg);
-    cpu.process_superposition("ue", lanes, nullptr, 23040000,
+    ocgtest::run_window(cpu, "ue", lanes, nullptr, 23040000,
                               std::span<std::span<ocg::IqSample>>(rows));
 
     for (std::size_t k = 0; k != 8; ++k) {
@@ -1533,7 +1533,7 @@ int main()
       auto cuda_proc = ocgtest::create_processor(cuda_cfg);
       ocg::IqBuffer c0(8), c1(8);
       std::span<ocg::IqSample> crows[2] = {c0, c1};
-      cuda_proc->process_superposition("ue", lanes, nullptr, 23040000,
+      ocgtest::run_window(*cuda_proc, "ue", lanes, nullptr, 23040000,
                                        std::span<std::span<ocg::IqSample>>(crows));
       require_near_buffer(row0, c0, "M1.6: CUDA row 0 matches CPU at 1e-3");
       require_near_buffer(row1, c1, "M1.6: CUDA row 1 matches CPU at 1e-3");
@@ -1559,7 +1559,7 @@ int main()
         unsetenv("OCG_ZC_MULTIROW_DIRECT");
         ocg::IqBuffer r0(8), r1(8);
         std::span<ocg::IqSample> mrows[2] = {r0, r1};
-        proc->process_superposition("ue", ramp_lanes, nullptr, 23040000,
+        ocgtest::run_window(*proc, "ue", ramp_lanes, nullptr, 23040000,
                                     std::span<std::span<ocg::IqSample>>(mrows));
         by_mode.push_back({r0, r1});
       }
@@ -1631,7 +1631,7 @@ int main()
     ocgtest::CpuProcessor cpu;
     cpu.prepare(cfg);
     ocg::IqBuffer output(8);
-    cpu.process_superposition("ue", lanes, nullptr, 23040000, output);
+    ocgtest::run_window(cpu, "ue", lanes, nullptr, 23040000, output);
     require(std::abs(output[0].i - 1.0F) < 1e-6F &&
             std::abs(output[0].q - 1.0F) < 1e-6F,
             "startup 2x1 profile passes both lanes");
@@ -1655,7 +1655,7 @@ int main()
     ocg::update_link(control, 0,
                      [&](ocg::LinkUpdate& update) { update.set_matrix_profile(matrix); });
 
-    cpu.process_superposition("ue", lanes, nullptr, 23040000, output);
+    ocgtest::run_window(cpu, "ue", lanes, nullptr, 23040000, output);
     require(std::abs(output[0].i) < 2e-5F &&
             std::abs(output[0].q - 1.0F) < 1e-6F,
             "one matrix snap applies distinct lane profiles in the same slot");
@@ -1753,7 +1753,7 @@ int main()
     }
     ocgtest::CpuProcessor cpu;
     cpu.prepare(cfg);
-    cpu.process_superposition("ue", lanes, nullptr, 23040000,
+    ocgtest::run_window(cpu, "ue", lanes, nullptr, 23040000,
                               std::span<std::span<ocg::IqSample>>(rows));
   };
 
@@ -1896,8 +1896,8 @@ int main()
       cpu.prepare(cfg);
       // Two slots, so the CFO phase accumulator and the delay line both carry
       // across -- a state-keying difference would only show from slot 2.
-      cpu.process_superposition(dst, lanes, nullptr, 23040000, out);
-      cpu.process_superposition(dst, lanes, nullptr, 23040000, out);
+      ocgtest::run_window(cpu, dst, lanes, nullptr, 23040000, out);
+      ocgtest::run_window(cpu, dst, lanes, nullptr, 23040000, out);
       return out;
     };
 
@@ -2168,7 +2168,7 @@ int main()
     }
     ocg::IqBuffer work(max_lag + batch);
     for (std::size_t s = 0; s != n_slots; ++s) {
-      proc.process_superposition("ue", lanes, nullptr, sample_rate_hz,
+      ocgtest::run_window(proc, "ue", lanes, nullptr, sample_rate_hz,
                                  std::span<std::span<ocg::IqSample>>(rows));
       for (int r = 0; r != n_rx; ++r) {
         const std::size_t tail_len = tails[r].size();
@@ -2341,7 +2341,7 @@ int main()
         std::span<ocg::IqSample> rows[2] = {
             std::span<ocg::IqSample>(rows_out[0].data() + offset, chunk),
             std::span<ocg::IqSample>(rows_out[1].data() + offset, chunk)};
-        proc.process_superposition("ue", lanes, nullptr, sample_rate_hz,
+        ocgtest::run_window(proc, "ue", lanes, nullptr, sample_rate_hz,
                                    std::span<std::span<ocg::IqSample>>(rows));
       }
     };
@@ -2458,9 +2458,9 @@ int main()
     for (std::size_t s = 0; s != n_slots; ++s) {
       std::span<ocg::IqSample> a[2] = {rows_a[0], rows_a[1]};
       std::span<ocg::IqSample> b[2] = {rows_b[0], rows_b[1]};
-      proc_tx0.process_superposition("ue", lanes_tx0, nullptr, sample_rate_hz,
+      ocgtest::run_window(proc_tx0, "ue", lanes_tx0, nullptr, sample_rate_hz,
                                      std::span<std::span<ocg::IqSample>>(a));
-      proc_tx1.process_superposition("ue", lanes_tx1, nullptr, sample_rate_hz,
+      ocgtest::run_window(proc_tx1, "ue", lanes_tx1, nullptr, sample_rate_hz,
                                      std::span<std::span<ocg::IqSample>>(b));
       for (std::size_t n = 0; n != batch; ++n) {
         const ocg::IqSample g[n_lanes] = {rows_a[0][n], rows_a[1][n],
@@ -2601,9 +2601,9 @@ int main()
       for (std::size_t s = 0; s != n_slots; ++s) {
         std::span<ocg::IqSample> a[2] = {rows_a[0], rows_a[1]};
         std::span<ocg::IqSample> b[2] = {rows_b[0], rows_b[1]};
-        proc_tx0.process_superposition("ue", lanes_tx0, nullptr, sample_rate_hz,
+        ocgtest::run_window(proc_tx0, "ue", lanes_tx0, nullptr, sample_rate_hz,
                                        std::span<std::span<ocg::IqSample>>(a));
-        proc_tx1.process_superposition("ue", lanes_tx1, nullptr, sample_rate_hz,
+        ocgtest::run_window(proc_tx1, "ue", lanes_tx1, nullptr, sample_rate_hz,
                                        std::span<std::span<ocg::IqSample>>(b));
         for (std::size_t n = 0; n != batch; ++n) {
           const ocg::IqSample g[n_lanes] = {rows_a[0][n], rows_a[1][n],
@@ -2780,9 +2780,9 @@ int main()
       for (std::size_t s = 0; s != slots; ++s) {
         std::span<ocg::IqSample> a[2] = {rows_a[0], rows_a[1]};
         std::span<ocg::IqSample> b[2] = {rows_b[0], rows_b[1]};
-        proc_tx0.process_superposition("ue", lanes_tx0, nullptr, sample_rate_hz,
+        ocgtest::run_window(proc_tx0, "ue", lanes_tx0, nullptr, sample_rate_hz,
                                        std::span<std::span<ocg::IqSample>>(a));
-        proc_tx1.process_superposition("ue", lanes_tx1, nullptr, sample_rate_hz,
+        ocgtest::run_window(proc_tx1, "ue", lanes_tx1, nullptr, sample_rate_hz,
                                        std::span<std::span<ocg::IqSample>>(b));
         for (std::size_t n = 0; n != batch; ++n) {
           const ocg::IqSample g0 = rows_a[0][n];
@@ -2916,7 +2916,7 @@ int main()
     proc.prepare(cfg);
     ocg::IqBuffer row0(batch), row1(batch);
     std::span<ocg::IqSample> rows[2] = {row0, row1};
-    proc.process_superposition("ue", lanes, nullptr, sample_rate_hz,
+    ocgtest::run_window(proc, "ue", lanes, nullptr, sample_rate_hz,
                                std::span<std::span<ocg::IqSample>>(rows));
 
     double sum_re = 0.0;

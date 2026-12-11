@@ -360,7 +360,7 @@ void test_static_1x1_pruning_and_negative_control()
         {.link_key = "gnb3>ue0:far_if",    .model = &cfg.models.at("far_if"),    .samples = s3},
     };
     std::vector<ocg::IqSample> out(kCount);
-    proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
+    ocgtest::run_window(*proc, "ue0", inputs, nullptr, 23040000ULL,
                                 std::span<ocg::IqSample>(out.data(), out.size()));
     timings_out = window_counts(*proc, "ue0");
     return out;
@@ -467,7 +467,7 @@ void test_mimo_2x2_pruning_parity()
     }
     std::vector<ocg::IqSample> row0(kCount), row1(kCount);
     std::span<ocg::IqSample> rows[2] = {row0, row1};
-    proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
+    ocgtest::run_window(*proc, "ue0", inputs, nullptr, 23040000ULL,
                                 std::span<std::span<ocg::IqSample>>(rows));
     timings_out = window_counts(*proc, "ue0");
     return std::make_pair(row0, row1);
@@ -536,7 +536,7 @@ void test_dynamic_hysteresis_and_reactivation()
     };
     auto step = [&]() {
       std::vector<ocg::IqSample> out(kCount);
-      proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
+      ocgtest::run_window(*proc, "ue0", inputs, nullptr, 23040000ULL,
                                   std::span<ocg::IqSample>(out.data(), out.size()));
       return std::make_pair(out, window_counts(*proc, "ue0"));
     };
@@ -659,7 +659,7 @@ void test_residual_awgn_folding()
                         .samples = sigs[c]});
     }
     std::vector<ocg::IqSample> out(kCount);
-    proc->process_superposition("ue0", inputs, &cfg.models.at("rx_noise"), 23040000ULL,
+    ocgtest::run_window(*proc, "ue0", inputs, &cfg.models.at("rx_noise"), 23040000ULL,
                                 std::span<ocg::IqSample>(out.data(), out.size()));
     timings_out = window_counts(*proc, "ue0");
     return avg_power(out);
@@ -746,6 +746,7 @@ void test_window_reads_needed_lanes_only()
       inputs[0].samples = {};
     }
     state.fold(window, inputs);
+    const ocgtest::WindowGpuRings gpu_rings(*proc, "ue0", inputs);
     proc->process_window("ue0", window, inputs, rx_model, 23040000ULL,
                          std::span<std::span<ocg::IqSample>>(&row, 1));
     state.complete_window(window, kCount);
@@ -850,7 +851,7 @@ void test_update_keeps_fixed_matrix_tap_weights()
     result.row0.resize(kCount);
     result.row1.resize(kCount);
     std::span<ocg::IqSample> rows[2] = {result.row0, result.row1};
-    proc->process_superposition("ue", inputs, nullptr, 23040000ULL,
+    ocgtest::run_window(*proc, "ue", inputs, nullptr, 23040000ULL,
                                 std::span<std::span<ocg::IqSample>>(rows));
     result.gain_db = proc->channel_state().link(link_key).gain_db;
     return result;
@@ -946,7 +947,7 @@ void test_cfo_keeps_running_while_pruned()
                          [&](ocg::LinkUpdate& update) { update.values.path_loss_db = loss_db; });
       }
       std::vector<ocg::IqSample> out(kCount);
-      proc->process_superposition("ue0", inputs, nullptr, 23040000ULL,
+      ocgtest::run_window(*proc, "ue0", inputs, nullptr, 23040000ULL,
                                   std::span<ocg::IqSample>(out.data(), out.size()));
       if (window == 3) {
         result.active_while_away = window_counts(*proc, "ue0").active_lanes;
@@ -1019,7 +1020,7 @@ void test_pruning_counts_are_per_node()
          .model = &cfg.models.at(second_model), .samples = s1},
     };
     std::vector<ocg::IqSample> out(kCount);
-    proc->process_superposition(node, inputs, nullptr, 23040000ULL,
+    ocgtest::run_window(*proc, node, inputs, nullptr, 23040000ULL,
                                 std::span<ocg::IqSample>(out.data(), out.size()));
   };
   run_node("ue0", "far");

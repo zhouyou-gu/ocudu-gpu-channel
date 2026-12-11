@@ -113,7 +113,7 @@ std::vector<ocg::IqSample> run_slot(ocg::ChannelProcessor& proc,
   const std::span<const ocg::IqSample> input_span(input.data(), input.size());
   std::vector<ocg::SuperpositionInput> edges;
   edges.push_back({.link_key = test_link_key(model), .model = &model, .samples = input_span});
-  proc.process_superposition("ue0", edges, nullptr,
+  ocgtest::run_window(proc, "ue0", edges, nullptr,
                              23040000ULL, std::span<ocg::IqSample>(output.data(), output.size()));
   return output;
 }
@@ -392,7 +392,7 @@ void receiver_model_reads_its_configured_values(ocg::Backend backend, const char
     std::vector<ocg::IqSample> output(kCount);
     std::vector<ocg::SuperpositionInput> edges;
     edges.push_back({.link_key = test_link_key(model), .model = &model, .samples = input});
-    proc->process_superposition("ue0", edges, rx_model, 23040000ULL,
+    ocgtest::run_window(*proc, "ue0", edges, rx_model, 23040000ULL,
                                 std::span<ocg::IqSample>(output.data(), output.size()));
     return output;
   };
@@ -506,7 +506,7 @@ int main()
                          const std::vector<ocg::SuperpositionInput>& lanes) {
       std::vector<ocg::IqBuffer> rows(2, ocg::IqBuffer(batch));
       std::span<ocg::IqSample> spans[2] = {rows[0], rows[1]};
-      proc.process_superposition("ue", lanes, nullptr, 23040000,
+      ocgtest::run_window(proc, "ue", lanes, nullptr, 23040000,
                                  std::span<std::span<ocg::IqSample>>(spans));
       return rows;
     };

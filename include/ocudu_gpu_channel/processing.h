@@ -151,17 +151,20 @@ public:
                           std::span<std::span<IqSample>>(rows));
   }
 
-  // GPU rings (runtime.cuda_gpu_ring). A GPU ring holds the samples of
-  // `storage` at the same positions in GPU memory. Once any GPU ring is
-  // registered, a window on the GPU channel path reads each input window from
-  // the GPU ring of the storage its samples lie in, and copies no input samples
-  // to the GPU in the call. The caller copies samples to the GPU ring with
-  // copy_to_gpu_ring() before a window reads them; the call returns when they
-  // are in GPU memory. register_gpu_ring() and release_gpu_rings() are called
-  // while no window runs; copy_to_gpu_ring() may run from one thread per GPU
-  // ring alongside windows. `storage` must stay in place until
-  // release_gpu_rings(). A backend without GPU memory has no GPU ring: it
-  // refuses the first two, and has nothing to release.
+  // GPU rings. A GPU ring holds the samples of `storage` at the same positions
+  // in GPU memory. reads_gpu_ring() is true for a node whose windows read each
+  // input window from the GPU ring of the storage its samples lie in; such a
+  // window copies no input samples to the GPU, and input samples outside every
+  // GPU ring are an error. It is known after prepare() and does not change.
+  // The caller copies samples to the GPU ring with copy_to_gpu_ring() before a
+  // window reads them; the call returns when they are in GPU memory.
+  // register_gpu_ring() and release_gpu_rings() are called while no window
+  // runs; copy_to_gpu_ring() may run from one thread per GPU ring alongside
+  // windows. `storage` must stay in place until release_gpu_rings(), and two
+  // storages must not overlap. A backend without GPU memory has no GPU ring:
+  // no node reads one, it refuses to register or copy, and has nothing to
+  // release.
+  virtual bool reads_gpu_ring(const std::string& /*dst_key*/) const { return false; }
   virtual void register_gpu_ring(std::span<const IqSample> /*storage*/)
   {
     throw std::runtime_error(std::string("the ") + backend_name() + " backend has no GPU ring");

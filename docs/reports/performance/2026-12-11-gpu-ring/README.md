@@ -2,7 +2,11 @@
 
 With `runtime.cuda_gpu_ring: true`, each TX port's samples are copied to the GPU once, by the port's puller, into a [GPU ring](../../../development/designs/gpu-ring.md). A node's call then packs nothing and copies no input samples. This page gives the measured time of a call with the option off and on, the time of the copy to the GPU ring, and the checks that the output is unchanged.
 
-The option is off by default. It is refused with the CPU backend, with mapped host memory and when a node uses host staging.
+The option was off by default when these runs were made, and it was refused with the CPU backend, with mapped host memory and when a node used host staging.
+
+```{note}
+Later on the same day the GPU ring became the only input of copied host memory for nodes on the device kernel path. The key `runtime.cuda_gpu_ring` and the copy inside the call were removed. In this report, "on" is what the emulator does now and "off" is the removed path. [After the option became the single path](#after-the-option-became-the-single-path) repeats the bench rows at that revision.
+```
 
 ## Summary
 
@@ -185,6 +189,73 @@ The "off" column is the Spark's default, mapped host memory. The "on" column is 
 
 Starvation count: 0 in every stage, with the option off and on. The median time of a call rose for every node on the device kernel path except one node of the two-cell stage, where it was equal. On this machine the option should stay off.
 
+## After the option became the single path
+
+Branch `feat/gpu-ring-default` removes the key and the copy inside the call. With copied host memory, every node on the device kernel path reads GPU rings, and a node on host staging reads the TX rings. The bench needs no switch: it registers one GPU ring per TX port that such a node reads and copies each window to it outside the timed call.
+
+The rows below repeat the timed bench step on the same 23 topology files, 10 s each, on the RTX 5090 workstation (Intel Core Ultra 9 285K, CUDA backend, copied host memory, 23.04 MHz, windows of 23 040 samples, model `cuda_mvp` and TDL-A as above). "Option on" is the column of the tables above. All times are in µs.
+
+Calls one after another:
+
+| Topology | Calls, option on | Calls, single path | Call p50, option on | Call p50, single path | Call p99, option on | Call p99, single path | Ring copy p50 | Ring copy p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `one-to-n_N1` | 101610 | 101438 | 42.2 | 42.2 | 44.0 | 44.0 | 13.2 | 13.9 |
+| `one-to-n_N2` | 101295 | 101697 | 42.3 | 42.2 | 44.2 | 44.5 | 12.5 | 14.1 |
+| `one-to-n_N4` | 101370 | 101350 | 42.3 | 42.6 | 44.4 | 44.8 | 13.0 | 14.1 |
+| `one-to-n_N8` | 98613 | 99810 | 44.1 | 43.8 | 50.3 | 47.5 | 13.1 | 13.9 |
+| `one-to-n_N16` | 98192 | 97852 | 44.4 | 44.5 | 59.9 | 60.0 | 13.1 | 14.1 |
+| `one-to-n_N32` | 98076 | 97878 | 44.6 | 44.8 | 75.4 | 75.7 | 13.2 | 14.3 |
+| `one-to-n_N64` | 97240 | 97045 | 45.1 | 45.4 | 107.8 | 108.0 | 13.2 | 14.3 |
+| `m-to-n_M2_N2` | 101224 | 101296 | 42.2 | 42.2 | 44.4 | 45.5 | 13.2 | 13.9 |
+| `m-to-n_M2_N4` | 100836 | 100524 | 42.8 | 42.8 | 45.8 | 45.5 | 13.1 | 14.2 |
+| `m-to-n_M2_N8` | 98930 | 98570 | 44.2 | 44.4 | 49.0 | 49.3 | 13.5 | 14.3 |
+| `m-to-n_M2_N16` | 97146 | 97344 | 44.8 | 44.6 | 60.6 | 60.3 | 13.5 | 14.1 |
+| `m-to-n_M4_N2` | 101004 | 100668 | 42.6 | 42.7 | 44.8 | 45.2 | 13.4 | 14.2 |
+| `m-to-n_M4_N4` | 100192 | 100440 | 43.2 | 43.3 | 46.6 | 45.4 | 13.1 | 14.1 |
+| `m-to-n_M4_N8` | 98472 | 98580 | 44.8 | 44.8 | 48.4 | 48.4 | 13.2 | 14.1 |
+| `m-to-n_M4_N16` | 95680 | 94580 | 45.2 | 46.0 | 60.9 | 64.1 | 13.3 | 14.3 |
+| `m-to-n_M8_N2` | 99630 | 99240 | 43.7 | 44.2 | 47.2 | 47.5 | 13.4 | 14.1 |
+| `m-to-n_M8_N4` | 98808 | 98076 | 44.6 | 44.9 | 48.4 | 49.0 | 13.5 | 14.2 |
+| `m-to-n_M8_N8` | 96784 | 96368 | 46.7 | 46.8 | 49.6 | 51.8 | 13.2 | 14.1 |
+| `m-to-n_M16_N2` | 96696 | 97326 | 44.8 | 44.8 | 63.3 | 60.6 | 13.3 | 14.2 |
+| `m-to-n_M16_N4` | 95360 | 95000 | 45.6 | 45.5 | 61.4 | 63.2 | 13.2 | 14.4 |
+| `m-to-n_M16_N16` | 85056 | 82464 | 60.3 | 64.5 | 67.2 | 68.9 | 13.3 | 14.5 |
+| `tdl-a_E2` | 71658 | 71926 | 83.1 | 82.5 | 86.1 | 85.4 | 13.3 | 14.0 |
+| `tdl-a_E16` | 70236 | 70263 | 83.6 | 83.6 | 109.4 | 109.4 | 13.2 | 14.1 |
+
+One thread per node at the 1 ms rate (`OCG_BENCH_THREADS=1,OCG_BENCH_PACE=1`):
+
+| Topology | Calls, option on | Calls, single path | Call p50, option on | Call p50, single path | Call p99, option on | Call p99, single path | Ring copy p50 | Ring copy p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `one-to-n_N1` | 20000 | 20000 | 46.9 | 47.3 | 61.2 | 61.4 | 13.8 | 21.6 |
+| `one-to-n_N2` | 30000 | 30000 | 49.8 | 54.1 | 92.8 | 70.8 | 13.7 | 20.7 |
+| `one-to-n_N4` | 50000 | 50000 | 48.9 | 50.4 | 120.5 | 109.5 | 14.0 | 34.2 |
+| `one-to-n_N8` | 90000 | 90000 | 50.2 | 52.7 | 159.1 | 134.9 | 14.1 | 44.8 |
+| `one-to-n_N16` | 170000 | 170000 | 53.7 | 51.7 | 157.3 | 188.8 | 14.1 | 32.5 |
+| `one-to-n_N32` | 197937 | 200113 | 50.8 | 50.7 | 103.1 | 98.8 | 14.5 | 29.8 |
+| `one-to-n_N64` | 188781 | 194243 | 69.1 | 68.0 | 158.6 | 149.3 | 17.5 | 42.7 |
+| `m-to-n_M2_N2` | 40000 | 40000 | 49.7 | 49.7 | 100.1 | 100.4 | 14.0 | 26.8 |
+| `m-to-n_M2_N4` | 60000 | 60000 | 47.6 | 50.2 | 117.1 | 131.8 | 14.0 | 36.7 |
+| `m-to-n_M2_N8` | 100000 | 100000 | 52.3 | 56.5 | 168.6 | 139.7 | 14.2 | 27.1 |
+| `m-to-n_M2_N16` | 179999 | 180000 | 56.0 | 54.6 | 153.6 | 153.9 | 14.0 | 27.0 |
+| `m-to-n_M4_N2` | 60000 | 60000 | 50.1 | 51.4 | 140.8 | 113.4 | 15.5 | 40.3 |
+| `m-to-n_M4_N4` | 80000 | 80000 | 53.1 | 55.9 | 147.1 | 125.0 | 14.1 | 32.9 |
+| `m-to-n_M4_N8` | 120000 | 120000 | 54.0 | 53.9 | 158.4 | 162.8 | 14.3 | 33.4 |
+| `m-to-n_M4_N16` | 187925 | 190444 | 49.7 | 49.3 | 101.2 | 101.7 | 14.8 | 32.2 |
+| `m-to-n_M8_N2` | 100000 | 100000 | 51.7 | 52.2 | 162.0 | 167.9 | 13.9 | 34.5 |
+| `m-to-n_M8_N4` | 120000 | 120000 | 54.3 | 54.8 | 175.8 | 184.6 | 14.1 | 33.6 |
+| `m-to-n_M8_N8` | 160000 | 160000 | 59.5 | 59.7 | 198.7 | 163.9 | 14.2 | 30.7 |
+| `m-to-n_M16_N2` | 180000 | 180000 | 54.4 | 55.1 | 162.8 | 203.1 | 14.1 | 33.8 |
+| `m-to-n_M16_N4` | 190265 | 191298 | 49.4 | 49.4 | 101.9 | 100.1 | 14.7 | 32.1 |
+| `m-to-n_M16_N16` | 197213 | 193984 | 70.5 | 70.2 | 112.2 | 118.4 | 14.9 | 36.3 |
+| `tdl-a_E2` | 20000 | 20000 | 86.7 | 95.2 | 104.8 | 111.6 | 13.9 | 22.4 |
+| `tdl-a_E16` | 90000 | 90000 | 101.3 | 105.0 | 225.6 | 215.7 | 14.7 | 35.6 |
+
+- Calls one after another: the median of every topology is within 1 µs of the "option on" run, except `m-to-n_M16_N16` (60.3 µs and 64.5 µs).
+- One thread per node: every topology of up to 18 nodes kept the 1 ms rate. Above 18 nodes the call counts are within 3 % of the "option on" run.
+- The 135 fingerprints of the default listing are identical to those of the revision before the change, on both machines. On the RTX 5090 the CUDA cases of that listing now read GPU rings. The 27 cases with mapped host memory on the RTX 5090, and the 27 cases with copied host memory on the Spark, equal the default CUDA cases.
+- Relay stages: all passed on both machines with zero starvations, on the Spark with the default mapped host memory and with copied host memory.
+
 ## Trace runs that did not end
 
 The sweep script runs each topology a second time for 2 s under `nsys profile --trace=cuda`. With `OCG_BENCH_THREADS=1,OCG_BENCH_PACE=1,OCG_BENCH_GPU_RING=1`, two of these runs did not end (`one-to-n_N16` and `m-to-n_M16_N2`). Each was stopped by hand after more than 7 minutes, with all bench threads busy and the GPU idle. The timed runs of the same topologies ended normally.
@@ -229,5 +300,6 @@ In a stuck run, the 17 threads that copy to the GPU rings were inside the trace 
 
 - [`fanin_off_serial.csv`](fanin_off_serial.csv), [`fanin_on_serial.csv`](fanin_on_serial.csv): bench rows of the sweeps with calls one after another.
 - [`fanin_off_threads.csv`](fanin_off_threads.csv), [`fanin_on_threads.csv`](fanin_on_threads.csv): bench rows of the sweeps with one thread per node.
+- [`fanin_default_serial.csv`](fanin_default_serial.csv), [`fanin_default_threads.csv`](fanin_default_threads.csv): bench rows after the option became the single path.
 
 Each line is `topology,row,count,p50,p95,p99,p99.9,max,limit,status` in µs. The first line of a file gives the bench settings.
