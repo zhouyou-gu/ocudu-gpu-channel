@@ -4,7 +4,7 @@
 
 ## Repository State
 
-- Branch `proto/gpu-ring` (from `cacb1b9`) adds a GPU ring per TX port behind `runtime.cuda_gpu_ring`, default off, and is merged into local `main` (user decision, 2026-12-11). Default output is bit-identical to `cacb1b9`; it is not pushed.
+- Branch `proto/gpu-ring` (from `cacb1b9`) adds a GPU ring per TX port behind `runtime.cuda_gpu_ring`, default off, and is merged into `main` and pushed (user decisions, 2026-12-11). Default output is bit-identical to `cacb1b9`.
 
 - The channel state manager checks channel update requests and is created by the application (`bb8e223`, merged into `main` and pushed on 2026-12-08). Output is bit-identical to `e362524`.
 
@@ -56,7 +56,7 @@
 ## Current Capabilities and Limits
 
 - `runtime.cuda_gpu_ring` copies each TX port's samples to the GPU once, in the puller. It is refused with the CPU backend, mapped host memory or host staging, and it slows calls on the Spark.
-- A traced run (`nsys --trace=cuda`) of the threaded bench with the GPU ring hung in 4 of 30 runs, inside `libcupti`; 0 of 60 hung without the trace tool. No live radio run used the option.
+- A traced run (`nsys --trace=cuda`) of the threaded bench with the GPU ring hangs in 4 to 8 of 30 runs, inside `libcupti` (#24); 0 of 60 hung without the trace tool. No live radio run used the option.
 - Rank-1 2×1/4×1 DL MISO and 1×2/1×4 UL SIMO work through the CUDA broker with a one-port srsUE. Synthetic captures prove multi-branch computation; the tested live DL radiates only gNB port 0, so live DL evidence is a scalar check.
 - Identical and gain/phase-only matrix updates preserve CPU/CUDA history. Delay/layout changes reset history and warmup. Control delays are limited to 1023 samples with a 1031-sample device ring; dynamic CUDA matrices require the device-channel route.
 - Sionna RT integration and one multi-gNB dashboard are merged. Delivery freshness uses two seconds; scheduler freshness remains five seconds. Connected, stale, empty and disconnected feeds are distinct.
@@ -106,7 +106,8 @@ Reports: [integration guide](docs/history/milestones/sionna-integration-20260914
 - Two traced runs of the threaded sweep hung. Under a debugger 4 of 30 traced runs hung with every busy thread inside `libcupti`; 0 of 60 untraced and 0 of 30 traced base runs hung.
 - The bench's copy threads shared the calls' accounting lock, which cut `one-to-n_N16` to 142,392 of 170,000 calls. With a separate lock the row keeps the rate; the report's threaded table is from runs after that fix.
 - Added the [design page](docs/development/designs/gpu-ring.md), the [report](docs/reports/performance/2026-12-11-gpu-ring/README.md), reference and testing text, script switches `FINGERPRINT_GPU_RING`, `GPU_SEQUENCE_GPU_RING`, `GPU_SEQUENCE_TIMING`, `PERF_FANIN_BENCH_ENV`, and the vocabulary entry "GPU ring". Strict documentation build passes.
-- The user approved the commit and the merge into `main` on 2026-12-11 and set aside a live radio run with the option and a time limit for the sweep's trace step. A push needs the user's word.
+- Opened GitHub #24 for the trace hang at the user's request, with a local record, after 8 more hangs in 30 runs and 3 in 30 with `--cuda-flush-interval=10000`. The user then asked for commit and push (2026-12-11).
+- The user approved the commit and the merge into `main` on 2026-12-11 and set aside a live radio run with the option and a time limit for the sweep's trace step.
 
 ### Channel state manager — 2026-12-07
 

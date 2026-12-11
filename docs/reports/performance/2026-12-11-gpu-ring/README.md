@@ -12,7 +12,7 @@ The option is off by default. It is refused with the CPU backend, with mapped ho
 - **Broker, RTX 5090.** The median time of a call fell by 10 µs to 40 µs for every node on the device kernel path. Every stage ran without starvation with the option off and on.
 - **Broker, DGX Spark.** The option makes the calls slower there. The Spark's default is mapped host memory, where the kernels already read the TX ring in place, so the copy to the GPU ring is added work.
 - **Cost.** One copy per message and TX port in the puller: 13 µs to 19 µs median in the bench and 20 µs median in the broker on the RTX 5090.
-- **Trace tool.** The threaded bench with the option on did not end in 4 of 30 runs under `nsys profile --trace=cuda`. It ended in 60 of 60 runs without the trace tool. Every stuck thread was inside the trace library.
+- **Trace tool.** The threaded bench with the option on did not end in 4 of 30 and 8 of 30 runs under `nsys profile --trace=cuda`. It ended in 60 of 60 runs without the trace tool. Every stuck thread was inside the trace library.
 
 ## Setting
 
@@ -194,10 +194,12 @@ The run of `one-to-n_N16` was then repeated under a debugger, with a limit of 45
 | Bench | Trace tool | Runs | Runs that did not end |
 |---|---|---:|---:|
 | Working tree, threads, GPU ring on, `one-to-n_N16` | on | 30 | 4 |
+| Same, after the copies got their own lock in the bench | on | 30 | 8 |
+| Same, with `--cuda-flush-interval=10000` | on | 30 | 3 |
 | Working tree, threads, GPU ring on, `one-to-n_N16` | off | 60 | 0 |
 | `cacb1b9`, threads, `one-to-n_N32` | on | 30 | 0 |
 
-In a stuck run, 33 threads were inside the trace library `libcupti.so.12.8`, entered from `cudaMemcpyAsync` (17 threads) and `cudaEventRecord` (16 threads). One more thread waited for a lock of the CUDA driver, also entered from the trace library. No thread waited in the emulator's code. The cause inside the trace library is not known. The hang was not seen without the trace tool.
+In a stuck run, the 17 threads that copy to the GPU rings were inside the trace library `libcupti.so.12.8`, entered from `cudaMemcpyAsync`, and the node threads were inside it, entered from `cudaEventRecord`. One of the node threads waited there for a write lock of the CUDA driver. No thread waited in the emulator's code. The cause inside the trace library is not known, and the flush setting of the trace tool did not remove the hang. The hang was not seen without the trace tool. It is tracked as [issue #24](../../../issues/0024-nsys-trace-gpu-ring-hang.md).
 
 ## Checks
 

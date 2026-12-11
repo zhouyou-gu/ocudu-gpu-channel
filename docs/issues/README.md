@@ -24,6 +24,7 @@ Track confirmed defects, regressions, measured limitations and failed qualificat
 |---|---|---|
 | [#20](https://github.com/zhouyou-gu/ocudu-gpu-channel/issues/20) | [Scheduler launcher truncates multiline broker environment settings](0020-multiline-broker-environment.md) | Fixed and verified in [fd0e61a](https://github.com/zhouyou-gu/ocudu-gpu-channel/commit/fd0e61a37c0e4972ef986231088413fac9fa8d7a) |
 | [#21](https://github.com/zhouyou-gu/ocudu-gpu-channel/issues/21) | [Dashboard status polling times out on high-rate telemetry](0021-dashboard-poll-timeouts.md) | Fixed and verified in [44deafd](https://github.com/zhouyou-gu/ocudu-gpu-channel/commit/44deafd0846180b3870c112090b44d7865514490) |
+| [#24](https://github.com/zhouyou-gu/ocudu-gpu-channel/issues/24) | [nsys trace hangs the threaded bench when the GPU ring is on](0024-nsys-trace-gpu-ring-hang.md) | Measured limitation of a diagnostic tool |
 
 ## Maintaining a record
 
@@ -48,4 +49,5 @@ The initial records cover the documented open failures and evidence limits on th
 0019-geometry-update-continuity
 0020-multiline-broker-environment
 0021-dashboard-poll-timeouts
+0024-nsys-trace-gpu-ring-hang
 ```
