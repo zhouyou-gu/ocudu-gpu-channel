@@ -25,6 +25,8 @@ Before the per-component deep dives (Diagram S below, then dispatch gate / lifec
 3.  **`apply_channel_kernel`** — multi-tap convolution + Jakes + Rician LOS per edge. Each thread block reads `device_source_iq[s->src_index · count + i]` — edges sharing a source share the input slot, then apply their own per-edge channel state. Writes `device_staged[k · count + idx]`.
 4.  **`update_delay_line_kernel`** — roll each edge's `delay_line` ring forward by `count` samples; advance `slot_start_samples` (cross-slot continuity, [Cross-slot delay-line ring continuity](device-pipeline.md#ring-continuity)). Reads source IQ via the same `src_index` indirection.
 5.  **`superpose_kernel`** — sum every edge's per-sample chain output into `device_output`.
+
+With `runtime.cuda_gpu_ring: true`, step 1 and the `host_source_iq` copy of step 2 do not run in the call. The kernels read each source's window from the [GPU ring](backends.md#gpu-ring) of its TX port.
 6.  **`apply_steps_kernel`** (only when `rx_model` is set) — in-place receiver chain, typically a single AWGN noise floor.
 7.  **D2H**: `device_output → host_output`; broker copies into the caller's span.
 

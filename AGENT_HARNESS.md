@@ -78,6 +78,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Keep optional behavior behind opt-in switches and prove default artifacts unchanged by diff. Start diagnostic traffic after the gate verdict and log it separately.
 - Match injected traffic cadence to the instrument's reporting window; support subsecond intervals when needed.
 - Label every performance result with CPU and GPU models, sample rate, topology, model chain, backend and run duration. Publish measured envelopes; keep unmeasured scale claims in planned work.
+- In paced bench runs, compare each row's call count with nodes × rate before comparing times; a row short of its count is overloaded. Keep added measurement threads off the lock that accounts the calls.
 
 ## Metrics and UI
 

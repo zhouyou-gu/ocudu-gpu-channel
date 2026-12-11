@@ -51,6 +51,7 @@ Format: one entry per line, `Word: short description.`
 - port: a named radio connection that sends IQ streams, receives them, or does both.
 - TX port: a port through which a radio sends its IQ stream.
 - RX port: a port through which a radio receives its IQ stream.
+- GPU ring: a ring in GPU memory that holds the samples of a TX port's ring at the same positions.
 - radio node: a radio's group of ports sharing a sample rate and sample epoch.
 - gNB: a radio node serving as a base station in a mobile network.
 - UE: a radio node using the mobile network, such as a phone.
