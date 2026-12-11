@@ -119,7 +119,7 @@ struct Fixture {
     std::vector<ocg::IqBuffer> output(nr, ocg::IqBuffer(8));
     std::vector<std::span<ocg::IqSample>> rows;
     for (auto& row : output) rows.emplace_back(row);
-    processor->process_superposition("rx", lanes, nullptr, 23040000, rows);
+    ocgtest::run_window(*processor, "rx", lanes, nullptr, 23040000, rows);
     return output;
   }
 

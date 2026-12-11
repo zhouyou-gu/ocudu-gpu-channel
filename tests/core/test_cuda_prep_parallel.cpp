@@ -281,8 +281,8 @@ void verify_fanin_bit_exact(std::size_t n_ues,
 
   std::vector<ocg::IqSample> out1(batch), out8(batch);
   for (int slot = 0; slot < 3; ++slot) {
-    p1->process_superposition("gnb0", in1, rx1, 23040000ULL, out1);
-    p8->process_superposition("gnb0", in8, rx8, 23040000ULL, out8);
+    ocgtest::run_window(*p1, "gnb0", in1, rx1, 23040000ULL, out1);
+    ocgtest::run_window(*p8, "gnb0", in8, rx8, 23040000ULL, out8);
     if (!bit_equal(out1, out8)) {
       throw std::runtime_error(std::string("bit-exact mismatch in ") + label);
     }
@@ -362,8 +362,8 @@ void test_mimo_4x4_parallel_copy_and_out()
   std::span<ocg::IqSample> r1[4] = {out1[0], out1[1], out1[2], out1[3]};
   std::span<ocg::IqSample> r8[4] = {out8[0], out8[1], out8[2], out8[3]};
   for (int slot = 0; slot < 2; ++slot) {
-    p1->process_superposition("ue0", in1, nullptr, 122880000ULL, r1);
-    p8->process_superposition("ue0", in8, nullptr, 122880000ULL, r8);
+    ocgtest::run_window(*p1, "ue0", in1, nullptr, 122880000ULL, r1);
+    ocgtest::run_window(*p8, "ue0", in8, nullptr, 122880000ULL, r8);
     for (int a = 0; a < 4; ++a) {
       require(bit_equal(out1[static_cast<std::size_t>(a)], out8[static_cast<std::size_t>(a)]),
               "4x4 MIMO parallel sub-source copy & host_out must be bit-exact");
@@ -441,11 +441,26 @@ void test_concurrent_multi_rx_nodes()
   for (std::size_t t = 0; t < targets.size(); ++t) {
     auto ins = build_inputs(cfg1, targets[t]);
     for (int s = 0; s < kSlots; ++s) {
-      p1->process_superposition(targets[t], ins, nullptr, 23040000ULL, ref_final[t]);
+      ocgtest::run_window(*p1, targets[t], ins, nullptr, 23040000ULL, ref_final[t]);
     }
   }
 
   // Concurrent execution of all 4 RX nodes through the shared 8-thread PrepExecutor.
+  // The node threads share the TX buffers, as the broker's producers share the
+  // TX rings. Where the nodes read GPU rings, each TX buffer gets its GPU ring
+  // once, before the threads start.
+  bool gpu_rings = false;
+  for (const auto& target : targets) {
+    gpu_rings = gpu_rings || p8->reads_gpu_ring(target);
+  }
+  if (gpu_rings) {
+    for (const auto& [device, samples] : txs) {
+      p8->register_gpu_ring(samples);
+    }
+    for (const auto& [device, samples] : txs) {
+      p8->copy_to_gpu_ring(samples);
+    }
+  }
   std::vector<std::vector<ocg::IqSample>> par_final(targets.size(), std::vector<ocg::IqSample>(kBatch));
   std::vector<std::thread> threads;
   std::atomic<bool> failed{false};
@@ -463,6 +478,9 @@ void test_concurrent_multi_rx_nodes()
   }
   for (auto& th : threads) {
     th.join();
+  }
+  if (gpu_rings) {
+    p8->release_gpu_rings();
   }
   require(!failed.load(), "concurrent multi-RX-node CUDA prep threw");
   for (std::size_t t = 0; t < targets.size(); ++t) {

@@ -23,10 +23,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#if defined(__x86_64__) || defined(_M_X64)
-#include <emmintrin.h>
-#include <immintrin.h>
-#endif
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -36,93 +32,11 @@ namespace ocg {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-// Minimum host-copy payload (bytes) before dispatching to PrepExecutor so
-// small calls (e.g. <= 4 sources at 20 MHz, ~10 us serial) avoid coordination
-// overhead altogether.
+// Minimum payload (bytes) of the pack into mapped memory before it is
+// dispatched to PrepExecutor, so small calls avoid coordination overhead.
 constexpr std::size_t kMinParallelCopyBytes = 1536 * 1024;
 constexpr std::size_t kMinParallelChunkBytes = 256 * 1024;
 constexpr std::size_t kMinParallelOutBytes = 1536 * 1024;
-
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("avx2")))
-void copy_to_pinned_avx2(void* dst_void, const void* src_void, std::size_t bytes)
-{
-  auto* dst = static_cast<unsigned char*>(dst_void);
-  const auto* src = static_cast<const unsigned char*>(src_void);
-  const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(dst);
-  const std::size_t head = (32 - (addr & 31U)) & 31U;
-  if (head != 0) {
-    std::memcpy(dst, src, head);
-    dst += head;
-    src += head;
-    bytes -= head;
-  }
-  const std::size_t vec128 = bytes & ~static_cast<std::size_t>(127);
-  for (std::size_t i = 0; i != vec128; i += 128) {
-    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
-    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64));
-    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96));
-    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v0);
-    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32), v1);
-    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64), v2);
-    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96), v3);
-  }
-  const std::size_t tail = bytes - vec128;
-  if (tail != 0) {
-    std::memcpy(dst + vec128, src + vec128, tail);
-  }
-  _mm_sfence();
-}
-#endif
-
-// Write-only copy into pinned DMA staging memory (`host_source_iq`). On x86-64,
-// non-temporal streaming stores (AVX2 256-bit when available, else SSE2 128-bit)
-// bypass L1/L2 cache allocation so writing multi-megabyte staging buffers
-// neither triggers read-for-ownership DRAM traffic nor leaves dirty cache lines
-// across many cores for PCIe H2D DMA to snoop. Bit-exact equivalent of memcpy.
-inline void copy_to_pinned(void* dst_void, const void* src_void, std::size_t bytes)
-{
-#if defined(__x86_64__) || defined(_M_X64)
-  if (bytes >= 64 * 1024) {
-#if defined(__GNUC__) || defined(__clang__)
-    static const bool has_avx2 = __builtin_cpu_supports("avx2");
-    if (has_avx2) {
-      copy_to_pinned_avx2(dst_void, src_void, bytes);
-      return;
-    }
-#endif
-    auto* dst = static_cast<unsigned char*>(dst_void);
-    const auto* src = static_cast<const unsigned char*>(src_void);
-    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(dst);
-    const std::size_t head = (16 - (addr & 15U)) & 15U;
-    if (head != 0) {
-      std::memcpy(dst, src, head);
-      dst += head;
-      src += head;
-      bytes -= head;
-    }
-    const std::size_t vec64 = bytes & ~static_cast<std::size_t>(63);
-    for (std::size_t i = 0; i != vec64; i += 64) {
-      const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-      const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16));
-      const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 32));
-      const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 48));
-      _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i), v0);
-      _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 16), v1);
-      _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 32), v2);
-      _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 48), v3);
-    }
-    const std::size_t tail = bytes - vec64;
-    if (tail != 0) {
-      std::memcpy(dst + vec64, src + vec64, tail);
-    }
-    _mm_sfence();
-    return;
-  }
-#endif
-  std::memcpy(dst_void, src_void, bytes);
-}
 
 double compute_signal_power(const IqSample* input, std::size_t sample_count)
 {
@@ -429,11 +343,14 @@ struct CudaSuperposeState {
   // leading tdl). Mixed nodes fall back to host stage_link.
   DeviceLinkState* device_link_states = nullptr;
   std::vector<DeviceLinkState> host_link_states;
-  // D4: paired host (pinned) + device buffers carrying the *raw* (pre-channel)
-  // IQ to the GPU when use_device_channel == true. Sized by UNIQUE SOURCE
-  // count (num_sources), not by incoming edge count: multiple edges sharing
-  // a source read the same slot via DeviceLinkState::src_index. Saves
-  // (n_edges - n_sources) * count IQ samples of H2D bandwidth per slot.
+  // D4: the raw (pre-channel) samples reach apply_channel_kernel once per
+  // UNIQUE SOURCE (num_sources), not once per incoming edge: edges sharing a
+  // source read the same samples via DeviceLinkState::src_index.
+  //   copied host memory: each source window is read from the GPU ring of the
+  //     storage it lies in (DeviceSourceTable direct layout); the call copies
+  //     no input samples.
+  //   mapped host memory: each source window is read in place (zc_direct_in),
+  //     or packed into host_source_iq, which the GPU sees as device_source_iq.
   // M2.3: per-edge "where the next slot starts", staged host-side from each
   // edge's physical-link clock and shipped with the slot so
   // update_delay_line_kernel can assign it. Sized by edge count.
@@ -459,6 +376,7 @@ struct CudaSuperposeState {
   // (in the broker's incoming order) that consumes that source. Used at
   // serve time to pack the source's IQ exactly once.
   std::vector<int> source_first_edge;
+  // Mapped host memory only (zc_in); null with copied host memory.
   IqSample* host_source_iq = nullptr;
   IqSample* device_source_iq = nullptr;
   // Zero-copy (runtime.cuda_host_memory): host_source_iq, host_next_slot_start
@@ -494,7 +412,7 @@ struct CudaSuperposeState {
   // Dispatch gate: true when every incoming edge of this destination has a
   // leading tdl step (with or without fading -- the device fading kernel
   // landed in D3 and handles both branches internally). True path:
-  //   raw IQ -> host_source_iq -> H2D -> apply_channel_kernel ->
+  //   raw IQ (GPU ring, or mapped host memory) -> apply_channel_kernel ->
   //   device_staged -> superpose_kernel
   // False path: host-side stage_link writes device_staged via host_staged.
   // Test observability: surfaced through ProcessorTimings.used_device_channel.
@@ -752,20 +670,22 @@ public:
     gpu_rings_.clear();
   }
 
+  // With copied host memory, a node on the GPU channel path reads its input
+  // from GPU rings and from nowhere else. A node on the host staging path
+  // shapes its input on the CPU and reads the caller's samples. With mapped
+  // host memory the kernels read the caller's samples in place.
+  bool reads_gpu_ring(const std::string& dst_key) const override
+  {
+    const auto it = superpose_states_.find(dst_key);
+    return it != superpose_states_.end() && !it->second.zc_in && it->second.use_device_channel;
+  }
+
   void register_gpu_ring(std::span<const IqSample> storage) override
   {
-    // With mapped host memory the kernels already read the caller's samples in
-    // place; a GPU ring would be a second mechanism for the same input.
+    // With mapped host memory no node reads a GPU ring; one would be a second
+    // mechanism for the same input.
     if (zc_parts_.in) {
-      throw std::runtime_error("runtime.cuda_gpu_ring needs copied host memory (runtime.cuda_host_memory: copy)");
-    }
-    // A node on the host staging path shapes its input on the CPU and reads
-    // nothing from a GPU ring.
-    for (const auto& [node, sp] : superpose_states_) {
-      if (!sp.use_device_channel) {
-        throw std::runtime_error("runtime.cuda_gpu_ring needs every node on the GPU channel path; node " + node +
-                                 " uses host staging");
-      }
+      throw std::runtime_error("mapped host memory (runtime.cuda_host_memory) has no GPU ring");
     }
     GpuRing ring;
     ring.host = storage.data();
@@ -1089,10 +1009,13 @@ public:
       }
       const std::size_t source_bytes = sp.num_sources * capacity * sizeof(IqSample);
 
-      // Paired pinned-host + device buffers for the raw-IQ-into-channel-kernel
-      // path. Sized by UNIQUE source count (D4), not by edge count.
-      alloc_host_device_pair(sp.zc_in, &sp.host_source_iq, &sp.device_source_iq, source_bytes,
-                             "superpose source_iq");
+      // Mapped host memory: the buffer a pack of the raw source samples goes
+      // to. Sized by UNIQUE source count (D4), not by edge count. With copied
+      // host memory the raw samples are read from GPU rings.
+      if (sp.zc_in) {
+        alloc_host_device_pair(true, &sp.host_source_iq, &sp.device_source_iq, source_bytes,
+                               "superpose source_iq");
+      }
       // M2.3: one slot-start value per incoming edge.
       const std::size_t slot_start_bytes = incoming * sizeof(unsigned long long);
       alloc_host_device_pair(sp.zc_in, &sp.host_next_slot_start, &sp.device_next_slot_start,
@@ -1166,6 +1089,13 @@ public:
       sp.use_device_channel = all_leading_tdl;
       if (sp.use_device_channel && !device_capacity_error.empty()) {
         throw std::runtime_error("CUDA device channel capacity exceeded for " + device_capacity_error);
+      }
+      // GPU ring input names every source window in the DeviceSourceTable.
+      if (sp.use_device_channel && !sp.zc_in &&
+          sp.num_sources > static_cast<std::size_t>(kDeviceMaxDirectSources)) {
+        throw std::runtime_error("node " + node.id + " has " + std::to_string(sp.num_sources) +
+                                 " source ports; with copied host memory a node on the GPU channel path takes at most " +
+                                 std::to_string(kDeviceMaxDirectSources));
       }
       for (const auto* lane : per_edge_lane) {
         link_slots_.at(lane->key).model.channel->link->control.taps_updatable =
@@ -1353,11 +1283,11 @@ public:
     //       per-edge apply_tdl_step / _fading on host, shaped IQ goes into
     //       host_staged[k·count] and ships H2D into device_staged.
     //   sp.use_device_channel == true   →  device-kernel path (Phase 2 D2b
-    //       + D4): raw source-node IQ goes into host_source_iq[src_idx·count]
-    //       once per UNIQUE source (not per edge — multiple edges sharing a
-    //       source share a slot). H2D copies num_sources × count IQ samples
-    //       (smaller than the previous link_count × count); the device kernel
-    //       reads via DeviceLinkState::src_index. Build_steps still walks
+    //       + D4): the device kernel reads the raw source-node IQ once per
+    //       UNIQUE source (not per edge — multiple edges sharing a source
+    //       share it) via DeviceLinkState::src_index: from the source's GPU
+    //       ring with copied host memory, in place or from a pack with mapped
+    //       host memory. Build_steps still walks
     //       per-edge and reads the raw input for its AWGN snr_db power
     //       estimate (a small semantic shift from the host path which read
     //       the shaped output; explicit noise_power AWGN is unaffected).
@@ -1546,22 +1476,19 @@ public:
     const int active_group_count = pruning ? static_cast<int>(sp.host_active_group_indices.size())
                                            : static_cast<int>(sp.n_correlation_groups);
 
-    // D4 pack-per-source: walk the unique sources once, compacted to the active
-    // sources when pruning is enabled. The first edge that consumes a source
-    // supplies its samples; every edge sharing the source reads the same
+    // D4 per-source input: walk the unique sources once, compacted to the
+    // active sources when pruning is enabled. The first edge that consumes a
+    // source supplies its samples; every edge sharing the source reads the same
     // tx_ring at the same cursor, so they carry identical bytes.
     //
-    // Z8 direct input skips the pack: the kernels read each source's span in
-    // place through the table.
+    // Copied host memory, GPU ring input: each table entry points into the GPU
+    // ring of the storage the source's samples lie in. prepare() refused a
+    // node with more sources than the table holds.
     //
-    // GPU ring input uses the same table: each entry points into the GPU ring
-    // of the storage the source's samples lie in. register_gpu_ring() refused
-    // any node off the GPU channel path.
-    const bool gpu_ring_in = !gpu_rings_.empty();
-    if (gpu_ring_in && active_num_sources > static_cast<std::size_t>(kDeviceMaxDirectSources)) {
-      throw std::runtime_error("GPU ring input takes at most " + std::to_string(kDeviceMaxDirectSources) +
-                               " sources per node: " + dst_key);
-    }
+    // Mapped host memory, Z8 direct input: the kernels read each source's span
+    // in place through the table. Without Z8, or with more sources than the
+    // table holds, the sources are packed into the mapped host_source_iq.
+    const bool gpu_ring_in = sp.use_device_channel && !sp.zc_in;
     const bool direct_in =
         gpu_ring_in ||
         (sp.use_device_channel && sp.zc_direct_in &&
@@ -1613,13 +1540,9 @@ public:
           }
         }
       } else {
-        const bool use_nt_copy = !sp.zc_in;
-        const auto copy_src = [use_nt_copy](void* dst, const void* src, std::size_t bytes) {
-          if (use_nt_copy) {
-            copy_to_pinned(dst, src, bytes);
-          } else {
-            std::memcpy(dst, src, bytes);
-          }
+        // Mapped host memory only: the pack lands in memory the GPU reads.
+        const auto copy_src = [](void* dst, const void* src, std::size_t bytes) {
+          std::memcpy(dst, src, bytes);
         };
         const std::size_t total_copy_bytes = active_num_sources * sample_bytes;
         const bool parallel_pack =
@@ -1772,12 +1695,7 @@ public:
 
     check(cudaEventRecord(sp.h2d_start, sp.stream), "cudaEventRecord superpose h2d_start");
     if (!sp.zc_in && sp.use_device_channel) {
-      if (!direct_in && active_num_sources > 0) {
-        check(cudaMemcpyAsync(sp.device_source_iq, sp.host_source_iq,
-                              active_num_sources * sample_bytes,
-                              cudaMemcpyHostToDevice, sp.stream),
-              "cudaMemcpyAsync superpose source_iq H2D");
-      }
+      // The source samples are in their GPU rings already.
       if (active_count > 0) {
         check(cudaMemcpyAsync(sp.device_next_slot_start, sp.host_next_slot_start,
                               static_cast<std::size_t>(active_count) * sizeof(unsigned long long),
@@ -2000,7 +1918,9 @@ private:
   {
     auto it = std::upper_bound(gpu_rings_.begin(), gpu_rings_.end(), samples, gpu_ring_after);
     if (it == gpu_rings_.begin() || samples + count > (it - 1)->host + (it - 1)->capacity) {
-      throw std::runtime_error("samples lie outside every GPU ring");
+      throw std::runtime_error(
+          "input samples lie outside every GPU ring: with copied host memory, a node on the GPU channel path "
+          "reads samples that register_gpu_ring() and copy_to_gpu_ring() placed in a GPU ring");
     }
     return *(it - 1);
   }

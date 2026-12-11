@@ -4,6 +4,7 @@
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/latency.h"
 #include "ocudu_gpu_channel/processing.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -29,9 +31,10 @@ void usage()
             << "    OCG_BENCH_REFRESH=1  rewrite every input batch on the CPU before each call\n"
             << "                         (live inputs are fresh ring data, not a reused buffer)\n"
             << "    OCG_BENCH_THREADS=1  one thread per RX node, concurrently, as the broker does\n"
-            << "    OCG_BENCH_GPU_RING=1 copy each TX port's window to its GPU ring outside\n"
-            << "                         the call, so the call copies no input samples; with\n"
-            << "                         OCG_BENCH_THREADS=1 one more thread per TX port does the copies\n"
+            << "  Where nodes read GPU rings (CUDA backend, copied host memory), the bench copies\n"
+            << "  each TX port's window to its GPU ring outside the call, as the broker's puller\n"
+            << "  does, and reports the copy as gpu_ring_copy_us; with OCG_BENCH_THREADS=1 one\n"
+            << "  more thread per TX port does the copies. OCG_BENCH_REFRESH=1 is refused there.\n"
             << "    OCG_BENCH_GPU_RING_CHUNKS=k  copy each window to the GPU ring in k parts (default 1)\n";
 }
 
@@ -191,9 +194,18 @@ int main(int argc, char** argv)
     }
     std::mutex record_mutex;
 
-    // One GPU ring per TX port, holding that port's window. The
-    // copy to the GPU ring is timed apart from the call.
-    const bool gpu_ring = env_on("OCG_BENCH_GPU_RING");
+    // One GPU ring per TX port that a node reading GPU rings takes samples
+    // from, holding that port's window. The bench copies each window to its GPU
+    // ring where the broker's puller would, outside the call, and times the
+    // copy apart from the call.
+    std::vector<std::string> gpu_ring_devices;
+    for (const auto& lane : resolved.lanes) {
+      if (processor->reads_gpu_ring(lane.dst_node) &&
+          std::find(gpu_ring_devices.begin(), gpu_ring_devices.end(), lane.src_device) == gpu_ring_devices.end()) {
+        gpu_ring_devices.push_back(lane.src_device);
+      }
+    }
+    const bool gpu_ring = !gpu_ring_devices.empty();
     std::size_t gpu_ring_chunks = 1;
     if (const char* value = std::getenv("OCG_BENCH_GPU_RING_CHUNKS"); value != nullptr) {
       gpu_ring_chunks = std::stoul(value);
@@ -217,14 +229,15 @@ int main(int argc, char** argv)
     };
     if (gpu_ring) {
       if (refresh) {
-        throw std::invalid_argument("OCG_BENCH_GPU_RING reads each TX port's own buffer; OCG_BENCH_REFRESH does not");
+        throw std::invalid_argument(
+            "these nodes read GPU rings, which hold each TX port's own buffer; OCG_BENCH_REFRESH writes other buffers");
       }
-      std::cout << "bench_gpu_ring,chunks=" << gpu_ring_chunks << "\n";
-      for (const auto& device : config.devices) {
-        processor->register_gpu_ring(latest_tx.at(device.id));
+      std::cout << "bench_gpu_ring,ports=" << gpu_ring_devices.size() << ",chunks=" << gpu_ring_chunks << "\n";
+      for (const auto& device : gpu_ring_devices) {
+        processor->register_gpu_ring(latest_tx.at(device));
       }
-      for (const auto& device : config.devices) {
-        processor->copy_to_gpu_ring(latest_tx.at(device.id));
+      for (const auto& device : gpu_ring_devices) {
+        processor->copy_to_gpu_ring(latest_tx.at(device));
       }
     }
 
@@ -326,8 +339,8 @@ int main(int argc, char** argv)
           }
         });
       }
-      if (gpu_ring) {
-        for (const auto& device : config.devices) {
+      for (const auto& device : config.devices) {
+        if (std::find(gpu_ring_devices.begin(), gpu_ring_devices.end(), device.id) != gpu_ring_devices.end()) {
           workers.emplace_back([&, samples = &latest_tx.at(device.id), rate = device.sample_rate_hz] {
             const auto period = std::chrono::nanoseconds(
                 static_cast<std::int64_t>(static_cast<double>(samples->size()) / static_cast<double>(rate) * 1e9));
@@ -348,10 +361,8 @@ int main(int argc, char** argv)
     } else {
       auto next = std::chrono::steady_clock::now();
       for (std::uint64_t slot = 0; std::chrono::steady_clock::now() < deadline; ++slot) {
-        if (gpu_ring) {
-          for (const auto& device : config.devices) {
-            copy_to_gpu_ring(latest_tx.at(device.id));
-          }
+        for (const auto& device : gpu_ring_devices) {
+          copy_to_gpu_ring(latest_tx.at(device));
         }
         for (const auto& node : resolved.nodes) {
           run_slot(node, slot);
@@ -399,9 +410,7 @@ int main(int argc, char** argv)
     // The host-memory mode the CUDA backend actually ran (runtime.cuda_host_memory
     // after auto resolution), so an A/B run cannot silently measure the wrong one.
     std::cout << "cuda_zero_copy," << (processor->last_timings().zero_copy ? 1 : 0) << "\n";
-    if (gpu_ring) {
-      std::cout << "cuda_gpu_ring," << (processor->last_timings().gpu_ring ? 1 : 0) << "\n";
-    }
+    std::cout << "cuda_gpu_ring," << (processor->last_timings().gpu_ring ? 1 : 0) << "\n";
     std::cout << "cuda_status," << ocg::backend_status() << "\n";
     std::cout << "iterations," << iterations << "\n";
     std::cout << "raw_cf32_full_duplex_bits_per_device,rate_hz,bits_per_second\n";
@@ -431,6 +440,8 @@ int main(int argc, char** argv)
                   << total << "\n";
       }
     }
+    // The GPU rings go before the buffers they copy from.
+    processor->release_gpu_rings();
   } catch (const std::exception& e) {
     std::cerr << "event=fatal error=\"" << e.what() << "\"\n";
     return 1;

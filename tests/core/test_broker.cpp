@@ -675,17 +675,24 @@ void scenario_relay_knobs_bit_identical()
 }
 
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
-// runtime.cuda_gpu_ring must not change the relayed stream. The TX rings hold
-// ten batches and the relay runs for hundreds, so windows wrap in the rings
-// many times and the kernels read them from the wrap extension of the GPU
-// rings.
-void compare_gpu_ring_relay(const ocg::TopologyConfig& config, const char* backend)
+// With copied host memory the nodes on the GPU channel path read GPU rings.
+// With mapped host memory the kernels read the same windows in place from the
+// TX rings, and no GPU ring exists. The two relays must give the same stream.
+// The TX rings hold ten batches and the relay runs for hundreds, so windows
+// wrap in the rings many times and the kernels read them from the wrap
+// extension of the GPU rings.
+void compare_gpu_ring_relay(const ocg::TopologyConfig& config, const char* name)
 {
-  const auto base = run_parity_relay(config);
-  auto ring_config = config;
-  ring_config.runtime.cuda_gpu_ring = true;
+  auto copied = config;
+  copied.runtime.backend = ocg::Backend::Cuda;
+  copied.runtime.cuda_host_memory = ocg::CudaHostMemory::Copy;
+  auto mapped = copied;
+  mapped.runtime.cuda_host_memory = ocg::CudaHostMemory::ZeroCopy;
+  ocg::BrokerStats mapped_stats;
+  const auto base = run_parity_relay(mapped, &mapped_stats);
+  require(mapped_stats.gpu_ring_copies == 0, "GPU ring relay: mapped host memory copied to a GPU ring");
   ocg::BrokerStats stats;
-  const auto ringed = run_parity_relay(ring_config, &stats);
+  const auto ringed = run_parity_relay(copied, &stats);
   require(stats.gpu_ring_copies > 0, "GPU ring relay: no message was copied to a GPU ring");
   std::size_t compared = 0;
   for (std::size_t d = 0; d != 4; ++d) {
@@ -695,14 +702,74 @@ void compare_gpu_ring_relay(const ocg::TopologyConfig& config, const char* backe
     for (std::size_t i = 0; i != n; ++i) {
       if (base[d][i].i != ringed[d][i].i || base[d][i].q != ringed[d][i].q) {
         std::cerr << "port " << d << " sample " << i << " differs\n";
-        require(false, "the GPU ring changed the RX stream");
+        require(false, "the GPU rings changed the RX stream");
       }
     }
     compared += n;
   }
-  std::cout << "GPU ring relay parity (" << backend << "): " << compared << " samples bit-identical across 4 ports, "
-            << stats.gpu_ring_copies << " messages copied, stream hash=" << std::hex
-            << relay_stream_hash(ringed, 23040) << std::dec << "\n";
+  std::cout << "GPU ring relay parity (" << name << "): " << compared
+            << " samples bit-identical to mapped host memory across 4 ports, " << stats.gpu_ring_copies
+            << " messages copied, stream hash=" << std::hex << relay_stream_hash(ringed, 23040) << std::dec << "\n";
+}
+
+// Four one-port radios in two pairs. `chain_to_gnb_a` is the model chain of
+// the lane into gnb_a; every other lane starts with tdl.
+ocg::TopologyConfig make_two_pair_config(const char* chain_to_gnb_a)
+{
+  const std::string tdl = "      - type: tdl\n        taps:\n          - delay_samples: 0.0\n"
+                          "            gain_db: -3.0\n            phase_rad: 0.4\n";
+  std::string text = R"yaml(runtime:
+  backend: cuda
+  cuda_host_memory: copy
+  batch_samples: 23040
+  queue_samples: 230400
+devices:
+  - id: gnb_a
+    role: gnb
+    sample_rate_hz: 23040000
+    tx_endpoint: tcp://127.0.0.1:25720
+    rx_endpoint: tcp://127.0.0.1:25721
+  - id: ue_a
+    role: ue
+    sample_rate_hz: 23040000
+    tx_endpoint: tcp://127.0.0.1:25722
+    rx_endpoint: tcp://127.0.0.1:25723
+  - id: gnb_b
+    role: gnb
+    sample_rate_hz: 23040000
+    tx_endpoint: tcp://127.0.0.1:25724
+    rx_endpoint: tcp://127.0.0.1:25725
+  - id: ue_b
+    role: ue
+    sample_rate_hz: 23040000
+    tx_endpoint: tcp://127.0.0.1:25726
+    rx_endpoint: tcp://127.0.0.1:25727
+links:
+  - from: gnb_a
+    to: ue_a
+    model: m
+  - from: ue_a
+    to: gnb_a
+    model: to_gnb_a
+  - from: gnb_b
+    to: ue_b
+    model: m
+  - from: ue_b
+    to: gnb_b
+    model: m
+models:
+  m:
+    chain:
+)yaml";
+  text += tdl + "  to_gnb_a:\n    chain:\n" + chain_to_gnb_a;
+  const std::string file = "/tmp/ocg-test-gpu-ring-pairs-" + std::to_string(::getpid()) + ".yaml";
+  {
+    std::ofstream out(file);
+    out << text;
+  }
+  auto loaded = ocg::load_config_file(file);
+  std::remove(file.c_str());
+  return loaded;
 }
 
 void scenario_gpu_ring_relay_bit_identical()
@@ -716,75 +783,156 @@ void scenario_gpu_ring_relay_bit_identical()
   std::remove(path.c_str());
   config.runtime.backend = ocg::Backend::Cuda;
   config.runtime.cuda_host_memory = ocg::CudaHostMemory::Copy;
-  compare_gpu_ring_relay(config, "cuda");
-  // Whether a processor for `topology` takes a GPU ring.
-  const auto registers = [](const ocg::TopologyConfig& topology) {
+  compare_gpu_ring_relay(config, "two 2x2 nodes");
+
+  const char* tdl_chain = "      - type: tdl\n        taps:\n          - delay_samples: 0.0\n"
+                          "            gain_db: 0.0\n            phase_rad: 0.0\n";
+  // A lane that does not start with tdl puts its node on the host staging
+  // path, which shapes the input on the CPU.
+  const char* staged_chain = "      - type: path_loss\n        path_loss_db: 3.0\n";
+
+  // Which nodes read GPU rings, and whether the processor takes one.
+  struct Probe {
+    bool gnb_a = false;
+    bool ue_a = false;
+    bool registers = false;
+  };
+  const auto probe = [](const ocg::TopologyConfig& topology) {
     ocg::ChannelStateManager channel_state;
     auto processor = ocg::create_channel_processor(topology, channel_state);
+    Probe result;
+    result.gnb_a = processor->reads_gpu_ring("gnb_a");
+    result.ue_a = processor->reads_gpu_ring("ue_a");
     ocg::IqBuffer storage(4096);
     try {
       processor->register_gpu_ring(storage);
+      result.registers = true;
     } catch (const std::exception&) {
-      return false;
     }
     processor->release_gpu_rings();
-    return true;
+    return result;
   };
-  // With mapped host memory the kernels read the caller's samples in place,
-  // so a GPU ring is refused. The same topology is accepted with copied memory.
-  require(registers(config), "a GPU ring registers with copied host memory");
-  auto mapped = config;
-  mapped.runtime.cuda_host_memory = ocg::CudaHostMemory::ZeroCopy;
-  require(!registers(mapped), "a GPU ring is refused with mapped host memory");
-  // A node whose edges do not start with a tdl step shapes its input on the
-  // CPU (host staging) and reads nothing from a GPU ring, so a GPU ring is
-  // refused. The same topology is accepted once the chain starts with tdl.
-  const auto two_radios = [](const char* chain) {
-    const std::string text = std::string(R"yaml(runtime:
-  backend: cuda
-  cuda_host_memory: copy
-  batch_samples: 23040
-  queue_samples: 230400
-devices:
-  - id: gnb0
-    role: gnb
-    sample_rate_hz: 23040000
-    tx_endpoint: tcp://127.0.0.1:25720
-    rx_endpoint: tcp://127.0.0.1:25721
-  - id: ue0
-    role: ue
-    sample_rate_hz: 23040000
-    tx_endpoint: tcp://127.0.0.1:25722
-    rx_endpoint: tcp://127.0.0.1:25723
-links:
-  - from: gnb0
-    to: ue0
-    model: m
-  - from: ue0
-    to: gnb0
-    model: m
-models:
-  m:
-    chain:
-)yaml") + chain;
-    const std::string file = "/tmp/ocg-test-gpu-ring-chain-" + std::to_string(::getpid()) + ".yaml";
+  const auto all_tdl = make_two_pair_config(tdl_chain);
+  const auto mixed = make_two_pair_config(staged_chain);
+  {
+    const Probe p = probe(all_tdl);
+    require(p.gnb_a && p.ue_a && p.registers, "copied host memory: nodes on the GPU channel path read GPU rings");
+  }
+  {
+    // Mapped host memory: the kernels read the caller's samples in place.
+    auto mapped = all_tdl;
+    mapped.runtime.cuda_host_memory = ocg::CudaHostMemory::ZeroCopy;
+    const Probe p = probe(mapped);
+    require(!p.gnb_a && !p.ue_a && !p.registers, "mapped host memory: no node reads a GPU ring and none registers");
+  }
+  {
+    const Probe p = probe(mixed);
+    require(!p.gnb_a && p.ue_a && p.registers,
+            "a node on the host staging path reads no GPU ring; the other nodes still do");
+  }
+  {
+    auto cpu = all_tdl;
+    cpu.runtime.backend = ocg::Backend::Cpu;
+    const Probe p = probe(cpu);
+    require(!p.gnb_a && !p.ue_a && !p.registers, "the CPU backend has no GPU ring");
+  }
+
+  // A node that reads GPU rings has no other input: samples that lie in no GPU
+  // ring are refused, not copied in the call. The same call is served once the
+  // samples are in a GPU ring.
+  {
+    ocg::IqBuffer input(23040, ocg::IqSample{0.25F, -0.5F});
+    ocg::IqBuffer output(23040);
+    const std::vector<ocg::SuperpositionInput> lanes = {
+        {.link_key = "gnb_a>ue_a:m", .model = &all_tdl.models.at("m"), .samples = input}};
+    std::string refusal;
     {
-      std::ofstream out(file);
-      out << text;
+      ocg::ChannelStateManager channel_state;
+      auto processor = ocg::create_channel_processor(all_tdl, channel_state);
+      try {
+        processor->process_superposition("ue_a", lanes, nullptr, 23040000, std::span<ocg::IqSample>(output));
+      } catch (const std::exception& e) {
+        refusal = e.what();
+      }
     }
-    auto loaded = ocg::load_config_file(file);
-    std::remove(file.c_str());
-    return loaded;
-  };
-  require(registers(two_radios("      - type: tdl\n        taps:\n          - delay_samples: 0.0\n"
-                               "            gain_db: 0.0\n            phase_rad: 0.0\n")),
-          "a GPU ring registers when the chain starts with tdl");
-  require(!registers(two_radios("      - type: awgn\n        noise_power: 0.25\n")),
-          "a GPU ring is refused when a node uses host staging");
-  // The CPU backend has no GPU ring.
-  auto cpu = config;
-  cpu.runtime.backend = ocg::Backend::Cpu;
-  require(!registers(cpu), "a GPU ring is refused by the CPU backend");
+    require(refusal.find("outside every GPU ring") != std::string::npos,
+            "input samples outside every GPU ring are refused");
+    ocg::ChannelStateManager channel_state;
+    auto processor = ocg::create_channel_processor(all_tdl, channel_state);
+    processor->register_gpu_ring(input);
+    processor->copy_to_gpu_ring(input);
+    processor->process_superposition("ue_a", lanes, nullptr, 23040000, std::span<ocg::IqSample>(output));
+    require(processor->last_timings().gpu_ring, "the window read its input from a GPU ring");
+    require(output[100].i != 0.0F || output[100].q != 0.0F, "the window produced samples from the GPU ring");
+    processor->release_gpu_rings();
+  }
+
+  // A node on the GPU channel path names every source window in the source
+  // pointer table, which holds 128. With copied host memory a node with more
+  // source ports is refused at start. Mapped host memory packs such a node's
+  // sources and takes it.
+  {
+    const auto fan_in = [](std::size_t sources, ocg::CudaHostMemory memory) {
+      ocg::TopologyConfig config;
+      config.runtime.backend = ocg::Backend::Cuda;
+      config.runtime.cuda_host_memory = memory;
+      config.runtime.batch_samples_auto = false;
+      config.runtime.batch_samples = 1024;
+      config.runtime.queue_samples = 8192;
+      const auto endpoint = [](std::size_t k) { return "tcp://127.0.0.1:" + std::to_string(26000 + k); };
+      config.devices.push_back({.id = "rx", .role = "gnb", .sample_rate_hz = 23040000,
+                                .tx_endpoint = endpoint(0), .rx_endpoint = endpoint(1)});
+      for (std::size_t s = 0; s != sources; ++s) {
+        const std::string id = "tx" + std::to_string(s);
+        config.devices.push_back({.id = id, .role = "ue", .sample_rate_hz = 23040000,
+                                  .tx_endpoint = endpoint(2 * s + 2), .rx_endpoint = endpoint(2 * s + 3)});
+        config.links.push_back({.from = id, .to = "rx", .model = "clean"});
+      }
+      ocg::ModelConfig model;
+      model.id = "clean";
+      model.chain.push_back({.type = ocg::ModelStepType::Tdl,
+                             .params = {},
+                             .taps = {{.delay_samples = 0.0, .gain_db = 0.0, .phase_rad = 0.0}},
+                             .taps_declared = true});
+      config.models.emplace(model.id, model);
+      return config;
+    };
+    const auto prepare_error = [](const ocg::TopologyConfig& topology) {
+      try {
+        ocg::ChannelStateManager channel_state;
+        (void)ocg::create_channel_processor(topology, channel_state);
+      } catch (const std::exception& e) {
+        return std::string(e.what());
+      }
+      return std::string();
+    };
+    require(prepare_error(fan_in(128, ocg::CudaHostMemory::Copy)).empty(),
+            "copied host memory takes a node with 128 source ports");
+    require(prepare_error(fan_in(129, ocg::CudaHostMemory::Copy)).find("takes at most 128") != std::string::npos,
+            "copied host memory refuses a node with 129 source ports");
+    require(prepare_error(fan_in(129, ocg::CudaHostMemory::ZeroCopy)).empty(),
+            "mapped host memory takes a node with 129 source ports");
+  }
+
+  // The mixed topology relays the same stream as with mapped host memory: the
+  // node on the host staging path reads the TX ring of a port that also has a
+  // GPU ring.
+  compare_gpu_ring_relay(mixed, "one node on host staging");
+
+  // GPU rings read every window in place; the broker refuses the knob that
+  // copies windows out of the TX rings.
+  ::setenv("OCG_BROKER_FEWER_COPIES", "0", 1);
+  std::string knob_refusal;
+  try {
+    ocg::ChannelStateManager channel_state;
+    ocg::Broker broker(all_tdl, channel_state);
+    (void)broker.run(std::chrono::milliseconds(50));
+  } catch (const std::exception& e) {
+    knob_refusal = e.what();
+  }
+  ::unsetenv("OCG_BROKER_FEWER_COPIES");
+  require(knob_refusal.find("OCG_BROKER_FEWER_COPIES=0") != std::string::npos,
+          "OCG_BROKER_FEWER_COPIES=0 is refused with GPU rings");
 }
 #endif
 

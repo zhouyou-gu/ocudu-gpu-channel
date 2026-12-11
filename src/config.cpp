@@ -140,8 +140,6 @@ void apply_runtime(RuntimeConfig& runtime, const std::string& key, const std::st
     runtime.cuda_host_memory = parse_cuda_host_memory(value);
   } else if (key == "cuda_stream_priority") {
     runtime.cuda_stream_priority = parse_cuda_stream_priority(value);
-  } else if (key == "cuda_gpu_ring") {
-    runtime.cuda_gpu_ring = parse_bool(value, key);
   } else if (key == "pacing") {
     runtime.pacing = parse_bool(value, key);
   } else if (key == "pacing_recovery_ppm") {
@@ -817,9 +815,6 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
   }
   if (config.runtime.cuda_prep_threads == 0) {
     errors.emplace_back("runtime.cuda_prep_threads must be greater than zero");
-  }
-  if (config.runtime.cuda_gpu_ring && config.runtime.backend != Backend::Cuda) {
-    errors.emplace_back("runtime.cuda_gpu_ring requires runtime.backend: cuda");
   }
 
   std::set<std::string> device_ids;

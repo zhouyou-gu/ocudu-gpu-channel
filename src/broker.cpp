@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #include <zmq.h>
 #include <cstdlib>
@@ -481,10 +482,11 @@ struct PortRuntime {
   SocketPtr rx_rep;
   IqRing tx_ring;
   std::mutex ring_mutex;
-  // runtime.cuda_gpu_ring: this port's TX ring has a GPU ring, and
+  // This port's TX ring has a GPU ring, because a node that reads GPU rings
+  // (ChannelProcessor::reads_gpu_ring) has a lane from this port.
   // `gpu_sequence` is the sequence number up to which its samples are in the
-  // GPU ring. The puller stores it after each copy; a producer takes it, not
-  // the ring's own frontier, as the end of the samples it may use.
+  // GPU ring. The puller stores it after each copy; every producer takes it,
+  // not the ring's own frontier, as the end of the samples it may use.
   bool gpu_ring = false;
   std::atomic<std::uint64_t> gpu_sequence{0};
   RingProgress tx_room_changed;
@@ -787,12 +789,27 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
 
   AtomicStats stats;
 
-  // runtime.cuda_gpu_ring: every window is read in place, also one that wraps,
+  // Lowering and lane expansion both come from resolve_topology(), so the
+  // broker, the CPU backend and the CUDA backend read one definition of the
+  // lane set, the lane order and the per-lane state keys. Deriving that here
+  // instead would be a silent divergence: the relay would still produce IQ, it
+  // just would not be the y = Hx the topology described.
+  const ResolvedTopology resolved = resolve_topology(config_);
+
+  // A TX port gets a GPU ring when a node that reads GPU rings has a lane from
+  // it. Every window of such a port is read in place, also one that wraps,
   // because a GPU ring holds samples only at the positions of its TX ring. The
-  // wrap extension of a TX ring is therefore the longest window any node takes.
-  const bool gpu_ring = config_.runtime.cuda_gpu_ring;
+  // wrap extension of its TX ring is therefore the longest window any node
+  // takes.
+  std::unordered_set<std::string> gpu_ring_ports;
+  for (const auto& lane : resolved.lanes) {
+    if (processor_->reads_gpu_ring(lane.dst_node)) {
+      gpu_ring_ports.insert(lane.src_device);
+    }
+  }
+  const bool gpu_ring = !gpu_ring_ports.empty();
   if (gpu_ring && !knobs.fewer_copies) {
-    throw std::runtime_error("runtime.cuda_gpu_ring reads windows in place; OCG_BROKER_FEWER_COPIES=0 does not");
+    throw std::runtime_error("GPU rings read windows in place; OCG_BROKER_FEWER_COPIES=0 does not");
   }
   std::size_t wrap_extension = 0;
   if (gpu_ring) {
@@ -821,7 +838,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     port->batch = resolve_batch_samples(config_.runtime, device.sample_rate_hz);
     port->queue_samples =
         device.tx_queue_samples != 0 ? device.tx_queue_samples : config_.runtime.queue_samples;
-    port->tx_ring.reset(port->queue_samples, wrap_extension);
+    port->gpu_ring = gpu_ring_ports.count(device.id) != 0;
+    port->tx_ring.reset(port->queue_samples, port->gpu_ring ? wrap_extension : 0);
     if (!capture_.directory.empty() && capture_.samples_per_port > 0) {
       port->capture_limit = capture_.samples_per_port;
       port->capture_skip = capture_.skip_samples;
@@ -854,13 +872,6 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
               << " rx_bind=" << device.rx_endpoint << "\n";
     ports.push_back(std::move(port));
   }
-
-  // Lowering and lane expansion both come from resolve_topology(), so the
-  // broker, the CPU backend and the CUDA backend read one definition of the
-  // lane set, the lane order and the per-lane state keys. Deriving that here
-  // instead would be a silent divergence: the relay would still produce IQ, it
-  // just would not be the y = Hx the topology described.
-  const ResolvedTopology resolved = resolve_topology(config_);
 
   std::unordered_map<std::string, std::size_t> port_by_id;
   port_by_id.reserve(ports.size());
@@ -977,15 +988,15 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
   for (std::size_t l = 0; l != links.size(); ++l) {
     port_outgoing[links[l].src_index].push_back(l);
   }
-  // One GPU ring per TX port that a lane reads.
+  // One GPU ring per TX port that a node reading GPU rings has a lane from.
   if (gpu_ring) {
     for (std::size_t d = 0; d != ports.size(); ++d) {
-      if (!port_outgoing[d].empty()) {
+      if (ports[d]->gpu_ring) {
         processor_->register_gpu_ring(ports[d]->tx_ring.storage());
-        ports[d]->gpu_ring = true;
       }
     }
-    std::cout << "event=gpu_ring wrap_extension_samples=" << wrap_extension << "\n";
+    std::cout << "event=gpu_ring ports=" << gpu_ring_ports.size() << " wrap_extension_samples=" << wrap_extension
+              << "\n";
   }
 
   // Resolve each destination node to the unique physical-link controls that

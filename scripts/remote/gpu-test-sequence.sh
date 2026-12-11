@@ -34,13 +34,15 @@
 # -- two UEs, one gNB; ocudu-multi-gnb-smoke.sh -- two gNBs, two cells) and are
 # not part of this sequence.
 #
-# GPU_SEQUENCE_GPU_RING=1 runs the brokers of stages 3 to 9 with
-# runtime.cuda_gpu_ring on and copied host memory, and requires that every
-# such stage copied messages to GPU rings. Stage 4 keeps the GPU ring off: its
-# AWGN chain has no leading tdl step, so its nodes use host staging, which
-# refuses a GPU ring. GPU_SEQUENCE_TIMING=1 prints each
-# broker's whole-run time of the processing call per node, and with the GPU
-# ring the time of the puller's copy per port.
+# GPU_SEQUENCE_HOST_MEMORY=<copy|zero_copy> runs the brokers of stages 3 to 9
+# with that runtime.cuda_host_memory instead of the default of the GPU.
+# A broker that set up GPU rings must have copied messages to them.
+# GPU_SEQUENCE_GPU_RING=1 also requires that every broker of stages 3 to 9 set
+# GPU rings up, which copied host memory gives (the default on a discrete GPU).
+# Stage 4 is exempt: its AWGN chain has no leading tdl step, so its nodes use
+# host staging and read no GPU ring. GPU_SEQUENCE_TIMING=1 prints each broker's
+# whole-run time of the processing call per node, and with GPU rings the time
+# of the puller's copy per port.
 #
 # Run as a Bash script: scripts/remote/gpu-test-sequence.sh
 set -euo pipefail
@@ -61,7 +63,7 @@ rsync -az --delete \
   "${repo_root}/" "${REMOTE_USER}@${REMOTE_HOST}:${remote_dest}/"
 
 remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${REMOTE_PROJECT_ROOT}" "${REMOTE_BUILDS_ROOT}" \
-  "${GPU_SEQUENCE_GPU_RING:-0}" "${GPU_SEQUENCE_TIMING:-0}" <<'REMOTE'
+  "${GPU_SEQUENCE_GPU_RING:-0}" "${GPU_SEQUENCE_TIMING:-0}" "${GPU_SEQUENCE_HOST_MEMORY:-}" <<'REMOTE'
 set -uo pipefail
 
 workspace="$1"
@@ -69,6 +71,7 @@ project_root="$2"
 builds_root="$3"
 gpu_ring="${4:-0}"
 print_timing="${5:-0}"
+host_memory="${6:-}"
 
 expand_remote_path() {
   case "$1" in
@@ -95,20 +98,23 @@ mkdir -p "${cuda_build}"
 fail() { echo "GPU TEST SEQUENCE FAILED: $1" >&2; exit 1; }
 
 # The topology a stage's broker runs: the stage's own file, or with
-# GPU_SEQUENCE_GPU_RING=1 a copy with the GPU ring on.
+# GPU_SEQUENCE_HOST_MEMORY a copy with that host memory.
 broker_topology() {
-  if [[ "${gpu_ring}" != "1" ]]; then
+  if [[ -z "${host_memory}" ]]; then
     printf '%s\n' "$1"
     return
   fi
   local copy; copy="$(mktemp --suffix=.yaml)"
-  awk '{print} /^runtime:/{print "  cuda_gpu_ring: true"; print "  cuda_host_memory: copy"}' "$1" > "${copy}"
+  awk -v mode="${host_memory}" '{print} /^runtime:/{print "  cuda_host_memory: " mode}' "$1" > "${copy}"
   printf '%s\n' "${copy}"
 }
 
 # $1 label  $2 broker log
 report_broker() {
   if [[ "${gpu_ring}" == "1" ]]; then
+    grep -q 'event=gpu_ring ports=[1-9]' "$2" || fail "$1: the broker set up no GPU ring"
+  fi
+  if grep -q 'event=gpu_ring ports=' "$2"; then
     grep -q 'event=gpu_ring_copy_summary .* n=[1-9]' "$2" || fail "$1: no message was copied to a GPU ring"
   fi
   if [[ "${print_timing}" == "1" ]]; then
@@ -430,7 +436,7 @@ write_topology "${awgn_topo}" "      - type: awgn
 # Unit-power tone + AWGN noise_power 0.25 -> sink avg_power ~= 1.25.
 requested_gpu_ring="${gpu_ring}"
 if [[ "${gpu_ring}" == "1" ]]; then
-  echo "    AWGN relay: host staging path, run without the GPU ring"
+  echo "    AWGN relay: host staging path, no GPU ring required"
   gpu_ring=0
 fi
 run_relay_check "AWGN relay" "${awgn_topo}" 1.25 0.05
