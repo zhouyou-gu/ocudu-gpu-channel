@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- Branch `proto/gpu-ring` (from `cacb1b9`) adds a GPU ring per TX port behind `runtime.cuda_gpu_ring`, default off, and is merged into local `main` (user decision, 2026-12-11). Default output is bit-identical to `cacb1b9`; it is not pushed.
+
 - The channel state manager checks channel update requests and is created by the application (`bb8e223`, merged into `main` and pushed on 2026-12-08). Output is bit-identical to `e362524`.
 
 - Branch `feat/channel-state-manager` (from `0da9653`, local only) carries the channel state manager work under a user-approved plan. All seven stages are merged into `main` and pushed (`9875d94`). With pruning off, the relay stream and processor output are bit-identical to `0da9653`, except after an update on a fixed-matrix link, which `6509d6d` corrects. A node still waits for every edge.
@@ -53,6 +55,8 @@
 
 ## Current Capabilities and Limits
 
+- `runtime.cuda_gpu_ring` copies each TX port's samples to the GPU once, in the puller. It is refused with the CPU backend, mapped host memory or host staging, and it slows calls on the Spark.
+- A traced run (`nsys --trace=cuda`) of the threaded bench with the GPU ring hung in 4 of 30 runs, inside `libcupti`; 0 of 60 hung without the trace tool. No live radio run used the option.
 - Rank-1 2×1/4×1 DL MISO and 1×2/1×4 UL SIMO work through the CUDA broker with a one-port srsUE. Synthetic captures prove multi-branch computation; the tested live DL radiates only gNB port 0, so live DL evidence is a scalar check.
 - Identical and gain/phase-only matrix updates preserve CPU/CUDA history. Delay/layout changes reset history and warmup. Control delays are limited to 1023 samples with a 1031-sample device ring; dynamic CUDA matrices require the device-channel route.
 - Sionna RT integration and one multi-gNB dashboard are merged. Delivery freshness uses two seconds; scheduler freshness remains five seconds. Connected, stale, empty and disconnected feeds are distinct.
@@ -67,6 +71,7 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| GPU ring per TX port, 2026-12-11, `proto/gpu-ring` | RTX 5090: CPU/CUDA CTest 16/16 each, ThreadSanitizer 16/16, GPU sequence passed with the option off and on, 135 default fingerprints equal `cacb1b9`, 27/27 GPU ring fingerprints equal default CUDA. Spark: CTest 15/16 each, same fingerprint results, GPU sequence passed off and on | ThreadSanitizer does not reach the CUDA-only path; no live radio run; Spark `cpu_parallel` fails as on `cacb1b9`; the option is slower than mapped memory on the Spark; [report](docs/reports/performance/2026-12-11-gpu-ring/README.md) |
 | Merged #22 and #23, 2026-12-03 | RTX 5090: CPU/CUDA CTest 15/15 each, GPU sequence 9/9, 222 Python tests, frontend and strict documentation checks. Spark: CTest 14/15 each, GPU sequence stages 3–9. Default output bit-identical to `c3753c0` on 10 topologies; pruned output equals #22 alone and is unchanged at 1–8 host-prep workers | Spark `cpu_parallel` fails as on `c3753c0`; live radio gates and performance not rerun; evidence in ignored `validation/pr-merge-20261203/` |
 | Interference pruning, 2026-11-24 | CPU/CUDA CTest 14/14 each; `compute-sanitizer` 0 errors; 83 Python tests and publication checks passed; 3-repeat RTX 5090 benchmark (up to 4.0× gNB / 3.1× UE speedup) and live 2-cell OCUDU+srsUE `off`/`drop`/`fold` interop passed | Live runs recorded 2–6 startup starvations; strict real-time qualification unchanged; [report](docs/reports/performance/2026-11-24-interference-pruning/README.md) |
 | CUDA host-prep workers, 2026-11-24 | CPU/CUDA CTest 14/14 each (`cuda_prep_parallel` bit-exact); `compute-sanitizer` 0 errors; 3-repeat RTX 5090 benchmark (2.2–3.9× `host_prep` speedup, up to 2.72× `call_p99`) and live 2-cell OCUDU+srsUE `thr=1`/`8` passed | Live runs recorded 2–6 startup starvations; strict real-time qualification unchanged; [report](docs/reports/performance/2026-11-24-cuda-prep-threads/README.md) |
@@ -89,6 +94,19 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### GPU ring per TX port — 2026-12-11
+
+- Prototype on `proto/gpu-ring`: bench and fingerprint tool read input from GPU rings. RTX 5090: 27/27 fingerprints equal default CUDA, and the serial call median fell from 232 µs to 60 µs with 16 sources.
+- `IqRing` gained a wrap extension and `stored()`, so a wrapped window is one block on host and GPU. A randomised test checks every view against a second buffer updated only through `stored()`.
+- Broker: the puller copies each message to the port's GPU ring, then advances `gpu_sequence`, which producers take as the end of usable samples. `process_window` fills the source pointer table and skips packing and the input copy.
+- No fallback, on the user's instruction: the option is refused by name with the CPU backend, mapped host memory, host staging, `OCG_BROKER_FEWER_COPIES=0` and more than 128 sources. Tests cover the first three.
+- Mutation probe: without the wrap-extension copy in `stored()`, the CUDA `ring` and `broker` tests fail at the first wrapped window. `src/ring.cpp` was restored afterwards.
+- Final checks passed on RTX 5090 and Spark (validation record). Broker relay stages on RTX 5090: call median fell 10–40 µs per node with zero starvations; on the Spark the option is slower than mapped memory.
+- Two traced runs of the threaded sweep hung. Under a debugger 4 of 30 traced runs hung with every busy thread inside `libcupti`; 0 of 60 untraced and 0 of 30 traced base runs hung.
+- The bench's copy threads shared the calls' accounting lock, which cut `one-to-n_N16` to 142,392 of 170,000 calls. With a separate lock the row keeps the rate; the report's threaded table is from runs after that fix.
+- Added the [design page](docs/development/designs/gpu-ring.md), the [report](docs/reports/performance/2026-12-11-gpu-ring/README.md), reference and testing text, script switches `FINGERPRINT_GPU_RING`, `GPU_SEQUENCE_GPU_RING`, `GPU_SEQUENCE_TIMING`, `PERF_FANIN_BENCH_ENV`, and the vocabulary entry "GPU ring". Strict documentation build passes.
+- The user approved the commit and the merge into `main` on 2026-12-11 and set aside a live radio run with the option and a time limit for the sweep's trace step. A push needs the user's word.
 
 ### Channel state manager — 2026-12-07
 

@@ -4,6 +4,7 @@
 #include "ocudu_gpu_channel/iq.h"
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -52,6 +53,8 @@ struct ProcessorTimings {
   double host_prep_us = 0.0;
   double host_out_us = 0.0;
   double call_us = 0.0;
+  // True when the most recent CUDA call read its input samples from GPU rings.
+  bool gpu_ring = false;
   // Lanes whose tap state on the device was rebuilt in the most recent CUDA
   // call. Each costs a copy from the device, a stream synchronisation and a
   // copy back.
@@ -147,6 +150,27 @@ public:
     process_superposition(dst_key, inputs, rx_model, sample_rate_hz,
                           std::span<std::span<IqSample>>(rows));
   }
+
+  // GPU rings (runtime.cuda_gpu_ring). A GPU ring holds the samples of
+  // `storage` at the same positions in GPU memory. Once any GPU ring is
+  // registered, a window on the GPU channel path reads each input window from
+  // the GPU ring of the storage its samples lie in, and copies no input samples
+  // to the GPU in the call. The caller copies samples to the GPU ring with
+  // copy_to_gpu_ring() before a window reads them; the call returns when they
+  // are in GPU memory. register_gpu_ring() and release_gpu_rings() are called
+  // while no window runs; copy_to_gpu_ring() may run from one thread per GPU
+  // ring alongside windows. `storage` must stay in place until
+  // release_gpu_rings(). A backend without GPU memory has no GPU ring: it
+  // refuses the first two, and has nothing to release.
+  virtual void register_gpu_ring(std::span<const IqSample> /*storage*/)
+  {
+    throw std::runtime_error(std::string("the ") + backend_name() + " backend has no GPU ring");
+  }
+  virtual void copy_to_gpu_ring(std::span<const IqSample> /*samples*/)
+  {
+    throw std::runtime_error(std::string("the ") + backend_name() + " backend has no GPU ring");
+  }
+  virtual void release_gpu_rings() {}
 
   virtual ProcessorTimings last_timings() const = 0;
   virtual const char* backend_name() const = 0;

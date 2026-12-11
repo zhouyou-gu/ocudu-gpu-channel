@@ -81,6 +81,7 @@ int run(int argc, char** argv)
   cfg.runtime.backend = parse_backend(argv[2]);
   std::string dump_path;
   std::string updates_path;
+  bool gpu_ring = false;
   for (int i = 4; i < argc; ++i) {
     const std::string kv = argv[i];
     const auto eq = kv.find('=');
@@ -107,6 +108,8 @@ int run(int argc, char** argv)
       cfg.runtime.prune_fold_to_awgn = (v == "1");
     } else if (k == "prep_threads") {
       cfg.runtime.cuda_prep_threads = static_cast<std::size_t>(std::stoull(v));
+    } else if (k == "gpu_ring") {
+      gpu_ring = (v == "1");
     } else if (k == "cpu_threads") {
       cfg.runtime.cpu_threads = static_cast<std::size_t>(std::stoull(v));
     } else {
@@ -155,6 +158,26 @@ int run(int argc, char** argv)
     seed_of[d.id] = fnv(d.id.data(), d.id.size(), kFnvOffset);
   }
 
+  // gpu_ring=1: every source device keeps one buffer for the whole
+  // run, registered as a GPU ring. Each window's samples are written to it and
+  // copied to the GPU ring before the nodes read them. The samples of a window
+  // are the same as without the option, so the fingerprint must be too.
+  std::map<std::string, std::vector<IqSample>> ring_src;
+  if (gpu_ring) {
+    for (const auto& lane : res.lanes) {
+      for (const auto& node : res.nodes) {
+        if (lane.dst_node == node.id) {
+          auto& buf = ring_src[lane.src_device];
+          buf.resize(std::max(buf.size(), resolve_batch_samples(cfg.runtime, node.sample_rate_hz)));
+        }
+      }
+    }
+    for (const auto& [device, buf] : ring_src) {
+      proc->register_gpu_ring(buf);
+    }
+  }
+  std::size_t gpu_ring_calls = 0;
+
   std::ofstream dump;
   if (!dump_path.empty()) {
     dump.open(dump_path, std::ios::binary | std::ios::trunc);
@@ -174,6 +197,10 @@ int run(int argc, char** argv)
       }
       ++applied_updates;
     }
+    for (auto& [device, buf] : ring_src) {
+      fill(buf, seed_of[device] + static_cast<std::uint64_t>(window) * 7919ULL);
+      proc->copy_to_gpu_ring(buf);
+    }
     for (const auto& node : res.nodes) {
       std::vector<const LaneConfig*> incoming;
       for (const auto& lane : res.lanes) {
@@ -187,6 +214,9 @@ int run(int argc, char** argv)
       const std::size_t count = resolve_batch_samples(cfg.runtime, node.sample_rate_hz);
       std::map<std::string, std::vector<IqSample>> src;
       for (const auto* lane : incoming) {
+        if (gpu_ring) {
+          break;
+        }
         auto [it, fresh] = src.try_emplace(lane->src_device);
         if (fresh) {
           it->second.resize(count);
@@ -197,7 +227,8 @@ int run(int argc, char** argv)
       for (std::size_t k = 0; k != incoming.size(); ++k) {
         in[k].link_key = incoming[k]->key;
         in[k].model = find_model(cfg, incoming[k]->model_id);
-        in[k].samples = std::span<const IqSample>(src[incoming[k]->src_device]);
+        in[k].samples = gpu_ring ? std::span<const IqSample>(ring_src[incoming[k]->src_device].data(), count)
+                                 : std::span<const IqSample>(src[incoming[k]->src_device]);
         in[k].rx_port = incoming[k]->rx_port;
         in[k].tx_port = incoming[k]->tx_port;
       }
@@ -223,7 +254,13 @@ int run(int argc, char** argv)
         }
       }
       ++calls;
+      if (proc->last_timings().gpu_ring) {
+        ++gpu_ring_calls;
+      }
     }
+  }
+  if (gpu_ring) {
+    std::printf("gpu_ring_calls=%zu\n", gpu_ring_calls);
   }
   std::printf("backend=%s calls=%zu samples=%zu updates=%zu nonfinite=%zu fingerprint=%016llx\n",
               proc->backend_name(), calls, samples, applied_updates, nonfinite,

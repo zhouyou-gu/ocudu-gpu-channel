@@ -87,6 +87,30 @@ The pruning result is per node and per link. `ChannelStateManager::window(node)`
 
 `runtime.cuda_prep_threads` defaults to `1` for serial CUDA host preparation. On discrete GPUs (`cuda_host_memory: copy`), setting `runtime.cuda_prep_threads` above `1` shares a persistent, caller-participating worker pool (`PrepExecutor`, calling thread plus `N - 1` workers) across all receiving nodes to parallelize pinned input packing (`host_source_iq`, using non-temporal streaming stores on x86-64 to avoid PCIe H2D L2 cache snooping), per-source `snr_db` AWGN power scans, host-fallback `stage_link` edges, and large multi-row output copies while preserving bit-exact CUDA IQ output. Small pure-copy payloads below 1.5 MiB without per-source power scans stay inline on the calling thread.
 
+(gpu-ring)=
+
+### GPU ring — input copied once per TX port
+
+With copied host memory, a window's input samples reach the GPU inside the receiving node's call: the call packs one window per source into `host_source_iq` and copies it to the GPU. A TX port that feeds several receiving nodes is therefore packed and copied once per node and window.
+
+`runtime.cuda_gpu_ring: true` moves this copy out of the call. A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. The broker registers one for every TX port that an edge reads (`ChannelProcessor::register_gpu_ring`).
+
+- **Puller.** After a message is in the TX ring, the port's puller copies it to the GPU ring on the GPU ring's own CUDA stream and waits for the copy (`copy_to_gpu_ring`). Only then do the producers count the samples as available.
+- **Producer.** A node's window is taken at the node's own cursor, as before. It is read in place: the TX ring has a wrap extension, storage past its end that repeats its first samples, so a window that wraps is still one block, in the TX ring and in the GPU ring. The extension is as long as the longest window.
+- **Backend.** The call fills the source pointer table of the device kernels with pointers into the GPU rings. It packs nothing and copies no input samples. Step tables, the per-source power for `snr_db` noise, and the output copy are unchanged.
+
+The output is bit-identical to the default path. Pruning does not save the copy of a pruned source, because the puller copies before any node decides.
+
+The option has no second path. It is refused, at start, in three cases:
+
+- with the CPU backend, which has no GPU memory (a configuration error);
+- with mapped host memory, where the kernels already read the TX ring in place;
+- when any node uses host staging, because that node shapes its input on the CPU and reads nothing from a GPU ring.
+
+The broker prints `event=gpu_ring_copy_summary` per TX port at shutdown: the count and the percentiles of the time one message took to copy.
+
+Measured on an RTX 5090, the option shortens the calls of every node on the device kernel path. On a DGX Spark, whose default is mapped host memory, forcing copied host memory to use the option made the calls slower. The numbers are in the [GPU ring report](../reports/performance/2026-12-11-gpu-ring/README.md).
+
 **Both backends support multi-tap convolution, Jakes Doppler and Rician LOS.** Their separate CPU and device implementations can differ in floating-point rounding, including trigonometric calculations. Processing and runtime-update tests check agreement for their declared configurations; passing these tests does not establish equivalence for every possible configuration.
 
 (section-15)=

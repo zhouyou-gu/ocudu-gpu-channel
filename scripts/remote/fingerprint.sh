@@ -12,6 +12,9 @@
 #   scripts/remote/fingerprint.sh > listing.txt
 #   diff baseline.txt listing.txt
 #
+# FINGERPRINT_GPU_RING=1 adds the CUDA cases once more with their input windows
+# read from GPU rings. Their fingerprints must equal the CUDA ones.
+#
 # Progress goes to stderr; the listing goes to stdout, one line per case.
 set -euo pipefail
 
@@ -21,12 +24,13 @@ source "${script_dir}/common.sh"
 
 upload_working_tree
 
-remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${REMOTE_PROJECT_ROOT}" "${REMOTE_BUILDS_ROOT}" <<'REMOTE'
+remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${REMOTE_PROJECT_ROOT}" "${REMOTE_BUILDS_ROOT}" "${FINGERPRINT_GPU_RING:-0}" <<'REMOTE'
 set -uo pipefail
 
 workspace="$1"
 project_root="$2"
 builds_root="$3"
+gpu_ring="$4"
 
 expand_remote_path() {
   case "$1" in
@@ -119,9 +123,9 @@ run_case() {
   for entry in "${cases[@]}"; do
     IFS='|' read -r name topo windows opts <<<"${entry}"
     # shellcheck disable=SC2086
-    out="$("${bin}" "${topo}" "${backend}" "${windows}" ${opts} "$@" 2>/tmp/fp-case.err | grep '^backend=' )" \
+    out="$("${bin}" "${topo}" "${backend}" "${windows}" ${opts} "$@" 2>/tmp/fp-case.err | grep -E '^(backend|gpu_ring_calls)=' | tr '\n' ' ')" \
       || { cat /tmp/fp-case.err >&2; fail "${name} ${backend} ${variant}"; }
-    printf 'case=%s variant=%s %s\n' "${name}" "${variant}" "${out}"
+    printf 'case=%s variant=%s %s\n' "${name}" "${variant}" "${out% }"
   done
 }
 
@@ -133,4 +137,8 @@ run_case "${cuda_build}/ocudu-channel-fingerprint" cuda prep-threads-1
 run_case "${cuda_build}/ocudu-channel-fingerprint" cuda prep-threads-8 prep_threads=8
 echo "== CPU backend, CUDA build ==" >&2
 run_case "${cuda_build}/ocudu-channel-fingerprint" cpu cuda-build-cpu
+if [[ "${gpu_ring}" == "1" ]]; then
+  echo "== CUDA backend, input from GPU rings ==" >&2
+  run_case "${cuda_build}/ocudu-channel-fingerprint" cuda gpu-ring gpu_ring=1
+fi
 REMOTE

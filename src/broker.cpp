@@ -481,6 +481,12 @@ struct PortRuntime {
   SocketPtr rx_rep;
   IqRing tx_ring;
   std::mutex ring_mutex;
+  // runtime.cuda_gpu_ring: this port's TX ring has a GPU ring, and
+  // `gpu_sequence` is the sequence number up to which its samples are in the
+  // GPU ring. The puller stores it after each copy; a producer takes it, not
+  // the ring's own frontier, as the end of the samples it may use.
+  bool gpu_ring = false;
+  std::atomic<std::uint64_t> gpu_sequence{0};
   RingProgress tx_room_changed;
   RingProgress rx_data_changed;
   std::size_t batch = 0;
@@ -589,6 +595,7 @@ struct AtomicStats {
   std::atomic<std::uint64_t> tx_sequence_gaps{0};
   std::atomic<std::uint64_t> zmq_errors{0};
   std::atomic<std::uint64_t> relay_wedged{0};
+  std::atomic<std::uint64_t> gpu_ring_copies{0};
 };
 
 // Lock-free live diagnostics for one worker thread. `state` always points at a
@@ -780,16 +787,41 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
 
   AtomicStats stats;
 
+  // runtime.cuda_gpu_ring: every window is read in place, also one that wraps,
+  // because a GPU ring holds samples only at the positions of its TX ring. The
+  // wrap extension of a TX ring is therefore the longest window any node takes.
+  const bool gpu_ring = config_.runtime.cuda_gpu_ring;
+  if (gpu_ring && !knobs.fewer_copies) {
+    throw std::runtime_error("runtime.cuda_gpu_ring reads windows in place; OCG_BROKER_FEWER_COPIES=0 does not");
+  }
+  std::size_t wrap_extension = 0;
+  if (gpu_ring) {
+    for (const auto& device : config_.devices) {
+      wrap_extension = std::max(wrap_extension, resolve_batch_samples(config_.runtime, device.sample_rate_hz));
+    }
+  }
+
   // Build per-port broker state (one transport port per configured Device).
   std::vector<std::unique_ptr<PortRuntime>> ports;
   ports.reserve(config_.devices.size());
+  // Declared after `ports`, so the GPU rings are released before the TX rings
+  // they copy are freed.
+  struct GpuRingRelease {
+    ChannelProcessor* processor;
+    ~GpuRingRelease()
+    {
+      if (processor != nullptr) {
+        processor->release_gpu_rings();
+      }
+    }
+  } gpu_ring_release{gpu_ring ? processor_.get() : nullptr};
   for (const auto& device : config_.devices) {
     auto port = std::make_unique<PortRuntime>();
     port->config = &device;
     port->batch = resolve_batch_samples(config_.runtime, device.sample_rate_hz);
     port->queue_samples =
         device.tx_queue_samples != 0 ? device.tx_queue_samples : config_.runtime.queue_samples;
-    port->tx_ring.reset(port->queue_samples);
+    port->tx_ring.reset(port->queue_samples, wrap_extension);
     if (!capture_.directory.empty() && capture_.samples_per_port > 0) {
       port->capture_limit = capture_.samples_per_port;
       port->capture_skip = capture_.skip_samples;
@@ -945,6 +977,16 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
   for (std::size_t l = 0; l != links.size(); ++l) {
     port_outgoing[links[l].src_index].push_back(l);
   }
+  // One GPU ring per TX port that a lane reads.
+  if (gpu_ring) {
+    for (std::size_t d = 0; d != ports.size(); ++d) {
+      if (!port_outgoing[d].empty()) {
+        processor_->register_gpu_ring(ports[d]->tx_ring.storage());
+        ports[d]->gpu_ring = true;
+      }
+    }
+    std::cout << "event=gpu_ring wrap_extension_samples=" << wrap_extension << "\n";
+  }
 
   // Resolve each destination node to the unique physical-link controls that
   // feed it. Multi-port lanes share one control block and therefore receive
@@ -1082,9 +1124,32 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         // message is held in recv_buf and retried until it fits, never dropped.
         if (pending > 0) {
           bool pushed = false;
+          std::uint64_t pushed_end = 0;
+          std::array<std::span<const IqSample>, 3> stored{};
           {
             std::lock_guard<std::mutex> lk(dev.ring_mutex);
             pushed = dev.tx_ring.push(std::span<const IqSample>(pending_data, pending));
+            if (pushed && dev.gpu_ring) {
+              pushed_end = dev.tx_ring.next_sequence();
+              stored = dev.tx_ring.stored(pushed_end - pending, pending);
+              if (stored[0].empty()) {
+                throw std::runtime_error("pushed message is not in its TX ring: " + dev.config->id);
+              }
+            }
+          }
+          if (pushed && dev.gpu_ring) {
+            // Copy the message to the GPU ring, then let the producers see it.
+            // Only this thread frees ring storage, so the blocks stay in place.
+            const auto copy_start = std::chrono::steady_clock::now();
+            for (const auto& block : stored) {
+              if (!block.empty()) {
+                processor_->copy_to_gpu_ring(block);
+              }
+            }
+            record_process_us(diag, std::chrono::duration<double, std::micro>(
+                                        std::chrono::steady_clock::now() - copy_start).count());
+            dev.gpu_sequence.store(pushed_end);
+            stats.gpu_ring_copies.fetch_add(1, std::memory_order_relaxed);
           }
           if (pushed) {
             for (const auto n : port_consumers[d]) {
@@ -1334,7 +1399,15 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                 stats.tx_sequence_gaps.fetch_add(1);
                 diag.sequence_gaps.fetch_add(1, std::memory_order_relaxed);
               }
-              const std::uint64_t avail = src.tx_ring.next_sequence() - cur;
+              // With a GPU ring, samples count once they are in it.
+              // A cursor never passes them: it moves by at most what was
+              // available, and the ring frees nothing a cursor has not passed.
+              const std::uint64_t frontier =
+                  src.gpu_ring ? src.gpu_sequence.load() : src.tx_ring.next_sequence();
+              if (cur > frontier) {
+                throw std::runtime_error("lane cursor is past the samples of its source: " + link.key);
+              }
+              const std::uint64_t avail = frontier - cur;
               common = std::min<std::size_t>(common, static_cast<std::size_t>(avail));
             }
             const auto now = std::chrono::steady_clock::now();
@@ -1398,6 +1471,10 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
             // at or after it, so the storage is stable until (F) below.
             if (knobs.fewer_copies) {
               in_place = src.tx_ring.view(link.cursor.load(), count);
+            }
+            // A window copied out of the ring has no place in the GPU ring.
+            if (in_place.empty() && src.gpu_ring) {
+              throw std::runtime_error("broker serve window is not one block of its ring: " + link.key);
             }
             if (in_place.empty() && !src.tx_ring.read(link.cursor.load(), window)) {
               throw std::runtime_error("broker serve window vanished from ring: " + link.key);
@@ -1950,6 +2027,21 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
               << " row_spin=" << r.blocked_iters.load() << "]\n";
   }
 
+  // Whole-run distribution of the puller's copy of one message to its GPU
+  // ring, one line per port with a GPU ring.
+  for (std::size_t d = 0; d != ports.size(); ++d) {
+    if (!ports[d]->gpu_ring) {
+      continue;
+    }
+    const WorkerDiag& diag = puller_diag[d];
+    std::cout << "event=gpu_ring_copy_summary dev=" << ports[d]->config->id
+              << " n=" << process_sample_count(diag)
+              << " p50_us=" << process_percentile_us(diag, 0.50)
+              << " p95_us=" << process_percentile_us(diag, 0.95)
+              << " p99_us=" << process_percentile_us(diag, 0.99)
+              << " p999_us=" << process_percentile_us(diag, 0.999) << '\n';
+  }
+
   // Whole-run latency distribution for the producer's process stage, one line
   // per node. Unlike event=cpu_stage_timings -- which reports a single slot
   // sampled once a second -- these percentiles cover EVERY slot the run
@@ -2018,6 +2110,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
 
   BrokerStats result;
   result.tx_pulls = stats.tx_pulls.load();
+  result.gpu_ring_copies = stats.gpu_ring_copies.load();
   result.rx_requests = stats.rx_requests.load();
   result.rx_starvations = stats.rx_starvations.load();
   result.tx_queue_overflows = stats.tx_queue_overflows.load();

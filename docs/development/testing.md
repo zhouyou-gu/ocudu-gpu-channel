@@ -52,6 +52,8 @@ The suite has 16 tests. A test that needs only a processor takes it from `tests/
 - `scripts/remote/cpu-ctest.sh` builds without CUDA and runs CTest. With `--tsan` it builds with `-fsanitize=thread` and fails on any reported data race outside libzmq.
 - `scripts/remote/gpu-test-sequence.sh` runs the same tests in the CUDA build, then the relay stages described below.
 - `scripts/remote/fingerprint.sh` prints one output fingerprint per case (CPU and CUDA, pruning with and without hysteresis and noise folding, channel updates replayed from `tests/fingerprint/`). Two listings with equal lines mean equal output bytes; use it for a change that must not alter the output.
+- `FINGERPRINT_GPU_RING=1 scripts/remote/fingerprint.sh` adds every CUDA case with its input read from [GPU rings](designs/gpu-ring.md). Each added line must equal the default CUDA line of the same case.
+- `GPU_SEQUENCE_GPU_RING=1 scripts/remote/gpu-test-sequence.sh` runs the relay stages with `runtime.cuda_gpu_ring` on. The AWGN stage uses host staging, where the option is refused, so it runs with the option off. `GPU_SEQUENCE_TIMING=1` prints the time of the calls per node and the starvation count of every stage.
 
 (test-layer-remote)=
 

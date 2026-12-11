@@ -13,5 +13,6 @@ Measured envelopes, methods and datasets. Results do not transfer to other hardw
 2026-10-27-gb10-cuda-gnb-live/README
 2026-11-24-interference-pruning/README
 2026-11-24-cuda-prep-threads/README
+2026-12-11-gpu-ring/README
 measured-boundaries
 ```

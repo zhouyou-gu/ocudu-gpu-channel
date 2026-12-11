@@ -17,6 +17,7 @@ Use space-indented block-style YAML as in the runnable example below. Flow mappi
 | `rx_ring_batches` | `2` | Integer at least 2; RX output-ring capacity in batches |
 | `cuda_host_memory` | `auto` | `auto`, `copy`, `zero_copy`; auto selects mapped memory on a suitable integrated GPU and copies on discrete GPUs |
 | `cuda_stream_priority` | `default` | `default`, `high`, `low`; scheduling priority within the CUDA context |
+| `cuda_gpu_ring` | `false` | Boolean; keep one [GPU ring](backends.md#gpu-ring) per TX port. The puller copies each arriving message to it once, and each receiving node reads its window there, so no input samples are packed or copied in the node's call. Requires `backend: cuda`, copied host memory and every node on the device kernel path; refused at start otherwise |
 | `pacing` | `true` | Boolean; throttle producers to sample rate. Hardware-clocked workflows explicitly choose their setting |
 | `pacing_recovery_ppm` | `10000` | Integer 0–10000; maximum sustained recovery above nominal in parts per million (10000 = 1%). Zero prevents sustained acceleration; elapsed clock delay is retained. Immediate release credit remains one batch |
 | `prune_threshold_db` | Unset (`off`) | Optional finite dB threshold; omit incoming physical links whose maximum per-RX-port effective power gain falls below this threshold. A node still waits for the samples of a pruned link, so it stays in step with that source; only the calculation is saved. Unset keeps full superposition unchanged |

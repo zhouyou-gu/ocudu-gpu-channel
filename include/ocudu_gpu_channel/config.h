@@ -120,6 +120,12 @@ struct RuntimeConfig {
   // mapped access crosses PCIe (ZERO_COPY_MILESTONES.md Z3-Z6).
   CudaHostMemory cuda_host_memory = CudaHostMemory::Auto;
   CudaStreamPriority cuda_stream_priority = CudaStreamPriority::Default;
+  // One GPU ring per TX port. The port's puller copies each arriving message
+  // to the GPU ring once, and every receiving node reads its window there at
+  // its own cursor, so a window is no longer packed and copied in each
+  // receiving node's call. Needs the CUDA backend with copied host memory and
+  // every node on the GPU channel path; any other combination is refused.
+  bool cuda_gpu_ring = false;
   // Throttle every producer to the sample rate. Set false when a live radio
   // (e.g. a USRP bridge) is the clock: that source is already real time, and
   // pacing the UE->radio direction would hold back the UE's zero-padded TX
