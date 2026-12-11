@@ -85,31 +85,35 @@ A node waits for the samples of every incoming edge, pruned or not, so it stays 
 
 The pruning result is per node and per link. `ChannelStateManager::window(node)` gives a node's last window, with its active edges and the noise that pruned edges add. With pruning on, the broker prints one `event=pruning` line per node with each heartbeat (`active_lanes`, `total_lanes`, `folded_noise_power`), and each link's telemetry carries `pruning.active` and `pruning.gain_db`.
 
-`runtime.cuda_prep_threads` defaults to `1` for serial CUDA host preparation. On discrete GPUs (`cuda_host_memory: copy`), setting `runtime.cuda_prep_threads` above `1` shares a persistent, caller-participating worker pool (`PrepExecutor`, calling thread plus `N - 1` workers) across all receiving nodes to parallelize pinned input packing (`host_source_iq`, using non-temporal streaming stores on x86-64 to avoid PCIe H2D L2 cache snooping), per-source `snr_db` AWGN power scans, host-fallback `stage_link` edges, and large multi-row output copies while preserving bit-exact CUDA IQ output. Small pure-copy payloads below 1.5 MiB without per-source power scans stay inline on the calling thread.
+`runtime.cuda_prep_threads` defaults to `1` for serial CUDA host preparation. On discrete GPUs (`cuda_host_memory: copy`), setting `runtime.cuda_prep_threads` above `1` shares a persistent, caller-participating worker pool (`PrepExecutor`, calling thread plus `N - 1` workers) across all receiving nodes to parallelize per-source `snr_db` AWGN power scans, host-fallback `stage_link` edges, and large multi-row output copies while preserving bit-exact CUDA IQ output. With copied host memory the call packs no input, because the nodes on the device kernel path read [GPU rings](#gpu-ring). With mapped host memory the pool also parallelizes the input packing (`host_source_iq`) of a node whose sources are not read in place; payloads below 1.5 MiB without per-source power scans stay inline on the calling thread.
 
 (gpu-ring)=
 
 ### GPU ring — input copied once per TX port
 
-With copied host memory, a window's input samples reach the GPU inside the receiving node's call: the call packs one window per source into `host_source_iq` and copies it to the GPU. A TX port that feeds several receiving nodes is therefore packed and copied once per node and window.
-
-`runtime.cuda_gpu_ring: true` moves this copy out of the call. A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. The broker registers one for every TX port that an edge reads (`ChannelProcessor::register_gpu_ring`).
+With copied host memory (`cuda_host_memory: copy`, the default on a discrete GPU), the input samples of every node on the device kernel path reach the GPU through GPU rings. A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. The broker registers one for every TX port that such a node has an edge from (`ChannelProcessor::reads_gpu_ring`, `register_gpu_ring`). There is no switch and no second path: such a node has no other input.
 
 - **Puller.** After a message is in the TX ring, the port's puller copies it to the GPU ring on the GPU ring's own CUDA stream and waits for the copy (`copy_to_gpu_ring`). Only then do the producers count the samples as available.
-- **Producer.** A node's window is taken at the node's own cursor, as before. It is read in place: the TX ring has a wrap extension, storage past its end that repeats its first samples, so a window that wraps is still one block, in the TX ring and in the GPU ring. The extension is as long as the longest window.
-- **Backend.** The call fills the source pointer table of the device kernels with pointers into the GPU rings. It packs nothing and copies no input samples. Step tables, the per-source power for `snr_db` noise, and the output copy are unchanged.
+- **Producer.** A node's window is taken at the node's own cursor. It is read in place: the TX ring has a wrap extension, storage past its end that repeats its first samples, so a window that wraps is still one block, in the TX ring and in the GPU ring. The extension is as long as the longest window.
+- **Backend.** The call fills the source pointer table of the device kernels with pointers into the GPU rings. It packs nothing and copies no input samples. Step tables, the per-source power for `snr_db` noise, and the output copy stay in the call.
 
-The output is bit-identical to the default path. Pruning does not save the copy of a pruned source, because the puller copies before any node decides.
+A TX port that feeds several receiving nodes is copied once per message, not once per node and window. Pruning does not save the copy of a pruned source, because the puller copies before any node decides.
 
-The option has no second path. It is refused, at start, in three cases:
+Where there is no GPU ring:
 
-- with the CPU backend, which has no GPU memory (a configuration error);
-- with mapped host memory, where the kernels already read the TX ring in place;
-- when any node uses host staging, because that node shapes its input on the CPU and reads nothing from a GPU ring.
+- **Mapped host memory** (`zero_copy`, or `auto` on an integrated GPU). The kernels read the TX ring in place, and the backend refuses to register a GPU ring.
+- **A node on host staging.** It shapes its input on the CPU and reads the TX ring. A TX port that feeds only such nodes has no GPU ring. A TX port that feeds both kinds of node has one, and every node that reads the port waits for the copy.
+- **The CPU backend**, which has no GPU memory.
 
-The broker prints `event=gpu_ring_copy_summary` per TX port at shutdown: the count and the percentiles of the time one message took to copy.
+What is refused, by name:
 
-Measured on an RTX 5090, the option shortens the calls of every node on the device kernel path. On a DGX Spark, whose default is mapped host memory, forcing copied host memory to use the option made the calls slower. The numbers are in the [GPU ring report](../reports/performance/2026-12-11-gpu-ring/README.md).
+- A node on the device kernel path with more than 128 source ports under copied host memory, at start. 128 is the size of the source pointer table.
+- `OCG_BROKER_FEWER_COPIES=0` when the broker has a GPU ring, at start. That knob copies windows out of the TX rings, and a GPU ring holds samples only at the positions of its TX ring.
+- A window whose input samples lie in no GPU ring, in the call. A caller that drives a processor without the broker registers its input buffers and copies them first. The tests do this through `ocgtest::run_window` (`tests/core/test_processors.h`); the bench and the fingerprint tool keep one buffer per TX port.
+
+The broker prints `event=gpu_ring ports=<n>` at start and `event=gpu_ring_copy_summary` per TX port at shutdown: the count and the percentiles of the time one message took to copy.
+
+The [GPU ring report](../reports/performance/2026-12-11-gpu-ring/README.md) compares GPU rings with the copy inside the call that they replaced, on an RTX 5090. It also shows that on a DGX Spark copied host memory with GPU rings is slower than the default mapped host memory.
 
 **Both backends support multi-tap convolution, Jakes Doppler and Rician LOS.** Their separate CPU and device implementations can differ in floating-point rounding, including trigonometric calculations. Processing and runtime-update tests check agreement for their declared configurations; passing these tests does not establish equivalence for every possible configuration.
 

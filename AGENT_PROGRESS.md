@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- Branch `feat/gpu-ring-default` (from `d90fc59`), merged into `main` and pushed on the user's word (2026-12-11), makes GPU rings the only input of copied host memory on the device kernel path and removes `runtime.cuda_gpu_ring` (user instruction, 2026-12-11). Fingerprints are identical to `d90fc59`.
+
 - Branch `proto/gpu-ring` (from `cacb1b9`) adds a GPU ring per TX port behind `runtime.cuda_gpu_ring`, default off, and is merged into `main` and pushed (user decisions, 2026-12-11). Default output is bit-identical to `cacb1b9`.
 
 - The channel state manager checks channel update requests and is created by the application (`bb8e223`, merged into `main` and pushed on 2026-12-08). Output is bit-identical to `e362524`.
@@ -55,8 +57,8 @@
 
 ## Current Capabilities and Limits
 
-- `runtime.cuda_gpu_ring` copies each TX port's samples to the GPU once, in the puller. It is refused with the CPU backend, mapped host memory or host staging, and it slows calls on the Spark.
-- A traced run (`nsys --trace=cuda`) of the threaded bench with the GPU ring hangs in 4 to 8 of 30 runs, inside `libcupti` (#24); 0 of 60 hung without the trace tool. No live radio run used the option.
+- With copied host memory, nodes on the device kernel path read GPU rings only; the puller copies each message once. Host-staging nodes and mapped host memory read the TX rings. A node with over 128 source ports is refused.
+- A traced run (`nsys --trace=cuda`) of the threaded bench with GPU rings hangs in 3 to 8 of 30 runs, inside `libcupti` (#24); 0 of 60 hung untraced. No live radio run has used GPU rings, now the default on a discrete GPU.
 - Rank-1 2×1/4×1 DL MISO and 1×2/1×4 UL SIMO work through the CUDA broker with a one-port srsUE. Synthetic captures prove multi-branch computation; the tested live DL radiates only gNB port 0, so live DL evidence is a scalar check.
 - Identical and gain/phase-only matrix updates preserve CPU/CUDA history. Delay/layout changes reset history and warmup. Control delays are limited to 1023 samples with a 1031-sample device ring; dynamic CUDA matrices require the device-channel route.
 - Sionna RT integration and one multi-gNB dashboard are merged. Delivery freshness uses two seconds; scheduler freshness remains five seconds. Connected, stale, empty and disconnected feeds are distinct.
@@ -71,6 +73,7 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| GPU ring as the single copy-mode input, 2026-12-11, `feat/gpu-ring-default` | RTX 5090: CPU CTest 16/16, ThreadSanitizer 16/16, CUDA CTest 16/16, GPU sequence 9/9 with GPU rings required, 135 fingerprints equal `d90fc59`, 27/27 mapped cases equal. Spark, final tree: CTest 16/16 in the CUDA builds and 15/16 in the CPU builds, for base and new alike; fingerprints identical; 27/27 copied cases equal; GPU sequence passed mapped and copied. | `cpu_parallel` fails in the Spark CPU builds (#13). No live radio run. |
 | GPU ring per TX port, 2026-12-11, `proto/gpu-ring` | RTX 5090: CPU/CUDA CTest 16/16 each, ThreadSanitizer 16/16, GPU sequence passed with the option off and on, 135 default fingerprints equal `cacb1b9`, 27/27 GPU ring fingerprints equal default CUDA. Spark: CTest 15/16 each, same fingerprint results, GPU sequence passed off and on | ThreadSanitizer does not reach the CUDA-only path; no live radio run; Spark `cpu_parallel` fails as on `cacb1b9`; the option is slower than mapped memory on the Spark; [report](docs/reports/performance/2026-12-11-gpu-ring/README.md) |
 | Merged #22 and #23, 2026-12-03 | RTX 5090: CPU/CUDA CTest 15/15 each, GPU sequence 9/9, 222 Python tests, frontend and strict documentation checks. Spark: CTest 14/15 each, GPU sequence stages 3–9. Default output bit-identical to `c3753c0` on 10 topologies; pruned output equals #22 alone and is unchanged at 1–8 host-prep workers | Spark `cpu_parallel` fails as on `c3753c0`; live radio gates and performance not rerun; evidence in ignored `validation/pr-merge-20261203/` |
 | Interference pruning, 2026-11-24 | CPU/CUDA CTest 14/14 each; `compute-sanitizer` 0 errors; 83 Python tests and publication checks passed; 3-repeat RTX 5090 benchmark (up to 4.0× gNB / 3.1× UE speedup) and live 2-cell OCUDU+srsUE `off`/`drop`/`fold` interop passed | Live runs recorded 2–6 startup starvations; strict real-time qualification unchanged; [report](docs/reports/performance/2026-11-24-interference-pruning/README.md) |
@@ -94,6 +97,17 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### GPU ring as the single copy-mode input — 2026-12-11
+
+- On the user's instruction, `runtime.cuda_gpu_ring`, the pack into `host_source_iq` and the input copy inside the call are removed for copied host memory. Mapped host memory is unchanged.
+- `reads_gpu_ring(node)` tells the broker which nodes read GPU rings; a TX port gets one when such a node has a lane from it. A host-staging node reads the TX ring, so mixed topologies run.
+- Direct callers feed GPU rings themselves: tests use `ocgtest::run_window`, the bench and the fingerprint tool keep one buffer per TX port. A window with input outside every GPU ring is refused.
+- Probe on the RTX 5090 (CUDA 12.8.1): `cudaHostRegister` accepts two ranges that share a memory page, so small test buffers register directly.
+- A node with more than 128 source ports under copied host memory is now refused at prepare; the removed copy served such a node. `OCG_BROKER_FEWER_COPIES=0` is refused when the broker has a GPU ring.
+- Mutation probes: with the 128-source check removed, and with the `OCG_BROKER_FEWER_COPIES=0` refusal removed, the CUDA `broker` test fails at the matching requirement. Both source files were restored and compared afterwards.
+- Bench rows of the 23 sweep topologies match the earlier "option on" rows: serial medians within 1 µs except `m-to-n_M16_N16` (60.3 and 64.5 µs); threaded, every topology up to 18 nodes keeps the 1 ms rate.
+- Script switches changed: `FINGERPRINT_HOST_MEMORY` and `GPU_SEQUENCE_HOST_MEMORY` replace the option switches, and `GPU_SEQUENCE_GPU_RING=1` now requires GPU rings in every relay stage but the AWGN stage. Reference, design, testing and report pages follow; strict documentation build passes.
 
 ### GPU ring per TX port — 2026-12-11
 

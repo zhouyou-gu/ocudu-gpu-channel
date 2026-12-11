@@ -43,6 +43,11 @@ usage: ocudu-gpu-channel-bench --config topology.yaml [--duration 10s] [--scs-kh
     OCG_BENCH_REFRESH=1  rewrite every input batch on the CPU before each call
                          (live inputs are fresh ring data, not a reused buffer)
     OCG_BENCH_THREADS=1  one thread per RX node, concurrently, as the broker does
+  Where nodes read GPU rings (CUDA backend, copied host memory), the bench copies
+  each TX port's window to its GPU ring outside the call, as the broker's puller
+  does, and reports the copy as gpu_ring_copy_us; with OCG_BENCH_THREADS=1 one
+  more thread per TX port does the copies. OCG_BENCH_REFRESH=1 is refused there.
+    OCG_BENCH_GPU_RING_CHUNKS=k  copy each window to the GPU ring in k parts (default 1)
 ```
 
 ## ocudu-mimo-transport-peer

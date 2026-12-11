@@ -10,14 +10,13 @@ Use space-indented block-style YAML as in the runnable example below. Flow mappi
 |---|---|---|
 | `backend` | `cuda` | `cuda` or `cpu`; the selected backend must be built and available |
 | `cpu_threads` | `1` | Positive CPU TDL sample-worker count; one preserves the serial reference. A pool is shared across receiving nodes; CUDA does not use it. Requires restart |
-| `cuda_prep_threads` | `1` | Positive CUDA host-preparation worker count (caller plus `N - 1` background workers, shared across receiving nodes); parallelizes pinned input packing (`host_source_iq`), per-source `snr_db` AWGN power scans, host-fallback staging, and large output copies. One preserves serial CUDA host preparation. Requires restart |
+| `cuda_prep_threads` | `1` | Positive CUDA host-preparation worker count (caller plus `N - 1` background workers, shared across receiving nodes); parallelizes per-source `snr_db` AWGN power scans, host-fallback staging, large output copies, and with mapped host memory the input packing (`host_source_iq`). One preserves serial CUDA host preparation. Requires restart |
 | `gpu_device` | `0` | Nonnegative CUDA device index |
 | `batch_samples` | `auto` | Positive sample count; `auto` resolves one millisecond at each device's sample rate |
 | `queue_samples` | `614400` | Positive per-TX-ring capacity; each device needs at least two batches |
 | `rx_ring_batches` | `2` | Integer at least 2; RX output-ring capacity in batches |
-| `cuda_host_memory` | `auto` | `auto`, `copy`, `zero_copy`; auto selects mapped memory on a suitable integrated GPU and copies on discrete GPUs |
+| `cuda_host_memory` | `auto` | `auto`, `copy`, `zero_copy`; auto selects mapped memory on a suitable integrated GPU and copies on discrete GPUs. With `copy`, the nodes on the device kernel path read their input from [GPU rings](backends.md#gpu-ring), one per TX port, which the pullers fill |
 | `cuda_stream_priority` | `default` | `default`, `high`, `low`; scheduling priority within the CUDA context |
-| `cuda_gpu_ring` | `false` | Boolean; keep one [GPU ring](backends.md#gpu-ring) per TX port. The puller copies each arriving message to it once, and each receiving node reads its window there, so no input samples are packed or copied in the node's call. Requires `backend: cuda`, copied host memory and every node on the device kernel path; refused at start otherwise |
 | `pacing` | `true` | Boolean; throttle producers to sample rate. Hardware-clocked workflows explicitly choose their setting |
 | `pacing_recovery_ppm` | `10000` | Integer 0–10000; maximum sustained recovery above nominal in parts per million (10000 = 1%). Zero prevents sustained acceleration; elapsed clock delay is retained. Immediate release credit remains one batch |
 | `prune_threshold_db` | Unset (`off`) | Optional finite dB threshold; omit incoming physical links whose maximum per-RX-port effective power gain falls below this threshold. A node still waits for the samples of a pruned link, so it stays in step with that source; only the calculation is saved. Unset keeps full superposition unchanged |
