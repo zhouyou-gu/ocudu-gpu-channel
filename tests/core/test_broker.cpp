@@ -582,7 +582,7 @@ models:
             phase_rad: 0.0
 )yaml";
 
-std::vector<ocg::IqBuffer> run_parity_relay(const ocg::TopologyConfig& config)
+std::vector<ocg::IqBuffer> run_parity_relay(const ocg::TopologyConfig& config, ocg::BrokerStats* stats_out = nullptr)
 {
   constexpr std::size_t chunk = 6000;
   constexpr std::size_t tx_offset = 12000;
@@ -607,6 +607,9 @@ std::vector<ocg::IqBuffer> run_parity_relay(const ocg::TopologyConfig& config)
   zmq_ctx_shutdown(context);
   zmq_ctx_destroy(context);
   require(stats.zmq_errors == 0 && stats.tx_sequence_gaps == 0, "parity relay reported errors");
+  if (stats_out != nullptr) {
+    *stats_out = stats;
+  }
   return records;
 }
 
@@ -670,6 +673,120 @@ void scenario_relay_knobs_bit_identical()
   std::cout << "relay stream hash=" << std::hex << relay_stream_hash(base, 23040) << std::dec
             << " (first 23040 samples of each of 4 ports)\n";
 }
+
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+// runtime.cuda_gpu_ring must not change the relayed stream. The TX rings hold
+// ten batches and the relay runs for hundreds, so windows wrap in the rings
+// many times and the kernels read them from the wrap extension of the GPU
+// rings.
+void compare_gpu_ring_relay(const ocg::TopologyConfig& config, const char* backend)
+{
+  const auto base = run_parity_relay(config);
+  auto ring_config = config;
+  ring_config.runtime.cuda_gpu_ring = true;
+  ocg::BrokerStats stats;
+  const auto ringed = run_parity_relay(ring_config, &stats);
+  require(stats.gpu_ring_copies > 0, "GPU ring relay: no message was copied to a GPU ring");
+  std::size_t compared = 0;
+  for (std::size_t d = 0; d != 4; ++d) {
+    const std::size_t n = std::min(base[d].size(), ringed[d].size());
+    // More than the ten batches of a TX ring, so wrapped windows are compared.
+    require(n >= 20 * 23040, "GPU ring relay: a port received less than twenty batches");
+    for (std::size_t i = 0; i != n; ++i) {
+      if (base[d][i].i != ringed[d][i].i || base[d][i].q != ringed[d][i].q) {
+        std::cerr << "port " << d << " sample " << i << " differs\n";
+        require(false, "the GPU ring changed the RX stream");
+      }
+    }
+    compared += n;
+  }
+  std::cout << "GPU ring relay parity (" << backend << "): " << compared << " samples bit-identical across 4 ports, "
+            << stats.gpu_ring_copies << " messages copied, stream hash=" << std::hex
+            << relay_stream_hash(ringed, 23040) << std::dec << "\n";
+}
+
+void scenario_gpu_ring_relay_bit_identical()
+{
+  const std::string path = "/tmp/ocg-test-gpu-ring-relay-" + std::to_string(::getpid()) + ".yaml";
+  {
+    std::ofstream out(path);
+    out << kParityTopology;
+  }
+  auto config = ocg::load_config_file(path);
+  std::remove(path.c_str());
+  config.runtime.backend = ocg::Backend::Cuda;
+  config.runtime.cuda_host_memory = ocg::CudaHostMemory::Copy;
+  compare_gpu_ring_relay(config, "cuda");
+  // Whether a processor for `topology` takes a GPU ring.
+  const auto registers = [](const ocg::TopologyConfig& topology) {
+    ocg::ChannelStateManager channel_state;
+    auto processor = ocg::create_channel_processor(topology, channel_state);
+    ocg::IqBuffer storage(4096);
+    try {
+      processor->register_gpu_ring(storage);
+    } catch (const std::exception&) {
+      return false;
+    }
+    processor->release_gpu_rings();
+    return true;
+  };
+  // With mapped host memory the kernels read the caller's samples in place,
+  // so a GPU ring is refused. The same topology is accepted with copied memory.
+  require(registers(config), "a GPU ring registers with copied host memory");
+  auto mapped = config;
+  mapped.runtime.cuda_host_memory = ocg::CudaHostMemory::ZeroCopy;
+  require(!registers(mapped), "a GPU ring is refused with mapped host memory");
+  // A node whose edges do not start with a tdl step shapes its input on the
+  // CPU (host staging) and reads nothing from a GPU ring, so a GPU ring is
+  // refused. The same topology is accepted once the chain starts with tdl.
+  const auto two_radios = [](const char* chain) {
+    const std::string text = std::string(R"yaml(runtime:
+  backend: cuda
+  cuda_host_memory: copy
+  batch_samples: 23040
+  queue_samples: 230400
+devices:
+  - id: gnb0
+    role: gnb
+    sample_rate_hz: 23040000
+    tx_endpoint: tcp://127.0.0.1:25720
+    rx_endpoint: tcp://127.0.0.1:25721
+  - id: ue0
+    role: ue
+    sample_rate_hz: 23040000
+    tx_endpoint: tcp://127.0.0.1:25722
+    rx_endpoint: tcp://127.0.0.1:25723
+links:
+  - from: gnb0
+    to: ue0
+    model: m
+  - from: ue0
+    to: gnb0
+    model: m
+models:
+  m:
+    chain:
+)yaml") + chain;
+    const std::string file = "/tmp/ocg-test-gpu-ring-chain-" + std::to_string(::getpid()) + ".yaml";
+    {
+      std::ofstream out(file);
+      out << text;
+    }
+    auto loaded = ocg::load_config_file(file);
+    std::remove(file.c_str());
+    return loaded;
+  };
+  require(registers(two_radios("      - type: tdl\n        taps:\n          - delay_samples: 0.0\n"
+                               "            gain_db: 0.0\n            phase_rad: 0.0\n")),
+          "a GPU ring registers when the chain starts with tdl");
+  require(!registers(two_radios("      - type: awgn\n        noise_power: 0.25\n")),
+          "a GPU ring is refused when a node uses host staging");
+  // The CPU backend has no GPU ring.
+  auto cpu = config;
+  cpu.runtime.backend = ocg::Backend::Cpu;
+  require(!registers(cpu), "a GPU ring is refused by the CPU backend");
+}
+#endif
 
 // One gNB + two UEs on the CPU backend, endpoints at base_port.. base_port+5.
 // Downlink fan-out gnb0->{ue0,ue1}; uplink fan-in {ue0,ue1}->gnb0. The two
@@ -1303,6 +1420,9 @@ int main(int argc, char** argv)
   run("nominal_timing_crosses_arbitrary_fragment_boundaries",
       scenario_nominal_timing_crosses_arbitrary_fragment_boundaries);
   run("relay_knobs_bit_identical", scenario_relay_knobs_bit_identical);
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+  run("gpu_ring_relay_bit_identical", scenario_gpu_ring_relay_bit_identical);
+#endif
   run("pacer_recovers_without_unbounded_bursts", scenario_pacer_recovers_without_unbounded_bursts);
   run("pacer_accounts_for_late_publication", scenario_pacer_accounts_for_late_publication);
   run("pacer_preserves_fragment_time", scenario_pacer_preserves_fragment_time);

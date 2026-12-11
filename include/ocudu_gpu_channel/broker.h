@@ -21,6 +21,8 @@ struct BrokerStats {
   // every radio stopped transmitting and no worker made progress for the
   // timeout. Also counted in zmq_errors so the existing gate checks fail.
   std::uint64_t relay_wedged = 0;
+  // Messages the pullers copied to GPU rings (runtime.cuda_gpu_ring).
+  std::uint64_t gpu_ring_copies = 0;
 };
 
 // Bounded wire-boundary capture, off unless a directory is set.

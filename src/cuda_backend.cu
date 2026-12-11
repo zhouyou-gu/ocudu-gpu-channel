@@ -537,6 +537,15 @@ struct CudaSuperposeState {
   std::vector<LinkModelState*> host_edge_models;
 };
 
+// A GPU ring: the samples of `host` at the same positions in GPU memory, with
+// the CUDA stream its copies run on. See ChannelProcessor::register_gpu_ring().
+struct GpuRing {
+  const IqSample* host = nullptr;
+  std::size_t capacity = 0;
+  IqSample* device = nullptr;
+  cudaStream_t stream = nullptr;
+};
+
 void free_superpose_state(CudaSuperposeState& state)
 {
   // v3 follow-on: CudaSuperposeState contains LinkModelState (rx_model)
@@ -729,6 +738,55 @@ public:
     for (auto& [_, sp] : superpose_states_) {
       free_superpose_state(sp);
     }
+    release_gpu_rings();
+  }
+
+  void release_gpu_rings() override
+  {
+    for (auto& ring : gpu_rings_) {
+      cudaStreamSynchronize(ring.stream);
+      cudaStreamDestroy(ring.stream);
+      cudaFree(ring.device);
+      cudaHostUnregister(const_cast<IqSample*>(ring.host));
+    }
+    gpu_rings_.clear();
+  }
+
+  void register_gpu_ring(std::span<const IqSample> storage) override
+  {
+    // With mapped host memory the kernels already read the caller's samples in
+    // place; a GPU ring would be a second mechanism for the same input.
+    if (zc_parts_.in) {
+      throw std::runtime_error("runtime.cuda_gpu_ring needs copied host memory (runtime.cuda_host_memory: copy)");
+    }
+    // A node on the host staging path shapes its input on the CPU and reads
+    // nothing from a GPU ring.
+    for (const auto& [node, sp] : superpose_states_) {
+      if (!sp.use_device_channel) {
+        throw std::runtime_error("runtime.cuda_gpu_ring needs every node on the GPU channel path; node " + node +
+                                 " uses host staging");
+      }
+    }
+    GpuRing ring;
+    ring.host = storage.data();
+    ring.capacity = storage.size();
+    // Pinned, so a copy to the GPU ring reads the storage in place.
+    check(cudaHostRegister(const_cast<IqSample*>(ring.host), storage.size_bytes(), cudaHostRegisterDefault),
+          "cudaHostRegister gpu ring");
+    check(cudaMalloc(reinterpret_cast<void**>(&ring.device), storage.size_bytes()), "cudaMalloc gpu ring");
+    check(cudaStreamCreateWithFlags(&ring.stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags gpu ring");
+    // Kept in address order for gpu_ring_of().
+    gpu_rings_.insert(std::upper_bound(gpu_rings_.begin(), gpu_rings_.end(), ring.host, gpu_ring_after), ring);
+  }
+
+  void copy_to_gpu_ring(std::span<const IqSample> samples) override
+  {
+    const GpuRing& ring = gpu_ring_of(samples.data(), samples.size());
+    check(cudaMemcpyAsync(ring.device + (samples.data() - ring.host), samples.data(), samples.size_bytes(),
+                          cudaMemcpyHostToDevice, ring.stream),
+          "cudaMemcpyAsync gpu ring H2D");
+    // The samples count as copied only when they are in GPU memory.
+    check(cudaStreamSynchronize(ring.stream), "cudaStreamSynchronize gpu ring");
   }
 
   void prepare(const TopologyConfig& config) override
@@ -1495,9 +1553,19 @@ public:
     //
     // Z8 direct input skips the pack: the kernels read each source's span in
     // place through the table.
+    //
+    // GPU ring input uses the same table: each entry points into the GPU ring
+    // of the storage the source's samples lie in. register_gpu_ring() refused
+    // any node off the GPU channel path.
+    const bool gpu_ring_in = !gpu_rings_.empty();
+    if (gpu_ring_in && active_num_sources > static_cast<std::size_t>(kDeviceMaxDirectSources)) {
+      throw std::runtime_error("GPU ring input takes at most " + std::to_string(kDeviceMaxDirectSources) +
+                               " sources per node: " + dst_key);
+    }
     const bool direct_in =
-        sp.use_device_channel && sp.zc_direct_in &&
-        active_num_sources <= static_cast<std::size_t>(kDeviceMaxDirectSources);
+        gpu_ring_in ||
+        (sp.use_device_channel && sp.zc_direct_in &&
+         active_num_sources <= static_cast<std::size_t>(kDeviceMaxDirectSources));
     DeviceSourceTable source_table;
     source_table.base = sp.device_source_iq;
     source_table.direct = direct_in ? 1 : 0;
@@ -1520,7 +1588,10 @@ public:
         }
         const auto& edge = inputs[static_cast<std::size_t>(k)];
         sp.host_source_ptrs[s] = edge.samples.data();
-        if (direct_in) {
+        if (gpu_ring_in) {
+          const GpuRing& ring = gpu_ring_of(edge.samples.data(), count);
+          source_table.ptr[s] = ring.device + (edge.samples.data() - ring.host);
+        } else if (direct_in) {
           source_table.ptr[s] = edge.samples.data();
         }
       }
@@ -1868,7 +1939,7 @@ public:
 
     record_timings(sp.h2d_start, sp.h2d_done, sp.kernel_done, sp.d2h_done, call_start, total_start, out_start,
                    sp.use_device_channel, sp.zc_in || sp.zc_out || sp.zc_meta || sp.zc_direct_in,
-                   device_state_refreshes);
+                   device_state_refreshes, gpu_ring_in);
   }
 
   ProcessorTimings last_timings() const override
@@ -1888,7 +1959,8 @@ private:
                       std::chrono::steady_clock::time_point out_start,
                       bool used_device_channel,
                       bool zero_copy,
-                      std::size_t device_state_refreshes)
+                      std::size_t device_state_refreshes,
+                      bool gpu_ring)
   {
     float h2d_ms = 0.0F;
     float kernel_ms = 0.0F;
@@ -1915,6 +1987,22 @@ private:
     last_timings_.host_out_us = us(end - out_start);
     last_timings_.call_us = us(end - call_start);
     last_timings_.device_state_refreshes = device_state_refreshes;
+    last_timings_.gpu_ring = gpu_ring;
+  }
+
+  static bool gpu_ring_after(const IqSample* samples, const GpuRing& ring)
+  {
+    return std::less<const IqSample*>{}(samples, ring.host);
+  }
+
+  // The GPU ring whose storage holds `count` samples starting at `samples`.
+  const GpuRing& gpu_ring_of(const IqSample* samples, std::size_t count) const
+  {
+    auto it = std::upper_bound(gpu_rings_.begin(), gpu_rings_.end(), samples, gpu_ring_after);
+    if (it == gpu_rings_.begin() || samples + count > (it - 1)->host + (it - 1)->capacity) {
+      throw std::runtime_error("samples lie outside every GPU ring");
+    }
+    return *(it - 1);
   }
 
   // Builds a model chain into `ms`, advancing its per-step CFO phase and AWGN
@@ -2027,6 +2115,8 @@ private:
   ProcessorTimings last_timings_;
   std::unordered_map<std::string, CudaLinkSlot> link_slots_;
   std::unordered_map<std::string, CudaSuperposeState> superpose_states_;
+  // GPU rings in address order of their storage.
+  std::vector<GpuRing> gpu_rings_;
   // Declared after superpose_states_ so workers join before GPU/host buffers free.
   std::unique_ptr<PrepExecutor> prep_executor_;
 };

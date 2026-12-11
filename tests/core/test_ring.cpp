@@ -1,4 +1,5 @@
 #include "ocudu_gpu_channel/ring.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -148,6 +149,80 @@ int main()
     require(r.view(5, 2).empty(), "view refuses a range that wraps in storage");
     ocg::IqBuffer out(2);
     require(r.read(5, out) && out[0].i == 6.0F && out[1].i == 7.0F, "read still serves a wrapping range");
+  }
+
+  // Wrap extension: every buffered range no longer than the extension is one
+  // block of storage, also a range that wraps. `copy` stands for a GPU ring:
+  // it is brought up to date only through stored(), and must then hold every
+  // view at the position the view has in the storage.
+  for (std::size_t cap : {1U, 3U, 7U, 16U, 61U}) {
+    for (std::size_t ext : {1U, 2U, 5U, 61U, 100U}) {
+      ocg::IqRing r(cap, ext);
+      const std::size_t kept = std::min(ext, cap);
+      require(r.capacity() == cap && r.storage().size() == cap + kept, "extension: storage is the ring plus the extension");
+      ocg::IqBuffer copy(r.storage().size());
+      std::deque<float> model;
+      std::uint64_t model_next = 0;
+      std::mt19937 rng(static_cast<unsigned>(cap * 131 + ext));
+      float value = 0.0F;
+      for (int op = 0; op != 4000; ++op) {
+        const int kind = static_cast<int>(rng() % 3);
+        if (kind == 0) {
+          const std::size_t n = rng() % (cap + 2);
+          const bool fits = n <= cap && model.size() + n <= cap;
+          bool pushed = false;
+          if (fits && n != 0 && rng() % 2 == 0 && !r.reserve(n).empty()) {
+            auto tail = r.reserve(n);
+            for (auto& x : tail) {
+              x = {value, -value};
+              value += 1.0F;
+            }
+            r.commit(n);
+            pushed = true;
+          } else {
+            ocg::IqBuffer in(n);
+            for (auto& x : in) {
+              x = {value, -value};
+              value += 1.0F;
+            }
+            pushed = r.push(in);
+            require(pushed == fits, "extension: push accepts exactly when it fits");
+            if (!pushed) {
+              value -= static_cast<float>(n);
+            }
+          }
+          if (pushed) {
+            for (std::size_t i = 0; i != n; ++i) model.push_back(value - static_cast<float>(n - i));
+            model_next += n;
+            for (const auto& block : r.stored(model_next - n, n)) {
+              std::copy(block.begin(), block.end(), copy.begin() + (block.data() - r.storage().data()));
+            }
+          }
+        } else if (kind == 1) {
+          const std::uint64_t earliest = model_next - model.size();
+          const std::uint64_t seq = earliest + rng() % (model.size() + 2);
+          const std::size_t n = 1 + rng() % (cap + 1);
+          const bool valid = seq >= earliest && seq + n <= model_next;
+          const auto v = r.view(seq, n);
+          require(valid || v.empty(), "extension: view refuses a range that is not buffered");
+          require(!(valid && n <= kept) || v.size() == n, "extension: a range within the extension is one block");
+          const auto at = static_cast<std::size_t>(v.empty() ? 0 : v.data() - r.storage().data());
+          for (std::size_t i = 0; i != v.size(); ++i) {
+            const float want = model[static_cast<std::size_t>(seq - earliest) + i];
+            require(v[i].i == want && v[i].q == -want, "extension: view returns the pushed samples in order");
+            require(copy[at + i].i == want && copy[at + i].q == -want,
+                    "extension: the copy holds the view at the same position");
+          }
+        } else {
+          const std::uint64_t earliest = model_next - model.size();
+          const std::uint64_t seq = earliest + rng() % (model.size() + 2);
+          r.discard_before(seq);
+          while (!model.empty() && model_next - model.size() < seq) model.pop_front();
+        }
+        require(r.size() == model.size() && r.next_sequence() == model_next,
+                "extension: size and sequence track the model");
+      }
+    }
   }
 
   // Empty out-span read short-circuits to true regardless of ring state.

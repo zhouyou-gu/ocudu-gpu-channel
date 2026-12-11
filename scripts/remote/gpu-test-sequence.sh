@@ -34,6 +34,14 @@
 # -- two UEs, one gNB; ocudu-multi-gnb-smoke.sh -- two gNBs, two cells) and are
 # not part of this sequence.
 #
+# GPU_SEQUENCE_GPU_RING=1 runs the brokers of stages 3 to 9 with
+# runtime.cuda_gpu_ring on and copied host memory, and requires that every
+# such stage copied messages to GPU rings. Stage 4 keeps the GPU ring off: its
+# AWGN chain has no leading tdl step, so its nodes use host staging, which
+# refuses a GPU ring. GPU_SEQUENCE_TIMING=1 prints each
+# broker's whole-run time of the processing call per node, and with the GPU
+# ring the time of the puller's copy per port.
+#
 # Run as a Bash script: scripts/remote/gpu-test-sequence.sh
 set -euo pipefail
 
@@ -52,12 +60,15 @@ rsync -az --delete \
   -e "ssh -i ${REMOTE_SSH_KEY} -o BatchMode=yes -o ConnectTimeout=8" \
   "${repo_root}/" "${REMOTE_USER}@${REMOTE_HOST}:${remote_dest}/"
 
-remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${REMOTE_PROJECT_ROOT}" "${REMOTE_BUILDS_ROOT}" <<'REMOTE'
+remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${REMOTE_PROJECT_ROOT}" "${REMOTE_BUILDS_ROOT}" \
+  "${GPU_SEQUENCE_GPU_RING:-0}" "${GPU_SEQUENCE_TIMING:-0}" <<'REMOTE'
 set -uo pipefail
 
 workspace="$1"
 project_root="$2"
 builds_root="$3"
+gpu_ring="${4:-0}"
+print_timing="${5:-0}"
 
 expand_remote_path() {
   case "$1" in
@@ -83,6 +94,29 @@ mkdir -p "${cuda_build}"
 
 fail() { echo "GPU TEST SEQUENCE FAILED: $1" >&2; exit 1; }
 
+# The topology a stage's broker runs: the stage's own file, or with
+# GPU_SEQUENCE_GPU_RING=1 a copy with the GPU ring on.
+broker_topology() {
+  if [[ "${gpu_ring}" != "1" ]]; then
+    printf '%s\n' "$1"
+    return
+  fi
+  local copy; copy="$(mktemp --suffix=.yaml)"
+  awk '{print} /^runtime:/{print "  cuda_gpu_ring: true"; print "  cuda_host_memory: copy"}' "$1" > "${copy}"
+  printf '%s\n' "${copy}"
+}
+
+# $1 label  $2 broker log
+report_broker() {
+  if [[ "${gpu_ring}" == "1" ]]; then
+    grep -q 'event=gpu_ring_copy_summary .* n=[1-9]' "$2" || fail "$1: no message was copied to a GPU ring"
+  fi
+  if [[ "${print_timing}" == "1" ]]; then
+    grep -E 'event=(process_latency_summary|gpu_ring_copy_summary)' "$2" | sed "s/^/    [$1] /"
+    grep -oE 'event=stop.*' "$2" | grep -oE 'rx_starvations=[0-9]+' | sed "s/^/    [$1] /"
+  fi
+}
+
 # 2x2 MIMO through the real broker: four TX ports feeding four RX rows, with a
 # declared TX-side correlation. Every source emits the SAME unit-power tone, so
 # a row receives (g_r0 + g_r1) x and its expected power is
@@ -103,7 +137,7 @@ run_mimo_correlated_check() {
     "${cuda_build}/ocudu-zmq-source" --endpoint "tcp://*:${p}" --batch-samples 23040 \
       --duration 7s >"${dir}/src_${p}" 2>&1 &
   done
-  "${cuda_build}/ocudu-gpu-channel" --config "${topo}" --duration 7s >"${dir}/broker" 2>&1 &
+  "${cuda_build}/ocudu-gpu-channel" --config "$(broker_topology "${topo}")" --duration 7s >"${dir}/broker" 2>&1 &
   sleep 1
   for p in "${rx[@]}"; do
     "${cuda_build}/ocudu-zmq-sink" --endpoint "tcp://127.0.0.1:${p}" --duration 5s \
@@ -113,6 +147,7 @@ run_mimo_correlated_check() {
 
   local stop; stop="$(grep event=stop "${dir}/broker" || true)"
   [[ -n "${stop}" ]] || { cat "${dir}/broker"; fail "${label}: broker did not finish"; }
+  report_broker "${label}" "${dir}/broker"
   local ovf gap zmq pulls
   ovf="$(counter_of tx_queue_overflows "${stop}")"; gap="$(counter_of tx_sequence_gaps "${stop}")"
   zmq="$(counter_of zmq_errors "${stop}")"; pulls="$(counter_of tx_pulls "${stop}")"
@@ -154,7 +189,7 @@ run_control_swap_check() {
     "${cuda_build}/ocudu-zmq-source" --endpoint "tcp://*:${p}" --batch-samples 23040 \
       --duration 9s >"${dir}/src_${p}" 2>&1 &
   done
-  "${cuda_build}/ocudu-gpu-channel" --config "${topo}" --duration 9s \
+  "${cuda_build}/ocudu-gpu-channel" --config "$(broker_topology "${topo}")" --duration 9s \
     --control-endpoint "tcp://*:${control_port}" >"${dir}/broker" 2>&1 &
   sleep 1
   for p in "${rx[@]}"; do
@@ -175,6 +210,7 @@ run_control_swap_check() {
   [[ "${swapped}" == 2 ]] || { cat "${dir}/req"; fail "${label}: the broker refused the swap"; }
   local stop; stop="$(grep event=stop "${dir}/broker" || true)"
   [[ -n "${stop}" ]] || { cat "${dir}/broker"; fail "${label}: broker did not finish"; }
+  report_broker "${label}" "${dir}/broker"
   grep -q "param=correlation_swap" "${dir}/broker" \
     || fail "${label}: the broker logged no correlation_swap"
 
@@ -262,7 +298,7 @@ run_relay_check() {
   local dir; dir="$(mktemp -d)"
   "${cuda_build}/ocudu-zmq-source" --endpoint 'tcp://*:15000' --batch-samples 23040 --duration 6s >"${dir}/s1" 2>&1 &
   "${cuda_build}/ocudu-zmq-source" --endpoint 'tcp://*:15101' --batch-samples 23040 --duration 6s >"${dir}/s2" 2>&1 &
-  "${cuda_build}/ocudu-gpu-channel" --config "${topo}" --duration 6s >"${dir}/broker" 2>&1 &
+  "${cuda_build}/ocudu-gpu-channel" --config "$(broker_topology "${topo}")" --duration 6s >"${dir}/broker" 2>&1 &
   sleep 1
   "${cuda_build}/ocudu-zmq-sink" --endpoint 'tcp://127.0.0.1:15001' --duration 5s >"${dir}/k1" 2>&1 &
   "${cuda_build}/ocudu-zmq-sink" --endpoint 'tcp://127.0.0.1:15100' --duration 5s >"${dir}/k2" 2>&1 &
@@ -270,6 +306,7 @@ run_relay_check() {
 
   local stop; stop="$(grep event=stop "${dir}/broker" || true)"
   [[ -n "${stop}" ]] || { cat "${dir}/broker"; fail "${label}: broker did not finish"; }
+  report_broker "${label}" "${dir}/broker"
   local ovf gap zmq pulls; ovf="$(counter_of tx_queue_overflows "${stop}")"
   gap="$(counter_of tx_sequence_gaps "${stop}")"; zmq="$(counter_of zmq_errors "${stop}")"
   pulls="$(counter_of tx_pulls "${stop}")"
@@ -299,7 +336,7 @@ run_graph_check() {
   "${cuda_build}/ocudu-zmq-source" --endpoint 'tcp://*:16000' --batch-samples 23040 --duration 6s >"${dir}/s_gnb" 2>&1 &
   "${cuda_build}/ocudu-zmq-source" --endpoint 'tcp://*:16002' --batch-samples 23040 --duration 6s >"${dir}/s_ue0" 2>&1 &
   "${cuda_build}/ocudu-zmq-source" --endpoint 'tcp://*:16004' --batch-samples 23040 --duration 6s >"${dir}/s_ue1" 2>&1 &
-  "${cuda_build}/ocudu-gpu-channel" --config "${topo}" --duration 6s >"${dir}/broker" 2>&1 &
+  "${cuda_build}/ocudu-gpu-channel" --config "$(broker_topology "${topo}")" --duration 6s >"${dir}/broker" 2>&1 &
   sleep 1
   "${cuda_build}/ocudu-zmq-sink" --endpoint 'tcp://127.0.0.1:16001' --duration 5s >"${dir}/k_gnb" 2>&1 &
   "${cuda_build}/ocudu-zmq-sink" --endpoint 'tcp://127.0.0.1:16003' --duration 5s >"${dir}/k_ue0" 2>&1 &
@@ -308,6 +345,7 @@ run_graph_check() {
 
   local stop; stop="$(grep event=stop "${dir}/broker" || true)"
   [[ -n "${stop}" ]] || { cat "${dir}/broker"; fail "${label}: broker did not finish"; }
+  report_broker "${label}" "${dir}/broker"
   local ovf gap zmq pulls
   ovf="$(counter_of tx_queue_overflows "${stop}")"
   gap="$(counter_of tx_sequence_gaps "${stop}")"
@@ -343,7 +381,7 @@ run_multi_gnb_check() {
   "${cuda_build}/ocudu-zmq-source" --endpoint 'tcp://*:3002' --batch-samples 23040 --duration 6s >"${dir}/s_gnb1" 2>&1 &
   "${cuda_build}/ocudu-zmq-source" --endpoint 'tcp://*:3101' --batch-samples 23040 --duration 6s >"${dir}/s_ue0" 2>&1 &
   "${cuda_build}/ocudu-zmq-source" --endpoint 'tcp://*:3103' --batch-samples 23040 --duration 6s >"${dir}/s_ue1" 2>&1 &
-  "${cuda_build}/ocudu-gpu-channel" --config "${topo}" --duration 6s >"${dir}/broker" 2>&1 &
+  "${cuda_build}/ocudu-gpu-channel" --config "$(broker_topology "${topo}")" --duration 6s >"${dir}/broker" 2>&1 &
   sleep 1
   "${cuda_build}/ocudu-zmq-sink" --endpoint 'tcp://127.0.0.1:3001' --duration 5s >"${dir}/k_gnb0" 2>&1 &
   "${cuda_build}/ocudu-zmq-sink" --endpoint 'tcp://127.0.0.1:3003' --duration 5s >"${dir}/k_gnb1" 2>&1 &
@@ -353,6 +391,7 @@ run_multi_gnb_check() {
 
   local stop; stop="$(grep event=stop "${dir}/broker" || true)"
   [[ -n "${stop}" ]] || { cat "${dir}/broker"; fail "${label}: broker did not finish"; }
+  report_broker "${label}" "${dir}/broker"
   local ovf gap zmq pulls
   ovf="$(counter_of tx_queue_overflows "${stop}")"
   gap="$(counter_of tx_sequence_gaps "${stop}")"
@@ -389,7 +428,13 @@ awgn_topo="$(mktemp --suffix=.yaml)"
 write_topology "${awgn_topo}" "      - type: awgn
         noise_power: 0.25"
 # Unit-power tone + AWGN noise_power 0.25 -> sink avg_power ~= 1.25.
+requested_gpu_ring="${gpu_ring}"
+if [[ "${gpu_ring}" == "1" ]]; then
+  echo "    AWGN relay: host staging path, run without the GPU ring"
+  gpu_ring=0
+fi
 run_relay_check "AWGN relay" "${awgn_topo}" 1.25 0.05
+gpu_ring="${requested_gpu_ring}"
 
 echo "== [5/9] synthetic CUDA 3-node interference graph =="
 run_graph_check "${project_root}/use_cases/configs/topologies/basic/topology.graph.cuda.yaml"

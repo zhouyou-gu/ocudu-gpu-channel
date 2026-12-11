@@ -13,6 +13,9 @@
 # the working tree, for a comparison with an earlier state. Its source and its
 # build go to their own directories under the remote workspace
 # (revisions/<hash>/), so the working tree's build is left as it is.
+#
+# PERF_FANIN_BENCH_ENV=NAME=VALUE[,NAME=VALUE...] sets the bench's measurement
+# knobs for every run of the sweep, for example OCG_BENCH_THREADS=1,OCG_BENCH_PACE=1.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,7 +53,7 @@ else
     "${repo_root}/" "${REMOTE_USER}@${REMOTE_HOST}:${remote_dest}/"
 fi
 
-remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${sweep_project_root}" "${sweep_builds_root}" "${REMOTE_RESULTS_ROOT}" "${duration_seconds}" <<'REMOTE'
+remote_sh bash -s -- "${REMOTE_WORKSPACE}" "${sweep_project_root}" "${sweep_builds_root}" "${REMOTE_RESULTS_ROOT}" "${duration_seconds}" "${PERF_FANIN_BENCH_ENV:-}" <<'REMOTE'
 set -uo pipefail
 
 workspace="$1"
@@ -58,6 +61,7 @@ project_root="$2"
 builds_root="$3"
 results_root="$4"
 duration_seconds="$5"
+IFS=, read -ra bench_env <<< "${6:-}"
 
 expand_remote_path() {
   case "$1" in
@@ -94,6 +98,7 @@ mkdir -p "${out_dir}"
 yaml_dir="${out_dir}/yaml"
 mkdir -p "${yaml_dir}"
 echo "out_dir=${out_dir}"
+echo "bench_env=${bench_env[*]}" > "${out_dir}/bench-env.txt"
 
 # ---- Config list (mode, M, N, label) ----
 # Set 1: 1-to-N for N in {1,2,4,8,16,32,64}
@@ -168,7 +173,7 @@ for cfg in "${CONFIGS[@]}"; do
 
   echo "== [bench] ${label} =="
   # Bench in background so we can snapshot nvidia-smi mid-flight
-  "${cuda_build}/ocudu-gpu-channel-bench" --config "${yaml}" --duration "${duration_seconds}s" --scs-khz 30 \
+  env "${bench_env[@]}" "${cuda_build}/ocudu-gpu-channel-bench" --config "${yaml}" --duration "${duration_seconds}s" --scs-khz 30 \
     > "${csv}" 2>"${csv}.stderr" &
   bench_pid=$!
   sleep 1.5  # warmup so PCIe link is at full speed
@@ -182,7 +187,7 @@ for cfg in "${CONFIGS[@]}"; do
   # stops the bench with SIGTERM and reads as a failure (status 143).
   nsys profile --trace=cuda --stats=false \
     --output="${out_dir}/${label}-nsys" --force-overwrite=true \
-    "${cuda_build}/ocudu-gpu-channel-bench" --config "${yaml}" --duration 2s --scs-khz 30 \
+    env "${bench_env[@]}" "${cuda_build}/ocudu-gpu-channel-bench" --config "${yaml}" --duration 2s --scs-khz 30 \
     > "${out_dir}/${label}.nsys.log" 2>&1 \
     || { echo "    nsys FAILED for ${label}"; failures=$((failures + 1)); }
   nsys stats --report cuda_gpu_kern_sum --report cuda_gpu_mem_time_sum --report cuda_gpu_mem_size_sum \
