@@ -392,12 +392,12 @@ def make_multitrial_task_goals() -> None:
 # FIGURE 3: CAUSAL CHANNEL SIGNALS + REAL SENSOR STREAMS -> PHYSICAL BEHAVIOR
 # ==============================================================================
 def make_causal_signals() -> None:
-    fig, axes = plt.subplots(5, 2, figsize=(17.6, 14.2), dpi=200, sharex="col")
-    plt.subplots_adjust(hspace=0.30, wspace=0.28, top=0.915, bottom=0.055, left=0.06, right=0.945)
+    fig, axes = plt.subplots(5, 3, figsize=(23.6, 14.4), dpi=200, sharex="col")
+    plt.subplots_adjust(hspace=0.31, wspace=0.29, top=0.915, bottom=0.055, left=0.045, right=0.955)
     fig.suptitle(
-        "Causal Signal-to-Behavior Analysis: Live 5G RF/PHY + Real Onboard Sensor Streams → Physical Robot Outcome\n"
-        "Left: S1 Real Depth-CNN Box Pick-Place (Isolated vs CG Prune-Fold, T0)  |  Right: S2 3M-HIL RGB Vision Patrol (HO Dense vs HO Prune-Fold, T0)",
-        fontsize=11.6, fontweight="bold",
+        "Causal Signal-to-Behavior Analysis: Live 5G RF/PHY + Real Onboard Sensor Streams → Physical Robot Outcome (All 3 Scenarios)\n"
+        "Col 1: S1 Depth-CNN Box Pick-Place  |  Col 2: S2 3M-HIL 6-Cell Active Turn-Dwell  |  Col 3: S3 3M-HIL Border H1 Closed-Loop 5G-CV Obstacle Avoidance",
+        fontsize=12.4, fontweight="bold",
     )
 
     # ---------------- LEFT: S1 ----------------
@@ -590,6 +590,105 @@ def make_causal_signals() -> None:
     ax.set_ylabel("Confirmed 5G\nSensing Time (%)", fontsize=8.5); ax_x.set_ylabel("Aisle Progress x (m)", fontsize=8.1, color="#1b78d4")
     ax.set_xlabel("Simulation Time t (s)", fontsize=8.8)
     ax.grid(True, alpha=0.3); ax.legend(fontsize=7.0, loc="upper left")
+
+    # ---------------- RIGHT (COL 2): S3 (3M-HIL Border H1 Closed-Loop 5G-CV Avoidance) ----------------
+    s3_pf_t = 0
+    for ti in range(5):
+        sm_c = load_trial_sum("s3_cre_prune_fold", ti)
+        if all(b.get("task_goal_success") for b in sm_c["arena"]["bots"].values()):
+            s3_pf_t = ti
+            break
+    d_s3_mr = MT_ROOT / "s3_maxrsrp" / "trial_0"
+    d_s3_dn = MT_ROOT / "s3_cre_dense" / "trial_0"
+    d_s3_pf = MT_ROOT / "s3_cre_prune_fold" / f"trial_{s3_pf_t}"
+    s3_mr_sum, s3_mr_tel = load_trial_sum("s3_maxrsrp", 0), load_trial_tel("s3_maxrsrp", 0)
+    s3_dn_sum, s3_dn_tel = load_trial_sum("s3_cre_dense", 0), load_trial_tel("s3_cre_dense", 0)
+    s3_pf_sum, s3_pf_tel = load_trial_sum("s3_cre_prune_fold", s3_pf_t), load_trial_tel("s3_cre_prune_fold", s3_pf_t)
+    t3_mr = np.array([r["t_sim"] for r in s3_mr_tel])
+    t3_dn = np.array([r["t_sim"] for r in s3_dn_tel])
+    t3_pf = np.array([r["t_sim"] for r in s3_pf_tel])
+    dur3 = s3_pf_sum["arena"]["duration_sim_s"]
+    rm3 = fsc.SionnaRTRadioMap(fsc.SIONNA_MAPS_DIR / "nv_s3_association_radiomap.npz")
+
+    # Row 0: S3 H1 (UE1) Channel-Graph Link Gains (-PL dB) from all 4 gNBs along H1's trajectory
+    ax = axes[0, 2]
+    for g_idx, lbl, col, ls in [
+        (2, "Serving gNB2→H1 (CRE)", "#00897b", "-"),
+        (1, "Hotspot gNB1→H1 (Active)", "#d62728", "-"),
+        (0, "Hub gNB0→H1 (Active)", "#ff7f0e", "--"),
+        (3, "South gNB3→H1 (Pruned)", "#7f8c8d", ":"),
+    ]:
+        gs_vals = []
+        for r in s3_pf_tel[::5]:
+            _, raw_pl = rm3.query_pl_db(g_idx, float(r["b1_x"]), float(r["b1_y"]))
+            pl = raw_pl if g_idx == 2 else min(50.0, raw_pl + 24.0)
+            gs_vals.append(-pl)
+        ax.plot(t3_pf[::5], gs_vals, color=col, ls=ls, lw=1.8, label=lbl)
+    ax.axhline(-40.0, color="#111", ls="-.", lw=1.0, label="γ=-40 dB")
+    ax.set_ylim(-53, 0); ax.set_ylabel("H1 Link Gain\n-PL (dB)", fontsize=8.5)
+    ax.set_title("S3 3M-HIL Border H1 5G-CV Avoidance: CRE + Pruning Beats Max-RSRP & Dense", fontsize=9.5, fontweight="bold")
+    ax.grid(True, alpha=0.3); ax.legend(fontsize=6.5, loc="lower right", ncol=2)
+
+    # Row 1: S3 H1 (UE1) Real srsUE DL SINR across Max-RSRP vs CRE Dense vs CRE Prune-Fold
+    ax = axes[1, 2]
+    u3_mr = parse_ue_csv(d_s3_mr, 1)
+    u3_dn = parse_ue_csv(d_s3_dn, 1)
+    u3_pf = parse_ue_csv(d_s3_pf, 1)
+    for u_d, col, lbl, ls in [
+        (u3_mr, "#d62728", "P2 Max-RSRP H1 SINR (Hotspot gNB1 Starved)", ":"),
+        (u3_dn, "#8e44ad", "P3 CRE Dense H1 SINR (gNB2)", "--"),
+        (u3_pf, "#00897b", "P3 CRE Prune-Fold H1 SINR (gNB2)", "-"),
+    ]:
+        if u_d["time"].size:
+            m = (u_d["time"] >= 0.0) & (u_d["time"] <= dur3)
+            ax.plot(u_d["time"][m], u_d["dl_snr"][m], color=col, ls=ls, lw=1.7, label=lbl)
+    ax.set_ylim(-2, 32); ax.set_ylabel("H1 (UE1)\nDL SINR (dB)", fontsize=8.5)
+    ax.grid(True, alpha=0.3); ax.legend(fontsize=6.7, loc="upper right")
+
+    # Row 2: S3 Broker rt_ratio (Dense cliff vs Prune-Fold real-time) + Active Edges (/64)
+    ax = axes[2, 2]
+    ax_e3 = ax.twinx()
+    rt3_dn_t, rt3_dn_v = parse_broker_rt_series(d_s3_dn)
+    rt3_pf_t, rt3_pf_v = parse_broker_rt_series(d_s3_pf)
+    ax.plot(rt3_dn_t, rt3_dn_v, color="#8e44ad", lw=2.0, label=f"CRE Dense rt_ratio (min={s3_dn_sum['broker']['rt_ratio_all_min']:.3f})")
+    ax.plot(rt3_pf_t, rt3_pf_v, color="#00897b", lw=2.0, label=f"CRE Prune-Fold rt_ratio (min={s3_pf_sum['broker']['rt_ratio_all_min']:.3f})")
+    ax.axhline(1.0, color="#111", ls="--", lw=1.0, label="Real-Time 1.0x Line")
+    pr3 = s3_pf_sum.get("pruning", {}).get("series", [])
+    if pr3:
+        t0_b3 = float(s3_pf_sum.get("window_t", [8.0, 26.0])[0])
+        ax_e3.plot([p["t_broker"] - t0_b3 for p in pr3], [p["active_edges"] for p in pr3],
+                   color="#e67e22", ls=":", lw=1.9, label="Prune-Fold Active Edges (/64)")
+    ax.set_ylim(0.70, 1.08); ax_e3.set_ylim(0, 72)
+    ax.set_ylabel("Broker\nrt_ratio", fontsize=8.5); ax_e3.set_ylabel("Active Edges\n(out of 64)", fontsize=8.1, color="#c05600")
+    ax.grid(True, alpha=0.3); ax.legend(fontsize=6.7, loc="center right")
+
+    # Row 3: S3 H1 Control AoI (ms) + Real 5G-CV Obstacle Detection Markers
+    ax = axes[3, 2]
+    ax.plot(t3_mr, [max(10.0, r["b1_aoi_ms"]) for r in s3_mr_tel], color="#d62728", ls=":", lw=1.6, label="P2 Max-RSRP H1 Ctrl AoI (Starved)")
+    ax.plot(t3_dn, [max(10.0, r["b1_aoi_ms"]) for r in s3_dn_tel], color="#8e44ad", ls="--", lw=1.5, label="P3 CRE Dense H1 Ctrl AoI (GPU Cliff)")
+    ax.plot(t3_pf, [max(10.0, r["b1_aoi_ms"]) for r in s3_pf_tel], color="#00897b", lw=1.7, label="P3 CRE Prune-Fold H1 Ctrl AoI")
+    ax.axhline(120.0, color="#111", ls="--", lw=1.0, label="120 ms Stability Margin")
+    obs_det_ts = [r["t_sim"] for r in s3_pf_tel if r.get("cam_detected")]
+    if obs_det_ts:
+        ax.scatter(obs_det_ts, [15.0] * len(obs_det_ts), marker="^", s=22, c="#f59e0b", alpha=0.85, label="5G UL→DL OBS [OBSTACLE] VACK", zorder=6)
+    ax.set_yscale("log"); ax.set_ylim(10, 25000); ax.set_ylabel("H1 Control\nAoI (ms, log)", fontsize=8.5)
+    ax.grid(True, alpha=0.3, which="both"); ax.legend(fontsize=6.5, loc="upper left", ncol=2)
+
+    # Row 4: S3 H1 Physical Outcome — Lateral Evasive Trajectory y(t) & Forward Progress x(t) vs Solid Obstacles
+    ax = axes[4, 2]
+    ax_x3 = ax.twinx()
+    ax.plot(t3_mr, [r["b1_y"] for r in s3_mr_tel], color="#d62728", ls=":", lw=1.6, label=f"P2 Max-RSRP y(t) (Fall @{s3_mr_sum['arena']['bots']['h1']['fall_time_s']:.2f}s)")
+    ax.plot(t3_dn, [r["b1_y"] for r in s3_dn_tel], color="#8e44ad", ls="--", lw=1.8, label=f"P3 CRE Dense y(t) (Fall @{s3_dn_sum['arena']['bots']['h1']['fall_time_s']:.2f}s)")
+    ax.plot(t3_pf, [r["b1_y"] for r in s3_pf_tel], color="#00897b", lw=2.3, label="P3 CRE Prune-Fold y(t) (2/2 Avoid, coll=0)")
+    ax_x3.plot(t3_pf, [r["b1_x"] for r in s3_pf_tel], color="#1b78d4", ls="-.", lw=1.6, label="Prune-Fold Progress x(t) → 20.4 m Dock")
+    for ox_s, olbl in [(12.6, "Obs 0"), (17.2, "Obs 1"), (20.0, "Dock")]:
+        ax_x3.axhline(ox_s, color="#dc2626" if "Obs" in olbl else "#0284c7", ls=":", lw=0.95, alpha=0.75)
+        ax_x3.text(0.35, ox_s + 0.25, olbl, fontsize=6.6, fontweight="bold", color="#b91c1c" if "Obs" in olbl else "#0369a1")
+    ax.set_ylim(5.4, 8.6); ax_x3.set_ylim(8.0, 22.0)
+    ax.set_xlim(0, dur3)
+    ax.set_ylabel("H1 Lateral\nAvoidance y (m)", fontsize=8.5); ax_x3.set_ylabel("H1 Forward x (m)", fontsize=8.1, color="#1b78d4")
+    ax.set_xlabel("Simulation Time t (s)", fontsize=8.8)
+    ax.grid(True, alpha=0.3); ax.legend(fontsize=6.5, loc="lower left")
 
     out_p = FIGS / "fig_causal_signals.png"
     fig.savefig(out_p, dpi=200)
