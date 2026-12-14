@@ -35,18 +35,24 @@
 // Two levels of state. A PortRuntime is one transport port: a ZMQ endpoint
 // pair plus the TX ring its puller thread drains (ZMQ REQ, bounded only by
 // ring room, exactly as srsRAN's RX channel drains a peer TX). A
-// RadioNodeRuntime owns one or more ports and everything with timing in it --
-// the sample epoch, the source cursors, the single channel call, the throttle,
-// and the output. Every Device lowers to an implicit singleton node until the
-// `radio_nodes` schema arrives in M1, so a node is currently its port.
+// RadioNodeRuntime owns one or more ports and what runs once per node -- the
+// single channel call, the throttle, and the output. Every Device lowers to an
+// implicit singleton node until the `radio_nodes` schema arrives in M1, so a
+// node is currently its port.
+//
+// The broker moves IQ samples and decides nothing about a window. It keeps two
+// sample clocks per port: the arrival clock of the port's TX stream and the
+// delivery clock of its RX stream. The channel state manager reads them,
+// decides each node's window, and holds the node clock, which is the read
+// position of every incoming lane of the node.
 //
 // Three thread roles, nodes + 2 x ports in total. A puller per port drains the
-// peer TX into that port's ring. A producer per node opens the window in the
-// channel state, picks one common window across every incoming lane, calls
-// the channel exactly once, advances all source cursors by that same count,
-// throttles to the node sample rate, and pushes each output row into its RX
-// port's ring. A REP worker per port owns
-// only the socket state machine: receive a request, pop a row, reply.
+// peer TX into that port's ring and raises the port's arrival clock. A
+// producer per node asks the channel state manager for the node's next window,
+// reads every needed lane at the window's time, calls the channel exactly
+// once, throttles to the node sample rate, and pushes each output row into its
+// RX port's ring. A REP worker per port owns only the socket state machine:
+// receive a request, pop a row, reply. It raises the port's delivery clock.
 //
 // Splitting the window choice away from the request-driven thread is the point:
 // with one producer per node there is no second thread that could select a
@@ -484,11 +490,16 @@ struct PortRuntime {
   std::mutex ring_mutex;
   // This port's TX ring has a GPU ring, because a node that reads GPU rings
   // (ChannelProcessor::reads_gpu_ring) has a lane from this port.
-  // `gpu_sequence` is the sequence number up to which its samples are in the
-  // GPU ring. The puller stores it after each copy; every producer takes it,
-  // not the ring's own frontier, as the end of the samples it may use.
   bool gpu_ring = false;
-  std::atomic<std::uint64_t> gpu_sequence{0};
+  // The port's arrival clock: its TX samples before this time are ready to
+  // read. They are in the TX ring and, when the port has a GPU ring, in the
+  // GPU ring too. The puller raises it after each message it has stored. The
+  // channel state manager reads it to end a window.
+  SampleClock arrival{0};
+  // The port's delivery clock: the radio has taken the port's RX samples
+  // before this time. The REP worker raises it when it frees them from the RX
+  // ring. The channel state manager reads it to end a window.
+  SampleClock delivery{0};
   RingProgress tx_room_changed;
   RingProgress rx_data_changed;
   std::size_t batch = 0;
@@ -541,8 +552,8 @@ struct PortRuntime {
   IqBuffer rx_capture;
 };
 
-// A RadioNode: the owner of a common sample epoch, cursor set, throttle, and
-// output for one or more transport ports.
+// A RadioNode: the owner of a throttle and an output for one or more transport
+// ports. Its time is the node clock in the channel state manager.
 //
 // M0 has no `radio_nodes` schema, so every Device lowers to an implicit
 // singleton node holding exactly one port as both tx port 0 and rx port 0.
@@ -570,8 +581,8 @@ struct RadioNodeRuntime {
 };
 
 // One lane's runtime state -- the (rx_port, tx_port) pair of one physical
-// link. The cursor is advanced by the destination node's serving thread and
-// read by the source port's puller thread, so it is atomic.
+// link. A lane has no read position of its own: every lane into a node is
+// read at that node's clock.
 struct LinkRuntime {
   std::size_t src_index = 0; // source PORT index
   std::size_t dst_index = 0; // destination PORT index
@@ -584,8 +595,6 @@ struct LinkRuntime {
   const ModelConfig* model = nullptr;
   std::string key; // canonical link_key, precomputed to keep it off the hot path
   std::string physical_key; // shared by every lane of one physical link
-  std::atomic<std::uint64_t> cursor{0};
-  std::atomic<bool> cursor_init{false};
 };
 
 // Run-cumulative relay health counters shared by the worker threads.
@@ -703,9 +712,10 @@ inline std::uint64_t process_sample_count(const WorkerDiag& diag)
   return total;
 }
 
-// Producer stage slots. room is the wait for output-ring headroom; align is
-// the first-slot cursor co-init; data is the wait for a common input window;
-// read is the ring reads; process is the entire processor call (which on the
+// Producer stage slots. room is the wait for a radio to take samples from the
+// node's RX ports; data is the wait for samples from the node's sources; align
+// is the channel state manager's call that opens the window; read is the ring
+// reads; process is the entire processor call (which on the
 // CUDA backend includes the host-side delay, packing, H2D, kernel, D2H -- the
 // GPU sub-phases are emitted separately by event=gpu_timings); throttle is the
 // sleep_until duration; push is the handoff into the RX output rings.
@@ -727,19 +737,6 @@ enum : std::size_t {
   kRepStagePop,
   kRepStageSend,
 };
-
-// Samples the producer may still push into this port's RX ring. Bounded by the
-// run-ahead high-water mark rather than by raw capacity, so the steady-state
-// added latency is the high-water mark and not the whole ring.
-std::size_t rx_headroom(PortRuntime& port)
-{
-  std::lock_guard<std::mutex> lk(port.rx_mutex);
-  const std::size_t occupancy = port.rx_ring.size();
-  if (occupancy >= port.rx_high_water) {
-    return 0;
-  }
-  return std::min(port.rx_high_water - occupancy, port.rx_ring.free_capacity());
-}
 
 inline void store_us(std::atomic<std::uint64_t>& slot, double us)
 {
@@ -982,11 +979,37 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     }
   }
 
-  // The lanes that read each port's TX ring. The puller frees ring samples up
-  // to the slowest of their cursors.
-  std::vector<std::vector<std::size_t>> port_outgoing(ports.size());
-  for (std::size_t l = 0; l != links.size(); ++l) {
-    port_outgoing[links[l].src_index].push_back(l);
+  // Hand each node's clocks to the channel state manager, which decides the
+  // node's windows from them: the arrival clock of every TX port the node
+  // reads, and the delivery clock of each of its RX ports with the run-ahead
+  // bound of that port. The manager's node clock is the read position of every
+  // lane into the node; the pullers read it to free samples.
+  struct NodeClockLease {
+    ChannelStateManager& manager;
+    std::vector<std::string> node_ids;
+    ~NodeClockLease()
+    {
+      for (const auto& id : node_ids) {
+        manager.release_node_clocks(id);
+      }
+    }
+  };
+  NodeClockLease clock_lease{channel_state_, {}};
+  std::vector<const SampleClock*> node_clock(nodes.size(), nullptr);
+  for (std::size_t n = 0; n != nodes.size(); ++n) {
+    NodeClocks clocks;
+    clocks.longest_window = nodes[n].batch;
+    for (const std::size_t p : node_sources[n]) {
+      clocks.arrival.push_back(&ports[p]->arrival);
+    }
+    for (const std::size_t r : nodes[n].rx_ports) {
+      const PortRuntime& out = *ports[r];
+      clocks.delivery.push_back(
+          {&out.delivery, std::min<std::uint64_t>(out.rx_high_water, out.rx_ring.capacity())});
+    }
+    channel_state_.set_node_clocks(nodes[n].id, std::move(clocks));
+    clock_lease.node_ids.push_back(nodes[n].id);
+    node_clock[n] = &channel_state_.node_clock(nodes[n].id);
   }
   // One GPU ring per TX port that a node reading GPU rings has a lane from.
   if (gpu_ring) {
@@ -1107,28 +1130,19 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       bool pending_counted = false;  // ring-full already counted for this message
       while (!stop_requested.load()) {
         const auto room_ticket = dev.tx_room_changed.ticket();
-        // Release samples consumed by every link reading this device's ring,
-        // then check for room.
+        // Free the samples that every node reading this port has passed: those
+        // before the earliest of their node clocks. A node that has had no
+        // window is at time 0, so nothing is freed before every reader has
+        // started. A port that no node reads keeps nothing. Then check for
+        // room.
         std::size_t room = 0;
         {
           std::lock_guard<std::mutex> lk(dev.ring_mutex);
-          std::uint64_t min_cursor = dev.tx_ring.next_sequence();
-          bool has_consumer = false;
-          const bool has_outgoing = !port_outgoing[d].empty();
-          for (const std::size_t l : port_outgoing[d]) {
-            const auto& link = links[l];
-            if (!link.cursor_init.load()) {
-              min_cursor = dev.tx_ring.earliest_sequence();
-              continue;
-            }
-            has_consumer = true;
-            min_cursor = std::min(min_cursor, link.cursor.load());
+          std::uint64_t passed = dev.tx_ring.next_sequence();
+          for (const std::size_t n : port_consumers[d]) {
+            passed = std::min(passed, node_clock[n]->load());
           }
-          if (!has_outgoing) {
-            dev.tx_ring.discard_before(dev.tx_ring.next_sequence());
-          } else if (has_consumer) {
-            dev.tx_ring.discard_before(min_cursor);
-          }
+          dev.tx_ring.discard_before(passed);
           room = dev.tx_ring.free_capacity();
         }
         // Land a previously pulled message before pulling the next one. The
@@ -1140,8 +1154,10 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           {
             std::lock_guard<std::mutex> lk(dev.ring_mutex);
             pushed = dev.tx_ring.push(std::span<const IqSample>(pending_data, pending));
-            if (pushed && dev.gpu_ring) {
+            if (pushed) {
               pushed_end = dev.tx_ring.next_sequence();
+            }
+            if (pushed && dev.gpu_ring) {
               stored = dev.tx_ring.stored(pushed_end - pending, pending);
               if (stored[0].empty()) {
                 throw std::runtime_error("pushed message is not in its TX ring: " + dev.config->id);
@@ -1149,7 +1165,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
             }
           }
           if (pushed && dev.gpu_ring) {
-            // Copy the message to the GPU ring, then let the producers see it.
+            // Copy the message to the GPU ring before the arrival clock says
+            // that it has arrived.
             // Only this thread frees ring storage, so the blocks stay in place.
             const auto copy_start = std::chrono::steady_clock::now();
             for (const auto& block : stored) {
@@ -1159,10 +1176,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
             }
             record_process_us(diag, std::chrono::duration<double, std::micro>(
                                         std::chrono::steady_clock::now() - copy_start).count());
-            dev.gpu_sequence.store(pushed_end);
             stats.gpu_ring_copies.fetch_add(1, std::memory_order_relaxed);
           }
           if (pushed) {
+            // The message is ready to read: raise the port's arrival clock.
+            dev.arrival.store(pushed_end);
             for (const auto n : port_consumers[d]) {
               node_progress[n].notify();
             }
@@ -1249,17 +1267,17 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     diag.state.store("stopped");
   };
 
-  // RadioNode producer thread: the single owner of this node's sample epoch,
-  // source cursors, channel call, and throttle.
+  // RadioNode producer thread: the single owner of this node's channel call
+  // and throttle.
   //
   // This is the structural change M0 exists for. In the pre-MIMO broker the
   // per-destination server thread selected its own serve window at its own
   // instant, so two threads owning the rows of one radio could pick different
   // counts and drift apart permanently. Here there is exactly one thread per
-  // node, it chooses `count` once, calls the channel once, and advances every
-  // source cursor by that same count in one loop. A state where sibling RX
-  // ports consumed different windows is not reachable, because no second
-  // thread exists that could choose a window.
+  // node. It takes one window from the channel state manager, reads every
+  // lane at that window's time, and calls the channel once. A state where
+  // sibling RX ports consumed different windows is not reachable, because the
+  // node has one clock and one thread that moves it.
   const auto run_producer = [&](std::size_t n) {
     WorkerDiag& diag = producer_diag[n];
     HopTrace& trace = producer_trace[n];
@@ -1289,13 +1307,12 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       // Optional receiver model (thermal-noise floor) applied once per row.
       const ModelConfig* rx_model = node.rx_model;
 
-      // The channel state of this node's links: which update is in effect and
-      // which links are active. Decided per window, before the inputs are
-      // aligned, because it needs no samples.
+      // The channel state manager decides each window of this node: its time,
+      // which update is in effect and which links are active. It needs no
+      // samples for that, only the node's clocks.
       ChannelStateManager& channel_state = channel_state_;
 
       const std::uint64_t rate = std::max<std::uint64_t>(1, node.sample_rate_hz);
-      bool epoch_set = false;
       const auto batch_duration = std::chrono::nanoseconds(
           (node.batch * 1000000000ULL) /
           std::max<std::uint64_t>(1, node.sample_rate_hz));
@@ -1308,164 +1325,126 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                        " burst_budget_ns=" + std::to_string(batch_duration.count()) + "\n";
 
       while (!stop_requested.load()) {
-        // (A) Output room. Every RX row must be able to take at least one
-        // sample. Partial progress is deliberate and mirrors the input side:
-        // demanding a full batch of headroom would strand the partial chunks a
-        // lock-step radio leaves behind, which is the B2.2 dead-lock in a new
-        // place.
+        // (A) The window. The channel state manager decides it from the
+        // node's clocks alone: it starts at the node clock and ends at the
+        // earliest of one batch later, the arrival clock of every source, and
+        // the delivery clock of every RX port plus its run-ahead bound. This
+        // thread decides nothing. While the clocks leave no samples it waits
+        // for one of them to move and asks again.
+        //
+        // The window ends where the samples end, not at a fixed batch. A
+        // fixed-batch serve strands the partial final chunk every lock-step
+        // radio leaves on its ring; in a multi-device fan-in/fan-out topology
+        // no radio can advance to refill it, so the whole relay dead-locks.
+        // The same holds on the output side, so one sample of room is enough.
+        //
+        // The arrival clock of a pruned lane's source limits the window like
+        // any other, although the lane's samples are not read. That keeps
+        // every node in step with every one of its sources. Without it, two
+        // cells joined only by pruned links drift apart until the rings
+        // between them are full, as measured on the live two-cell gate.
         diag.state.store("wait_room");
         const auto t_room_start = std::chrono::steady_clock::now();
-        std::size_t room = 0;
+        // The wait is for output room until the manager first reports
+        // otherwise, and for input from then on.
+        bool room_ready = false;
+        auto t_data_start = t_room_start;
+        auto t_align_start = t_room_start;
         bool room_stall_reported = false;
         auto next_room_report = t_room_start + kStallReportInterval;
+        bool starvation_counted = false;
+        bool data_stall_reported = false;
+        auto next_data_report = t_room_start + kStallReportInterval;
+        ChannelWindow* opened = nullptr;
         while (!stop_requested.load()) {
           const auto ticket = node_progress[n].ticket();
-          room = node.batch;
-          for (const std::size_t r : node.rx_ports) {
-            room = std::min(room, rx_headroom(*ports[r]));
+          const auto t_call = std::chrono::steady_clock::now();
+          ChannelWindow& decided =
+              channel_state.begin_window(node.id, superposition, node.rx_ports.size());
+          if (decided.length == 0 && decided.waits_for_delivery && !room_ready) {
+            diag.blocked_iters.fetch_add(1);
+            if (t_call >= next_room_report) {
+              report_node_stall(node, "output_room", t_call - t_room_start);
+              room_stall_reported = true;
+              next_room_report = t_call + kStallReportInterval;
+            }
+            wait_for_ring(knobs, node_progress[n], ticket, t_room_start);
+            continue;
           }
-          if (room > 0) {
+          if (!room_ready) {
+            room_ready = true;
+            t_data_start = t_call;
+            next_data_report = t_call + kStallReportInterval;
+            if (room_stall_reported) {
+              report_node_stall_cleared(node, "output_room", t_call - t_room_start);
+            }
+          }
+          // Only a node that has already produced can be starved; the first
+          // wait is the relay filling, not a real-time miss. The slot counter
+          // states that directly -- the throttle bookkeeping this used to
+          // read was rebased to zero once a second, so a starvation landing
+          // in that one slot went uncounted. Check before accepting ready
+          // input too: a late wake must count even if data arrived meanwhile.
+          if (diag.progress.load() > 0 && !starvation_counted &&
+              t_call - t_data_start > starvation_deadline) {
+            stats.rx_starvations.fetch_add(1);
+            diag.starvations.fetch_add(1, std::memory_order_relaxed);
+            starvation_counted = true;
+          }
+          if (decided.length > 0) {
+            opened = &decided;
+            t_align_start = t_call;
             break;
           }
+          diag.state.store("wait_data");
           diag.blocked_iters.fetch_add(1);
-          const auto now = std::chrono::steady_clock::now();
-          if (now >= next_room_report) {
-            report_node_stall(node, "output_room", now - t_room_start);
-            room_stall_reported = true;
-            next_room_report = now + kStallReportInterval;
+          if (t_call >= next_data_report) {
+            report_node_stall(node, "input_data", t_call - t_data_start);
+            data_stall_reported = true;
+            next_data_report = t_call + kStallReportInterval;
           }
-          wait_for_ring(knobs, node_progress[n], ticket, t_room_start);
+          wait_for_ring(knobs, node_progress[n], ticket, t_data_start);
         }
         // Only a genuine resume clears; a stop request is a shutdown, not
         // recovery, and must not be logged as one.
-        if (room_stall_reported && !stop_requested.load()) {
-          report_node_stall_cleared(node, "output_room",
-                                    std::chrono::steady_clock::now() - t_room_start);
+        if (data_stall_reported && opened != nullptr) {
+          report_node_stall_cleared(node, "input_data",
+                                    std::chrono::steady_clock::now() - t_data_start);
         }
-        if (room == 0) {
-          break; // stop requested while waiting for output room
+        if (opened == nullptr) {
+          break; // stop requested while waiting for a window
         }
-        const auto t_align_start = std::chrono::steady_clock::now();
-        const double room_us =
-            std::chrono::duration<double, std::micro>(t_align_start - t_room_start).count();
-
-        // (B) First slot: co-initialise every incoming lane's cursor to its
-        // source's earliest buffered sample in one pass. No ring discards
-        // anything before its first consumer co-initialises, so this is each
-        // ring's true start (sequence 0) -- the superposition still sums every
-        // lane from a common epoch. Co-initialising to the live frontier
-        // instead would drop whatever head-start IQ the lock-step radios had
-        // already buffered; in a multi-device topology that head-start is the
-        // radios' only timing slack, and dropping it dead-locks the relay.
-        if (!epoch_set) {
-          for (std::size_t k = 0; k != incoming.size(); ++k) {
-            auto& link = links[incoming[k]];
-            PortRuntime& src = *ports[link.src_index];
-            std::lock_guard<std::mutex> lk(src.ring_mutex);
-            link.cursor.store(src.tx_ring.earliest_sequence());
-            link.cursor_init.store(true);
-          }
-          epoch_set = true;
-        }
-        // Open the window in the channel state: due channel updates take
-        // effect here, and each incoming link is active or pruned from here to
-        // the end of the window.
-        ChannelWindow& channel_window =
-            channel_state.begin_window(node.id, superposition, node.rx_ports.size());
-        const auto t_data_start = std::chrono::steady_clock::now();
-        const double align_us =
-            std::chrono::duration<double, std::micro>(t_data_start - t_align_start).count();
-
-        // (C) Common input window: the largest amount simultaneously available
-        // on EVERY incoming lane, capped at the node batch and at the output
-        // room, instead of blocking until each lane holds a full fixed batch.
-        // A fixed-batch serve strands the partial final chunk every lock-step
-        // radio leaves on its ring; in a multi-device fan-in/fan-out topology
-        // no radio can advance to refill it, so the whole relay dead-locks.
-        //
-        // A pruned lane is waited for like any other, although its samples are
-        // not read. Waiting keeps every node in step with every one of its
-        // sources. Without it, two cells joined only by pruned links drift
-        // apart until the rings between them are full, as measured on the live
-        // two-cell gate.
-        std::size_t count = 0;
-        if (incoming.empty()) {
-          count = room; // no lanes -> zero-fill, still paced and bounded
-        } else {
-          const auto wait_start = std::chrono::steady_clock::now();
-          bool starvation_counted = false;
-          bool data_stall_reported = false;
-          auto next_data_report = wait_start + kStallReportInterval;
-          while (!stop_requested.load()) {
-            const auto ticket = node_progress[n].ticket();
-            std::size_t common = node.batch;
-            for (std::size_t k = 0; k != incoming.size(); ++k) {
-              auto& link = links[incoming[k]];
-              PortRuntime& src = *ports[link.src_index];
-              std::lock_guard<std::mutex> lk(src.ring_mutex);
-              std::uint64_t cur = link.cursor.load();
-              if (cur < src.tx_ring.earliest_sequence()) {
-                cur = src.tx_ring.earliest_sequence();
-                link.cursor.store(cur);
-                stats.tx_sequence_gaps.fetch_add(1);
-                diag.sequence_gaps.fetch_add(1, std::memory_order_relaxed);
-              }
-              // With a GPU ring, samples count once they are in it.
-              // A cursor never passes them: it moves by at most what was
-              // available, and the ring frees nothing a cursor has not passed.
-              const std::uint64_t frontier =
-                  src.gpu_ring ? src.gpu_sequence.load() : src.tx_ring.next_sequence();
-              if (cur > frontier) {
-                throw std::runtime_error("lane cursor is past the samples of its source: " + link.key);
-              }
-              const std::uint64_t avail = frontier - cur;
-              common = std::min<std::size_t>(common, static_cast<std::size_t>(avail));
-            }
-            const auto now = std::chrono::steady_clock::now();
-            // Only a node that has already produced can be starved; the first
-            // wait is the relay filling, not a real-time miss. The slot counter
-            // states that directly -- the throttle bookkeeping this used to
-            // read was rebased to zero once a second, so a starvation landing
-            // in that one slot went uncounted. Check before accepting ready
-            // input too: a late wake must count even if data arrived meanwhile.
-            if (diag.progress.load() > 0 && !starvation_counted &&
-                now - wait_start > starvation_deadline) {
-              stats.rx_starvations.fetch_add(1);
-              diag.starvations.fetch_add(1, std::memory_order_relaxed);
-              starvation_counted = true;
-            }
-            if (common > 0) {
-              count = std::min(common, room);
-              break;
-            }
-            diag.state.store("wait_data");
-            diag.blocked_iters.fetch_add(1);
-            if (now >= next_data_report) {
-              report_node_stall(node, "input_data", now - wait_start);
-              data_stall_reported = true;
-              next_data_report = now + kStallReportInterval;
-            }
-            wait_for_ring(knobs, node_progress[n], ticket, wait_start);
-          }
-          if (data_stall_reported && !stop_requested.load()) {
-            report_node_stall_cleared(node, "input_data",
-                                      std::chrono::steady_clock::now() - wait_start);
-          }
-        }
-        if (count == 0) {
-          break; // stop requested while waiting for lane data
-        }
+        ChannelWindow& channel_window = *opened;
+        const std::size_t count = channel_window.length;
         trace.add(HopEvent::ProduceDataReady, count);
         const auto t_read_start = std::chrono::steady_clock::now();
+        const double room_us =
+            std::chrono::duration<double, std::micro>(t_data_start - t_room_start).count();
         const double data_us =
-            std::chrono::duration<double, std::micro>(t_read_start - t_data_start).count();
+            std::chrono::duration<double, std::micro>(t_align_start - t_data_start).count();
+        const double align_us =
+            std::chrono::duration<double, std::micro>(t_read_start - t_align_start).count();
 
-        // (D) Read the window from every needed lane. Cursors do NOT move
-        // here; the window was sized against each ring's live frontier above
-        // and this thread is the only one that advances a cursor, so the ring
-        // cannot shift under the read. A lane that is not needed (a pruned
-        // lane whose power does not go into the noise) is not read and
-        // carries no samples.
+        // (D) Read the window from every needed lane, at the window's time.
+        // The node clock does not move here, and the pullers free nothing at
+        // or after it, so the samples stay in place until the window is
+        // completed. A lane that is not needed (a pruned lane whose power
+        // does not go into the noise) is not read and carries no samples.
+        //
+        // Every source must still hold the window's first sample. A window
+        // that starts before a ring's earliest sample is a sequence gap: the
+        // run stops on it, because a lane read at another time than its node
+        // is no longer aligned with the other lanes.
+        for (const std::size_t p : node_sources[n]) {
+          PortRuntime& src = *ports[p];
+          std::lock_guard<std::mutex> lk(src.ring_mutex);
+          if (channel_window.start < src.tx_ring.earliest_sequence()) {
+            stats.tx_sequence_gaps.fetch_add(1);
+            diag.sequence_gaps.fetch_add(1, std::memory_order_relaxed);
+            throw std::runtime_error("window of node " + node.id +
+                                     " starts before the samples kept for it: " + src.config->id);
+          }
+        }
         for (std::size_t k = 0; k != incoming.size(); ++k) {
           if (!channel_window.lanes[k].needed) {
             superposition[k].samples = {};
@@ -1477,17 +1456,17 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           std::span<const IqSample> in_place;
           {
             std::lock_guard<std::mutex> lk(src.ring_mutex);
-            // FEWER_COPIES: read the window where the puller put it. Only this
-            // thread advances the lane cursor and the puller discards nothing
-            // at or after it, so the storage is stable until (F) below.
+            // FEWER_COPIES: read the window where the puller put it. The
+            // puller frees nothing at or after the node clock, so the storage
+            // is stable until the window is completed.
             if (knobs.fewer_copies) {
-              in_place = src.tx_ring.view(link.cursor.load(), count);
+              in_place = src.tx_ring.view(channel_window.start, count);
             }
             // A window copied out of the ring has no place in the GPU ring.
             if (in_place.empty() && src.gpu_ring) {
               throw std::runtime_error("broker serve window is not one block of its ring: " + link.key);
             }
-            if (in_place.empty() && !src.tx_ring.read(link.cursor.load(), window)) {
+            if (in_place.empty() && !src.tx_ring.read(channel_window.start, window)) {
               throw std::runtime_error("broker serve window vanished from ring: " + link.key);
             }
           }
@@ -1507,9 +1486,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         // CUDA backend the per-lane shaping, the summation, and the receiver
         // model all run on the GPU. No lock needed: prepare() preallocated this
         // node's processor state, so concurrent calls touch disjoint state.
-        // DIRECT_ROWS: the row is the RX ring's own tail. (A) reserved the
-        // headroom and this is the ring's only writer, so the span is ours
-        // until (H) commits it.
+        // DIRECT_ROWS: the row is the RX ring's own tail. The window ends
+        // within the port's run-ahead bound and this is the ring's only
+        // writer, so the span is ours until (H) commits it.
         for (std::size_t r = 0; r != rows.size(); ++r) {
           std::span<IqSample> tail;
           if (knobs.direct_rows) {
@@ -1529,8 +1508,13 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         const auto t_commit_start = std::chrono::steady_clock::now();
         const double process_us =
             std::chrono::duration<double, std::micro>(t_commit_start - t_process_start).count();
-        // The window's sample count is now part of every link's time.
-        channel_state.complete_window(channel_window, count);
+        // The window is done: the manager raises the node clock and every
+        // link's clock by the window's own length. The pullers may now free
+        // the window's samples.
+        channel_state.complete_window(channel_window);
+        for (const auto p : node_sources[n]) {
+          ports[p]->tx_room_changed.notify();
+        }
 
         // The backend shapes and sums every incoming lane in one call, so the
         // truthful execution measurement is receiver-scoped. Publish the same
@@ -1567,18 +1551,6 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           publish_telemetry_snapshot(*ctl, ts);
         }
 
-        // (F) Commit: advance every lane cursor by the SAME count, in one
-        // loop, in the one thread that owns them. This is the statement that
-        // makes sibling-port alignment a structural invariant. A lane that was
-        // not read advances too, so it returns at the sample of this node's
-        // own time.
-        for (std::size_t k = 0; k != incoming.size(); ++k) {
-          links[incoming[k]].cursor.fetch_add(count);
-        }
-        for (const auto p : node_sources[n]) {
-          ports[p]->tx_room_changed.notify();
-        }
-
         // (G) Retain missed nominal time, but recover through a separately
         // rate-limited schedule. Idle time never becomes unlimited burst
         // credit. Output headroom and aligned input availability still gate
@@ -1592,8 +1564,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         const double throttle_us =
             std::chrono::duration<double, std::micro>(t_push_start - t_commit_start).count();
 
-        // (H) Publish each row to its RX port's ring. Headroom was reserved in
-        // (A) and this is the only producer, so the push cannot fail.
+        // (H) Publish each row to its RX port's ring. The window ends within
+        // the port's run-ahead bound and this is the only producer, so the
+        // push cannot fail.
         diag.state.store("push");
         for (std::size_t r = 0; r != node.rx_ports.size(); ++r) {
           PortRuntime& out = *ports[node.rx_ports[r]];
@@ -1709,6 +1682,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                 }
                 port.rx_cursor += take;
                 port.rx_ring.discard_before(port.rx_cursor);
+                port.delivery.store(port.rx_cursor);
                 port.rx_slots.pop_front();
               }
             }
@@ -1746,6 +1720,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           std::lock_guard<std::mutex> lk(port.rx_mutex);
           port.rx_cursor += take;
           port.rx_ring.discard_before(port.rx_cursor);
+          port.delivery.store(port.rx_cursor);
           port.rx_slots.pop_front();
         }
         if (!in_ring.empty()) {
@@ -1852,10 +1827,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     // Per-node producer stage timings from its last completed slot. process_us
     // is the WHOLE processor call -- on the CUDA backend its h2d/kernel/d2h
     // subset is reported separately by event=gpu_timings above. room_us and
-    // data_us are the two waits the producer can block on (output headroom and
-    // a common input window); throttle_us is the real-time pacing sleep;
-    // align_us is the epoch selection of the first slot and, in every slot,
-    // the opening of the channel window (due channel updates, pruning).
+    // data_us are the two waits the producer can block on (a radio taking
+    // samples from the node's RX ports, and samples arriving from the node's
+    // sources); throttle_us is the real-time pacing sleep; align_us is the
+    // channel state manager's call that opens the window (its time, due
+    // channel updates, pruning).
     for (std::size_t n = 0; n != nodes.size(); ++n) {
       const WorkerDiag& s = producer_diag[n];
       std::cout << "event=cpu_stage_timings t=" << elapsed_s << " node=" << nodes[n].id

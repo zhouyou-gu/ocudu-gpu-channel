@@ -68,10 +68,10 @@ The channel state belongs to neither backend. The **channel state manager** (`in
 
 | Call | Made on | What it does |
 |----|----|----|
-| `ChannelStateManager::begin_window` | node thread, before the samples are aligned | Takes each incoming link's due channel update and decides which links are active. Marks the edges whose samples the window reads (the needed edges). |
+| `ChannelStateManager::begin_window` | node thread, before the samples are read | Decides the window's time from the node's sample clocks: it starts at the node clock and ends where the arrival and delivery clocks allow, at most one batch later ([Window time](../development/designs/window-time.md)). Then takes each incoming link's due channel update and decides which links are active. Marks the edges whose samples the window reads (the needed edges). |
 | `ChannelStateManager::fold` | node thread, after the samples are read | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
 | `ChannelProcessor::process_window` | node thread | The backend's calculation, described above. It changes no channel state. |
-| `ChannelStateManager::complete_window` | node thread, after the calculation | Advances each link's clock by the window's sample count, sizes warmup and publishes telemetry. |
+| `ChannelStateManager::complete_window` | node thread, after the calculation | Raises each link's clock and the node clock by the window's sample count, sizes warmup and publishes telemetry. |
 
 The broker makes the four calls itself. `process_superposition(dst_node, edges, rx_model, rate, out)` makes the same four calls for a caller that already holds the samples; the benchmark and the unit tests use it, with a one-element `edges` list for a single edge.
 
@@ -94,7 +94,7 @@ The pruning result is per node and per link. `ChannelStateManager::window(node)`
 With copied host memory (`cuda_host_memory: copy`, the default on a discrete GPU), the input samples of every node on the device kernel path reach the GPU through GPU rings. A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. The broker registers one for every TX port that such a node has an edge from (`ChannelProcessor::reads_gpu_ring`, `register_gpu_ring`). There is no switch and no second path: such a node has no other input.
 
 - **Puller.** After a message is in the TX ring, the port's puller copies it to the GPU ring on the GPU ring's own CUDA stream and waits for the copy (`copy_to_gpu_ring`). Only then do the producers count the samples as available.
-- **Producer.** A node's window is taken at the node's own cursor. It is read in place: the TX ring has a wrap extension, storage past its end that repeats its first samples, so a window that wraps is still one block, in the TX ring and in the GPU ring. The extension is as long as the longest window.
+- **Producer.** A node's window is read at the node clock, on every source ring. It is read in place: the TX ring has a wrap extension, storage past its end that repeats its first samples, so a window that wraps is still one block, in the TX ring and in the GPU ring. The extension is as long as the longest window.
 - **Backend.** The call fills the source pointer table of the device kernels with pointers into the GPU rings. It packs nothing and copies no input samples. Step tables, the per-source power for `snr_db` noise, and the output copy stay in the call.
 
 A TX port that feeds several receiving nodes is copied once per message, not once per node and window. Pruning does not save the copy of a pruned source, because the puller copies before any node decides.

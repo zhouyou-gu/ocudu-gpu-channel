@@ -1196,7 +1196,7 @@
       "destination": "docs/assets/diagrams/reference-05.svg",
       "viewBox": "0 0 1000 250",
       "original_body_sha256": "1036070f3b0509e5529d9f5dbc5e47e00ecb35eca6772f0dcc4245b7eb2c6b49",
-      "xml_body_sha256": "1036070f3b0509e5529d9f5dbc5e47e00ecb35eca6772f0dcc4245b7eb2c6b49",
+      "xml_body_sha256": "6c66406a574ebcdeec5d3d02698e2be67d0238bcfa6e0a94188e68e0163f3553",
       "normalization": "HTML-only named entities become numeric XML entities; root receives namespace and standalone styling."
     },
     {
@@ -1204,7 +1204,7 @@
       "destination": "docs/assets/diagrams/reference-06.svg",
       "viewBox": "0 0 1000 295",
       "original_body_sha256": "ea90342eb654c8f234bbe5ebfadcdfbd0e2607d1efc6122ef3e29626ecbb52b5",
-      "xml_body_sha256": "0a5ab05464e38c240e9e3e32df7e9eed426343f268534f6cefc2fadb4f1203f5",
+      "xml_body_sha256": "271b0d73d7050781544df10a4657e468f1cf5564d45aa94f36ba9cbaac38bd93",
       "normalization": "HTML-only named entities become numeric XML entities; root receives namespace and standalone styling.",
       "revision": "2026-11-04: timing labels describe the nominal schedule and retained elapsed time with bounded recovery; geometry and original-body provenance retained."
     },

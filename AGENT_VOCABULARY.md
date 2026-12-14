@@ -82,7 +82,7 @@ Format: one entry per line, `Word: short description.`
 - channel matrix: complex weights arranged by RX-port row and TX-port column for a stated tap and time.
 - broker: the program that exchanges IQ streams with radio nodes and applies channel models.
 - puller: a broker thread that requests IQ samples from a TX port and writes them to a ring.
-- producer: a broker thread that selects a common input window and produces the IQ streams for a radio node's RX ports.
+- producer: a broker thread that reads each window the channel state manager decides for a radio node and produces the IQ streams for the node's RX ports.
 - REP worker: a broker thread that answers an RX port's requests using samples already written to its ring.
 - pacing: control of sample release times to match the sample rate.
 - look-ahead margin: the maximum processed IQ samples held ready for RX-port requests, measured as represented signal time.
@@ -95,7 +95,11 @@ Format: one entry per line, `Word: short description.`
 - underflow: an attempt to read more data from a buffer than it holds.
 - channel state: the channel model values of every physical link at a stated time.
 - channel update: a request to change the channel state of one physical link from a stated time.
-- channel state manager: the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state, applies channel updates, and decides which edges are omitted from calculation.
+- sample clock: a count of samples from the start of a run that one thread raises and other threads read.
+- arrival clock: the sample clock of a TX port, counting the samples of its IQ stream that are ready to read.
+- delivery clock: the sample clock of an RX port, counting the samples of its IQ stream that the radio has taken.
+- node clock: the sample clock of a radio node, counting the samples that its windows have covered.
+- channel state manager: the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state, applies channel updates, decides each radio node's windows from sample clocks, and decides which edges are omitted from calculation.
 - active edge: an edge kept in channel calculation and superposition.
 - pruned edge: an edge omitted from channel calculation and superposition.
 - needed edge: an edge whose input samples a window's calculation reads.

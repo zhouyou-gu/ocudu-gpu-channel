@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- Branch `feat/window-time` (from `f39bd8f`), merged into `main` and pushed on the user's word (2026-12-14), moves the window decision into the channel state manager, which times each window from sample clocks (user instruction, 2026-12-14). Output is bit-identical to `f39bd8f` on RTX 5090 and Spark.
+
 - Branch `feat/gpu-ring-default` (from `d90fc59`), merged into `main` and pushed on the user's word (2026-12-11), makes GPU rings the only input of copied host memory on the device kernel path and removes `runtime.cuda_gpu_ring` (user instruction, 2026-12-11). Fingerprints are identical to `d90fc59`.
 
 - Branch `proto/gpu-ring` (from `cacb1b9`) adds a GPU ring per TX port behind `runtime.cuda_gpu_ring`, default off, and is merged into `main` and pushed (user decisions, 2026-12-11). Default output is bit-identical to `cacb1b9`.
@@ -57,6 +59,7 @@
 
 ## Current Capabilities and Limits
 
+- Since the window time merge (2026-12-14), a sequence gap stops the run, and an update that arrives during a wait takes effect one window earlier than at `f39bd8f`. No live radio run has used it.
 - With copied host memory, nodes on the device kernel path read GPU rings only; the puller copies each message once. Host-staging nodes and mapped host memory read the TX rings. A node with over 128 source ports is refused.
 - A traced run (`nsys --trace=cuda`) of the threaded bench with GPU rings hangs in 3 to 8 of 30 runs, inside `libcupti` (#24); 0 of 60 hung untraced. No live radio run has used GPU rings, now the default on a discrete GPU.
 - Rank-1 2×1/4×1 DL MISO and 1×2/1×4 UL SIMO work through the CUDA broker with a one-port srsUE. Synthetic captures prove multi-branch computation; the tested live DL radiates only gNB port 0, so live DL evidence is a scalar check.
@@ -73,6 +76,7 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| Window time decided by the channel state manager, 2026-12-14, `feat/window-time` | RTX 5090: CPU CTest 17/17, ThreadSanitizer 17/17, CUDA CTest 17/17, GPU sequence passed with GPU rings required and with mapped host memory, 162 fingerprints and the relay stream hash equal `f39bd8f`. Spark: CTest 16/17 in the CUDA and CPU builds against 15/16 at the base, fingerprints identical, relay stream hash equal, GPU sequence passed mapped and copied. | `cpu_parallel` fails in every Spark build, at the base too (#13). No live radio run. Evidence in ignored `validation/window-time-20261214/`. |
 | GPU ring as the single copy-mode input, 2026-12-11, `feat/gpu-ring-default` | RTX 5090: CPU CTest 16/16, ThreadSanitizer 16/16, CUDA CTest 16/16, GPU sequence 9/9 with GPU rings required, 135 fingerprints equal `d90fc59`, 27/27 mapped cases equal. Spark, final tree: CTest 16/16 in the CUDA builds and 15/16 in the CPU builds, for base and new alike; fingerprints identical; 27/27 copied cases equal; GPU sequence passed mapped and copied. | `cpu_parallel` fails in the Spark CPU builds (#13). No live radio run. |
 | GPU ring per TX port, 2026-12-11, `proto/gpu-ring` | RTX 5090: CPU/CUDA CTest 16/16 each, ThreadSanitizer 16/16, GPU sequence passed with the option off and on, 135 default fingerprints equal `cacb1b9`, 27/27 GPU ring fingerprints equal default CUDA. Spark: CTest 15/16 each, same fingerprint results, GPU sequence passed off and on | ThreadSanitizer does not reach the CUDA-only path; no live radio run; Spark `cpu_parallel` fails as on `cacb1b9`; the option is slower than mapped memory on the Spark; [report](docs/reports/performance/2026-12-11-gpu-ring/README.md) |
 | Merged #22 and #23, 2026-12-03 | RTX 5090: CPU/CUDA CTest 15/15 each, GPU sequence 9/9, 222 Python tests, frontend and strict documentation checks. Spark: CTest 14/15 each, GPU sequence stages 3–9. Default output bit-identical to `c3753c0` on 10 topologies; pruned output equals #22 alone and is unchanged at 1–8 host-prep workers | Spark `cpu_parallel` fails as on `c3753c0`; live radio gates and performance not rerun; evidence in ignored `validation/pr-merge-20261203/` |
@@ -97,6 +101,17 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### Window time decided by the channel state manager — 2026-12-14
+
+- On the user's instruction, `begin_window` decides each window from sample clocks: start at the node clock, end at the earliest of one batch, every arrival clock and every delivery clock plus one batch. The broker passes no sample count.
+- Lane cursors are removed. The node clock, held by the manager, is the read position on every incoming edge, and a puller frees TX samples before the earliest node clock among the nodes that read them.
+- A window still ends where the samples end, because a fixed window dead-locks lock-step radios. A window of zero length changes nothing in the manager.
+- Behaviour changes: an update that arrives during a wait takes effect in the window after the wait, one window earlier than before. A sequence gap stops the run with an error, and a manager times one run.
+- Mutation probes on RTX 5090: with a fixed window in the manager, and with pullers freeing samples not yet passed, the `broker` test fails. Both source files were restored and compared afterwards.
+- A later CPU run on RTX 5090 failed `broker` from the second probe's object, which the build kept because the restored source carried an older time. After a forced rebuild the suite passes 17/17 and `broker` passes 30 of 30.
+- Added test `window_time`, the [design page](docs/development/designs/window-time.md), four vocabulary entries for the sample clocks and three harness rules. Concept, reference and testing pages and two diagrams follow; strict documentation build passes.
+- Final checks passed on RTX 5090 and Spark (validation record). Nothing is committed, merged or pushed.
 
 ### GPU ring as the single copy-mode input — 2026-12-11
 
@@ -655,6 +670,8 @@ Historical ledgers:
 - [Sionna contributor at 066a702](archive/progress/AGENT_PROGRESS-ehs0-066a702.md).
 
 ## Next Resume Point
+
+Window time: branch `feat/window-time` is merged into `main` and pushed on the user's word (2026-12-14), with every check passed on RTX 5090 and Spark. No live radio run has used it.
 
 Channel state manager: merged and pushed in `9875d94`, the sweep fix in `e362524`. The move of the request checks into the manager, with the application owning the manager (`bb8e223`), is merged and pushed. No emulator work is queued.
 

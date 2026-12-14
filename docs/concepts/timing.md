@@ -8,24 +8,24 @@
 
 Four mechanisms govern sample alignment and timing:
 
-1.  **Sequence-aligned superposition** — every incoming-edge cursor reads from the same virtual time slice on every serve, so the kernel's `staged[k·count + idx]` for different `k` always represents the same instant in source time.
+1.  **Sequence-aligned superposition** — every incoming edge of a node is read at one time, the node clock, on every serve ([Window time](../development/designs/window-time.md)), so the kernel's `staged[k·count + idx]` for different `k` always represents the same instant in source time.
 2.  **Per-edge propagation delay** — a chain-leading `tdl` step shifts an edge back in time (and optionally splits it across multipath taps), with continuity preserved across slot boundaries via a per-edge `delay_line` ring (in `DeviceLinkState` global memory on the device path, in `LinkModelState` on the host fallback).
 3.  **Wall-clock throttle** — the producer retains the original nominal schedule and permits at most one batch of immediate catch-up credit. A separate limiter bounds sustained recovery to the configured rate above nominal, at most 1%. Delays remain eligible for recovery; they are not erased by moving the nominal deadline. Buffer availability and processing headroom still determine achieved progress ([bounded catch-up](timing.md#mimo-pacing)).
-4.  **One epoch per radio** — on a multi-port radio, all ports advance on the same window, chosen once by one thread and cut on the same boundaries all the way to the wire ([One sample epoch per radio](timing.md#mimo-epoch)). Per-port state that can drift independently is not an acceptable implementation of a matrix channel.
+4.  **One epoch per radio** — on a multi-port radio, all ports advance on the same window, decided once by the channel state manager and cut on the same boundaries all the way to the wire ([One sample epoch per radio](timing.md#mimo-epoch)). Per-port state that can drift independently is not an acceptable implementation of a matrix channel.
 
-![Diagram H — per-source rings + co-initialised cursors + a common-window read. Co-init gives every edge a shared time origin; the common-window rule keeps them aligned every serve. (Wall-clock pacing is visualised separately in Diagram L; per-edge delay in Diagram M.)](../assets/diagrams/reference-05.svg)
+![Diagram H — per-source rings, one node clock and one window read at it. Every stream starts at sequence 0, which gives every edge a shared time origin; reading every edge at the node clock keeps them aligned every serve. (Wall-clock pacing is visualised separately in Diagram L; per-edge delay in Diagram M.)](../assets/diagrams/reference-05.svg)
 
 <a href="../assets/diagrams/reference-05.svg">Open this diagram at full size</a>
 
-Diagram H — per-source rings + co-initialised cursors + a common-window read. Co-init gives every edge a shared time origin; the common-window rule keeps them aligned every serve. (Wall-clock pacing is visualised separately in Diagram L; per-edge delay in Diagram M.)
+Diagram H — per-source rings, one node clock and one window read at it. Every stream starts at sequence 0, which gives every edge a shared time origin; reading every edge at the node clock keeps them aligned every serve. (Wall-clock pacing is visualised separately in Diagram L; per-edge delay in Diagram M.)
 
-Diagram H is one moment — a single serve. Diagram L shows the nominal schedule across many serves: every cursor advances by `serve` samples per step. Input, processing or output delays can shift that schedule behind wall time; source alignment survives those delays.
+Diagram H is one moment — a single serve. Diagram L shows the nominal schedule across many serves: the node clock advances by `serve` samples per step. Input, processing or output delays can shift that schedule behind wall time; source alignment survives those delays.
 
-![Diagram L — nominal cursor evolution across serves without stalls. Sources advance together; recovery retains elapsed time while bounding release credit and rate.](../assets/diagrams/reference-06.svg)
+![Diagram L — nominal node clock evolution across serves without stalls. Sources advance together; recovery retains elapsed time while bounding release credit and rate.](../assets/diagrams/reference-06.svg)
 
 <a href="../assets/diagrams/reference-06.svg">Open this diagram at full size</a>
 
-Diagram L — nominal cursor evolution across serves. Every source's cursor starts at sequence 0 (co-init at `t = 0`) and advances by `serve` samples each serve, in lockstep across all edges. The drawing assumes timely input and consumption; delays remain visible while recovery is rate-limited.
+Diagram L — nominal node clock evolution across serves. Every source's stream starts at sequence 0 at `t = 0`. The node clock is the read position on every ring and advances by `serve` samples each serve, so all edges move in lockstep. The drawing assumes timely input and consumption; delays remain visible while recovery is rate-limited.
 
 Diagrams H and L describe alignment *between* sources — the same virtual time index reaches every ring at the same moment. Diagram M zooms in on what happens *after* alignment: each per-edge leading `tdl` step shifts its source's contribution by an independent per-edge delay `d`<sub>`k`</sub>, so the same virtual instant arrives at different points along each edge's tap timeline.
 
@@ -57,10 +57,10 @@ A matrix channel is a statement about simultaneity: every coefficient of `H` rel
 The per-slot data path splits into three thread roles, `nodes + 2 × ports` in total:
 
 - **A puller per port** drains its peer's TX into that port's ring. Unchanged from Parts III–IV.
-- **A producer per radio node** chooses the serve window **once**, reads every incoming lane at that window, calls the channel exactly once, advances every source cursor by the same count in one loop, paces to the node sample rate, and pushes each output row into its RX port's ring.
+- **A producer per radio node** takes the serve window **once** from the channel state manager, which decides it from the node's sample clocks, reads every incoming lane at that window's time, calls the channel exactly once, paces to the node sample rate, and pushes each output row into its RX port's ring.
 - **A REP worker per port** owns only the socket state machine: receive a request, pop one window, reply. It selects nothing.
 
-The window choice moving out of the request-driven thread is the whole point. In the single-antenna design each destination's server thread picked its own window at its own instant; with two such threads owning the two rows of one radio, they could pick different counts and drift apart permanently. With one producer per node there is no second thread that *could* pick a different window, so sibling ports consuming different sample ranges is not a state the design can reach.
+The window choice moving out of the request-driven thread is the whole point. In the single-antenna design each destination's server thread picked its own window at its own instant; with two such threads owning the two rows of one radio, they could pick different counts and drift apart permanently. With one node clock and one producer per node there is no second thread that *could* take a different window, so sibling ports consuming different sample ranges is not a state the design can reach.
 
 That guarantee has to survive the last hop to the wire. The producer publishes a window to every sibling ring in one loop; the REP workers then answer **with exactly one such window**, taken from a queue of boundaries the producer wrote under the same lock as the samples. Sizing a reply the obvious way instead — `min(batch, available)` — reads ring occupancy, and two sibling threads sample that at two different instants, so a producer push landing between them splits one common window into two differently-sized replies. That is not a hypothetical: it happened, at a rate of 4 groups in 23 483, and it is what the two-port test peer's `sibling_size_mismatches` counter exists to see.
 
