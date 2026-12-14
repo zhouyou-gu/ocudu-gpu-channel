@@ -119,8 +119,8 @@ public:
   // This is one whole window for a caller that already holds the samples. It
   // makes the four calls of a window in order: the channel state manager's
   // begin_window and fold, then process_window, then complete_window. The
-  // broker makes the same four calls itself, because it opens the window
-  // before it has aligned the samples.
+  // broker makes the same four calls itself, because the channel state
+  // manager decides the window's time before the broker reads the samples.
   void process_superposition(const std::string& dst_key,
                              const std::vector<SuperpositionInput>& inputs,
                              const ModelConfig* rx_model,

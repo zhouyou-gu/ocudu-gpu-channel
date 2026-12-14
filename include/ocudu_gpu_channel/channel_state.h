@@ -6,6 +6,8 @@
 // and hands it to the broker, to the backend and to the control server, so the
 // request checks and these decisions have one home for both backends:
 //
+//   - the time of each window of each radio node: where it starts and how
+//     many samples it has,
 //   - which values each lane's model chain reads in this window,
 //   - whether a pending channel update takes effect in this window,
 //   - which physical links are active and which are pruned,
@@ -24,13 +26,19 @@
 // the node's producer thread, with the backend's processing call between the
 // last two:
 //
-//   begin_window     takes due channel updates, decides active links and
-//                    marks the needed lanes. It needs no samples, so the
-//                    broker calls it before it aligns the node's inputs, and
-//                    then reads the needed lanes only.
+//   begin_window     decides the window's time from sample clocks, then takes
+//                    due channel updates, decides active links and marks the
+//                    needed lanes. It needs no samples. While the clocks
+//                    leave no time for a window it changes nothing, and the
+//                    broker calls it again once a clock has moved. The broker
+//                    then reads the needed lanes at the window's time.
 //   fold             adds the power of pruned lanes to their RX ports' noise
 //   (ChannelProcessor::process_window shapes and sums the active lanes)
-//   complete_window  sizes warmup, publishes telemetry, advances the clocks
+//   complete_window  sizes warmup, publishes telemetry, raises the node clock
+//                    and the link clocks by the window's sample count
+//
+// The broker decides nothing about a window and reports no sample count. It
+// keeps one sample clock per port, and the manager reads them: see NodeClocks.
 //
 // ChannelProcessor::process_superposition makes the four calls in one, for a
 // caller that already holds the samples.
@@ -44,6 +52,7 @@
 #include "ocudu_gpu_channel/mutable_params.h"
 #include "ocudu_gpu_channel/physical_link.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -95,6 +104,32 @@ struct ChannelUpdateStats {
   std::uint64_t force_inert_warnings = 0;
 };
 
+// A sample clock counts samples from the start of the run. One thread raises
+// it and other threads read it. Every IQ stream of a run starts at sample 0,
+// so equal values of two sample clocks are the same time.
+using SampleClock = std::atomic<std::uint64_t>;
+
+// The sample clocks that limit the windows of one radio node. The broker owns
+// them, one per port, and raises them as samples arrive and leave. The manager
+// reads them and decides each window from them alone.
+struct NodeClocks {
+  // The largest sample count of one window.
+  std::size_t longest_window = 0;
+  // The arrival clock of every TX port the node reads. The port's samples
+  // before the clock's value are ready to read. A window ends at or before the
+  // earliest arrival clock, so it holds only samples that have arrived on
+  // every incoming lane, pruned lanes included.
+  std::vector<const SampleClock*> arrival;
+  // For every RX port of the node: its delivery clock, and how many samples
+  // the node may be ahead of it. The radio has taken the port's samples before
+  // the clock's value. A window ends at or before clock + lead.
+  struct Delivery {
+    const SampleClock* clock = nullptr;
+    std::uint64_t lead = 0;
+  };
+  std::vector<Delivery> delivery;
+};
+
 // The channel state of one lane: the values its model chain reads, and its
 // place in its physical link.
 //
@@ -142,6 +177,19 @@ struct WindowLink {
 // also the node's pruning result: how many of its lanes are active, and the
 // noise the pruned ones add.
 struct ChannelWindow {
+  // The window's time: the sample index of its first sample, counted from the
+  // start of the run, and its sample count. Every incoming lane is read at
+  // `start`, and every clock of the node moves by `length`.
+  std::uint64_t start = 0;
+  // Zero means that the node's clocks leave no time for a window yet. Such a
+  // window is not open: nothing else in it is valid and nothing was decided.
+  std::size_t length = 0;
+  // With a length of zero, what the node waits for: true, a radio to take
+  // samples from the node's RX ports; false, samples to arrive from a source.
+  bool waits_for_delivery = false;
+  // The node's clock, which complete_window raises by `length`.
+  SampleClock* node_clock = nullptr;
+
   std::vector<WindowLane> lanes;
   std::vector<WindowLink> links;
   // Noise power that pruned lanes add to each RX port, filled by fold().
@@ -206,20 +254,57 @@ public:
   // Returns the physical link, creating it on first use.
   PhysicalLinkRuntime& link(const std::string& physical_link_key);
 
-  // Creates the node's window storage. Called for every node before producer
-  // threads start, so begin_window never inserts while another thread reads.
+  // Creates the node's window storage and its clock. Called for every node
+  // before producer threads start, so begin_window never inserts while another
+  // thread reads.
   void register_node(const std::string& node_key);
 
-  // Takes due channel updates for every physical link among `inputs`, once
-  // per link, copies changed link values to that link's lanes (a lane that
-  // owns its tap 0 keeps it), and decides
+  // Gives the node the sample clocks that limit its windows. The broker calls
+  // it for every node before its threads start. The clocks must stay valid
+  // until release_node_clocks. A manager times one run: the node clock must
+  // still be zero, because every stream of the run starts at sample 0.
+  void set_node_clocks(const std::string& node_key, NodeClocks clocks);
+  // Drops the pointers to the broker's clocks. The node clock stays readable.
+  void release_node_clocks(const std::string& node_key);
+
+  // The node clock: the time of the first sample of the node's next window.
+  // complete_window raises it, on the node's thread. Other threads read it:
+  // every incoming lane of the node has been read up to this time, so the
+  // broker frees a TX port's samples before the earliest node clock among the
+  // nodes that read the port. The reference stays valid while the manager
+  // lives. Throws std::out_of_range for an unknown node.
+  const SampleClock& node_clock(const std::string& node_key) const;
+
+  // Opens the node's next window.
+  //
+  // First it decides the window's time from the node's clocks. The window
+  // starts at the node clock. It ends at the earliest of
+  //   - the node clock plus the longest window,
+  //   - every arrival clock,
+  //   - every delivery clock plus its lead.
+  // When that leaves no samples, the returned window has length zero and says
+  // which kind of clock holds it. Nothing was changed: call again after a
+  // clock has moved. An arrival clock behind the node clock is an error.
+  //
+  // Then, for a window with samples, it takes due channel updates for every
+  // physical link among `inputs`, once per link, copies changed link values
+  // to that link's lanes (a lane that owns its tap 0 keeps it), and decides
   // which links are active by comparing each link's stored gain with the
   // threshold. Marks the lanes whose samples the window reads. Reads the
   // lanes' keys and RX ports, not their samples. `rows` is the node's RX port
   // count.
+  //
+  // Throws std::logic_error for a node without clocks.
   ChannelWindow& begin_window(const std::string& node_key,
                               const std::vector<SuperpositionInput>& inputs,
                               std::size_t rows);
+
+  // The same for a caller that already holds the window's samples, and so
+  // gives their count as `length`. The window starts at the node clock. Throws
+  // std::logic_error for a node that has clocks.
+  ChannelWindow& begin_window(const std::string& node_key,
+                              const std::vector<SuperpositionInput>& inputs,
+                              std::size_t rows, std::size_t length);
 
   // Adds the power of every pruned lane to its RX port's noise, when noise
   // folding is on. `inputs` are the inputs given to begin_window, now with
@@ -228,11 +313,16 @@ public:
 
   // The node's last window. Read it on the node's thread, or when no window
   // of the node is open. Throws std::out_of_range for an unknown node.
-  const ChannelWindow& window(const std::string& node_key) const { return windows_.at(node_key); }
+  const ChannelWindow& window(const std::string& node_key) const
+  {
+    return nodes_.at(node_key).window;
+  }
 
-  // Completes every physical link of the window, whose sample count is
-  // `count`: sizes warmup, publishes telemetry and advances the link's clock.
-  void complete_window(ChannelWindow& window, std::size_t count) const;
+  // Completes the window: for every physical link in it, sizes warmup,
+  // publishes telemetry and raises the link's clock by the window's length.
+  // Then raises the node clock by the same length. One call moves both, so
+  // the read position of the lanes and the time of the links cannot differ.
+  void complete_window(ChannelWindow& window) const;
 
   // Link id to the control block of each physical link.
   std::unordered_map<std::string, BrokerLinkControl*> control_links();
@@ -241,10 +331,23 @@ private:
   std::optional<double> prune_threshold_db_;
   double prune_hysteresis_db_ = 0.0;
   bool prune_fold_to_awgn_ = false;
+  // One radio node: its last window, its clock, and the clocks that limit its
+  // windows when the broker has set them.
+  struct NodeState {
+    ChannelWindow window;
+    SampleClock clock{0};
+    NodeClocks limits;
+    bool has_limits = false;
+  };
+  NodeState& node_state(const std::string& node_key);
+  // The part of begin_window that follows the decision of the window's time.
+  void open_window(ChannelWindow& window, const std::vector<SuperpositionInput>& inputs,
+                   std::size_t rows);
+
   // Node-based maps: pointers into them stay valid while the tables grow.
   std::unordered_map<std::string, PhysicalLinkRuntime> links_;
   std::unordered_map<std::string, LaneChannelState> lanes_;
-  std::unordered_map<std::string, ChannelWindow> windows_;
+  std::unordered_map<std::string, NodeState> nodes_;
   // Options, counters and open batches of handle_update().
   std::unique_ptr<ChannelUpdateState> updates_;
 };

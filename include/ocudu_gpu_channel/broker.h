@@ -52,9 +52,10 @@ class Broker {
 public:
   // `channel_state` is the channel state manager of this emulator. The
   // application owns it, and it must outlive the broker. The broker creates
-  // the backend, which registers the topology's links in it, and calls it
-  // around each window: begin_window before alignment, fold after the read,
-  // complete_window after the backend's call.
+  // the backend, which registers the topology's links in it. In run() the
+  // broker hands it the sample clocks of its ports and calls it around each
+  // window: begin_window for the window's time and state, fold after the
+  // read, complete_window after the backend's call. A manager times one run.
   Broker(TopologyConfig config, ChannelStateManager& channel_state);
 
   // Must be called before run(); ignored once the workers are up.

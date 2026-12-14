@@ -23,10 +23,10 @@ void ChannelProcessor::process_superposition(const std::string& dst_key,
     return;
   }
   ChannelStateManager& state = channel_state();
-  ChannelWindow& window = state.begin_window(dst_key, inputs, outputs.size());
+  ChannelWindow& window = state.begin_window(dst_key, inputs, outputs.size(), outputs[0].size());
   state.fold(window, inputs);
   process_window(dst_key, window, inputs, rx_model, sample_rate_hz, outputs);
-  state.complete_window(window, outputs[0].size());
+  state.complete_window(window);
 }
 
 namespace {

@@ -73,20 +73,104 @@ PhysicalLinkRuntime& ChannelStateManager::link(const std::string& physical_link_
 
 void ChannelStateManager::register_node(const std::string& node_key)
 {
-  windows_.try_emplace(node_key);
+  nodes_.try_emplace(node_key);
+}
+
+ChannelStateManager::NodeState& ChannelStateManager::node_state(const std::string& node_key)
+{
+  auto it = nodes_.find(node_key);
+  if (it == nodes_.end()) {
+    // Only a caller that skipped prepare() gets here, and such a caller runs
+    // on one thread.
+    it = nodes_.try_emplace(node_key).first;
+  }
+  return it->second;
+}
+
+void ChannelStateManager::set_node_clocks(const std::string& node_key, NodeClocks clocks)
+{
+  NodeState& node = node_state(node_key);
+  if (node.clock.load() != 0) {
+    throw std::logic_error("a channel state manager times one run, and node " + node_key +
+                           " has already had a window");
+  }
+  node.limits = std::move(clocks);
+  node.has_limits = true;
+}
+
+void ChannelStateManager::release_node_clocks(const std::string& node_key)
+{
+  NodeState& node = node_state(node_key);
+  node.limits = NodeClocks{};
+  node.has_limits = false;
+}
+
+const SampleClock& ChannelStateManager::node_clock(const std::string& node_key) const
+{
+  return nodes_.at(node_key).clock;
 }
 
 ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
                                                  const std::vector<SuperpositionInput>& inputs,
                                                  std::size_t rows)
 {
-  auto window_it = windows_.find(node_key);
-  if (window_it == windows_.end()) {
-    // Only a caller that skipped prepare() gets here, and such a caller runs
-    // on one thread.
-    window_it = windows_.try_emplace(node_key).first;
+  NodeState& node = node_state(node_key);
+  if (!node.has_limits) {
+    throw std::logic_error("node " + node_key + " has no clocks to decide its window from");
   }
-  ChannelWindow& window = window_it->second;
+  ChannelWindow& window = node.window;
+  window.node_clock = &node.clock;
+  // Only this thread raises the node clock. The other clocks only rise, so a
+  // window decided from the values read here still fits once it is read.
+  const std::uint64_t start = node.clock.load();
+  window.start = start;
+  window.length = 0;
+  window.waits_for_delivery = false;
+  std::uint64_t end = start + node.limits.longest_window;
+  for (const NodeClocks::Delivery& delivery : node.limits.delivery) {
+    end = std::min(end, delivery.clock->load() + delivery.lead);
+  }
+  if (end <= start) {
+    window.waits_for_delivery = true;
+    return window;
+  }
+  for (const SampleClock* arrival : node.limits.arrival) {
+    const std::uint64_t arrived = arrival->load();
+    if (arrived < start) {
+      throw std::runtime_error("the clock of node " + node_key +
+                               " is past the samples that arrived from a source");
+    }
+    end = std::min(end, arrived);
+  }
+  if (end == start) {
+    return window;
+  }
+  window.length = static_cast<std::size_t>(end - start);
+  open_window(window, inputs, rows);
+  return window;
+}
+
+ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
+                                                 const std::vector<SuperpositionInput>& inputs,
+                                                 std::size_t rows, std::size_t length)
+{
+  NodeState& node = node_state(node_key);
+  if (node.has_limits) {
+    throw std::logic_error("node " + node_key + " takes its window from its clocks");
+  }
+  ChannelWindow& window = node.window;
+  window.node_clock = &node.clock;
+  window.start = node.clock.load();
+  window.length = length;
+  window.waits_for_delivery = false;
+  open_window(window, inputs, rows);
+  return window;
+}
+
+void ChannelStateManager::open_window(ChannelWindow& window,
+                                      const std::vector<SuperpositionInput>& inputs,
+                                      std::size_t rows)
+{
   window.lanes.clear();
   window.links.clear();
   window.extra_noise_by_row.assign(rows, 0.0);
@@ -168,7 +252,6 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
       ++window.active_lanes;
     }
   }
-  return window;
 }
 
 void ChannelStateManager::fold(ChannelWindow& window,
@@ -189,11 +272,13 @@ void ChannelStateManager::fold(ChannelWindow& window,
   }
 }
 
-void ChannelStateManager::complete_window(ChannelWindow& window, std::size_t count) const
+void ChannelStateManager::complete_window(ChannelWindow& window) const
 {
   for (auto& link : window.links) {
-    complete_physical_link(*link.runtime, *link.id, link.outcome, count);
+    complete_physical_link(*link.runtime, *link.id, link.outcome, window.length);
   }
+  // Last: from here other threads may free the window's samples.
+  window.node_clock->store(window.start + window.length);
 }
 
 std::unordered_map<std::string, BrokerLinkControl*> ChannelStateManager::control_links()

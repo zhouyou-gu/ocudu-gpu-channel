@@ -731,7 +731,7 @@ void test_window_reads_needed_lanes_only()
     std::span<ocg::IqSample> row(out.data(), out.size());
 
     ocg::ChannelStateManager& state = proc->channel_state();
-    ocg::ChannelWindow& window = state.begin_window("ue0", inputs, 1);
+    ocg::ChannelWindow& window = state.begin_window("ue0", inputs, 1, kCount);
     needed_out = 0;
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       require(window.lanes[k].needed == (window.lanes[k].active || fold),
@@ -749,7 +749,7 @@ void test_window_reads_needed_lanes_only()
     const ocgtest::WindowGpuRings gpu_rings(*proc, "ue0", inputs);
     proc->process_window("ue0", window, inputs, rx_model, 23040000ULL,
                          std::span<std::span<ocg::IqSample>>(&row, 1));
-    state.complete_window(window, kCount);
+    state.complete_window(window);
     return out;
   };
 

@@ -1078,6 +1078,21 @@ void scenario_multi_ue_lockstep()
   require(gnb_received.load() > 0, "gnb0 RX received no superposed uplink");
   require(ue0_received.load() > 0, "ue0 RX received no downlink");
   require(ue1_received.load() > 0, "ue1 RX received no downlink");
+
+  // One time per node. The node clock was the read position of every lane
+  // into the node, and it equals the clock of every link into the node. A
+  // radio cannot have received more samples than its node clock counts.
+  const ocg::ResolvedTopology resolved = ocg::resolve_topology(config);
+  for (const auto& lane : resolved.lanes) {
+    const std::uint64_t node_time = channel_state.node_clock(lane.dst_node).load();
+    require(node_time > 0, "a node clock did not move");
+    require(channel_state.link(lane.physical_link_key).clock.slot_start_samples == node_time,
+            "a link clock differs from the clock of its destination node");
+  }
+  require(gnb_received.load() <= channel_state.node_clock("gnb0").load() &&
+              ue0_received.load() <= channel_state.node_clock("ue0").load() &&
+              ue1_received.load() <= channel_state.node_clock("ue1").load(),
+          "a radio received more samples than its node clock counts");
 }
 
 // Fail-fast regression for the 2026-10-01 multi-UE wedge: the same lock-step
