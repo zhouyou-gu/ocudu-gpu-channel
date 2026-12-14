@@ -16,7 +16,7 @@ Two threads wrote the same pending flags, a batch on one link was not taken as a
 
 The **channel state manager** (`include/ocudu_gpu_channel/channel_state.h`, `src/channel_state.cpp`, `src/channel_update.cpp`) is one object. The application creates it and hands it to the broker, to the backend and to the control server. It checks channel update requests, and it holds, for both backends:
 
-- every physical link's clock, the values in effect, the pending channel update and the control block that holds it;
+- every radio node's clock and every physical link's clock, the values in effect, the pending channel update and the control block that holds it;
 - every edge's values, which are the link's values except where a fixed matrix gives the edge its own tap 0;
 - the pruning configuration and, for every link, whether it is active;
 - for every radio node, the result of its last window.
@@ -44,13 +44,13 @@ The node's producer thread makes four calls for each window.
 
 | Order | Call | What it does |
 |----|----|----|
-| 1 | `ChannelStateManager::begin_window` | For each incoming link, compares one atomic sequence number; if it has moved, takes the mutex and copies the due pending state. Decides which links are active. Marks the needed edges. |
-| | broker | Waits until every incoming edge has the window's samples, then reads the needed edges only. |
+| 1 | `ChannelStateManager::begin_window` | Decides the window's time from the node's sample clocks ([Window time](window-time.md)). While they leave no samples it changes nothing and the broker calls again. Then, for each incoming link, compares one atomic sequence number; if it has moved, takes the mutex and copies the due pending state. Decides which links are active. Marks the needed edges. |
+| | broker | Reads the needed edges at the window's time. |
 | 2 | `ChannelStateManager::fold` | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
 | 3 | `ChannelProcessor::process_window` | The backend calculates the active edges, sums them per RX port and applies the receiver model. It changes no channel state. |
-| 4 | `ChannelStateManager::complete_window` | Advances each link's clock by the window's sample count, sizes warmup and publishes telemetry. |
+| 4 | `ChannelStateManager::complete_window` | Raises each link's clock and the node clock by the window's sample count, sizes warmup and publishes telemetry. |
 
-`begin_window` needs no samples, so the broker calls it before it selects the common window. A channel update that arrives while a node waits for samples therefore takes effect in the window after that one.
+`begin_window` needs no samples, only clocks. It decides the window's time first and the channel state second, so a channel update that arrives while a node waits for samples takes effect in the window that follows the wait. Until 2026-12-14 the broker selected the window after this call, and such an update took effect one window later.
 
 `ChannelProcessor::process_superposition` makes the four calls in one, for a caller that already holds the samples. The benchmark and the unit tests use it.
 

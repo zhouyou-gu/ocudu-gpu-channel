@@ -35,6 +35,9 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Keep CUDA as the primary target; label CPU use as reference, baseline, development or unported-model fallback.
 - Prefer configurable topologies and per-edge models. Assume a single link only when the task requires it.
 - Follow the srsRAN GRC broker: independent per-direction REQ pullers and REP servers with symmetric throttling. Hold requests until processed IQ exists; never zero-fill replies.
+- The broker moves IQ samples and decides nothing about a window. The channel state manager decides each window from sample clocks, and the broker passes it no sample count (user decision, 2026-12-14).
+- End a window where the samples end. A fixed window dead-locks lock-step radios whose lead is shorter than the window.
+- Keep one time per radio node: read every incoming edge at the node clock, and stop the run on a sequence gap instead of moving one edge.
 - Bound immediate catch-up credit to one publication unit; limit sustained recovery separately from the retained clock delay, and account at actual publication after late wakes.
 - Treat a peer's IQ request as demand, not proof of available buffer space; inspect its receive loop before using requests to control pacing.
 - Before blaming peer back pressure, inspect executor sharing: a retry can deadlock when its thread also services the drain.
@@ -71,6 +74,8 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Change a link's pending channel state only through `update_link()`, and read it only under that link's mutex. Run `scripts/remote/cpu-ctest.sh --tsan` after any change to state that two threads touch.
 - A node waits for every incoming edge, pruned or not (user decision, 2026-12-08). Without the wait, two cells joined only by pruned edges drift apart until the rings between them are full; the live two-cell gate showed it.
 - Build one revision per remote build directory. After building another revision in a shared directory, clean it before building the working tree again.
+- Pass one test name to `-R` of `scripts/remote/cpu-ctest.sh`: the remote shell splits a pattern at `|`.
+- After a mutation probe, give the restored source file a new modification time before the next remote run. The upload keeps file times, so a build can keep the object compiled from the probe.
 - Judge stochastic quantities against an ensemble or the exact realization's analytic prediction; state which the test uses. Check analytic expectations before changing tolerances and record measured spread beside them.
 - Compare defect statistics in passing and failing runs before assuming distinct failure states. Check whether protocol silence, such as DTX, is legitimate before treating absence as a fault.
 - Extract probe helpers from shipping source; label any stand-in explicitly.

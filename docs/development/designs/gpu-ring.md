@@ -35,7 +35,7 @@ A producer therefore never opens a window on samples that are not yet in the GPU
 
 ### The window of a node
 
-A node's window starts at the node's own cursor into each source ring and has the node's own sample count, as before. The backend finds the GPU ring by the address of the window's samples and adds the same offset to the GPU ring's start. Two nodes that read one TX port read two ranges of one GPU ring.
+A node's window starts at the node clock on each source ring and has the node's own sample count ([Window time](window-time.md)). The backend finds the GPU ring by the address of the window's samples and adds the same offset to the GPU ring's start. Two nodes that read one TX port read two ranges of one GPU ring.
 
 ### What stays on the CPU
 

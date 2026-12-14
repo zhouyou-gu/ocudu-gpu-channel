@@ -20,7 +20,7 @@ Zooming out before zooming in: every IQ sample makes a round-trip through three 
 <div class="tier tier--broker">
 <div class="tier-label">ocudu-gpu-channel broker · this project</div>
 <div class="tier-cells">
-<div class="tier-cell">RX rings + cursors <small>per source, sequence-tagged</small></div>
+<div class="tier-cell">RX rings + sample clocks <small>per source, sequence-tagged</small></div>
 <div class="tier-cell">Per-node server threads <small>one ZMQ REP socket each</small></div>
 <div class="tier-cell">YAML topology + models <small>nodes, links, channels</small></div>
 </div>

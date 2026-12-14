@@ -42,12 +42,13 @@ Run with `ctest --test-dir build --output-on-failure` after `cmake --build`. The
   - *Per-sample step behaviour* (CPU standalone): `path_loss`, `phase`, `cfo`, `awgn` in both `noise_power` and `snr_db` modes.
   - *CUDA AWGN statistical* — power + zero-mean + fresh draw per slot.
   - *tx_timing_offset + propagation_delay equivalence* — fold composition tested on both CPU and CUDA.
-- **`broker`** — 2-device CPU loopback with all data-integrity counters at zero; 3-device fan-in/fan-out lockstep regression for the variable-size relay (documented dead-lock case).
+- **`broker`** — 2-device CPU loopback with all data-integrity counters at zero; 3-device fan-in/fan-out lockstep regression for the variable-size relay (documented dead-lock case), which also requires every link clock to equal the node clock of its destination.
+- **`window_time`** — the channel state manager's decision of a window's time from sample clocks, without a broker: the three limits, a held window that changes nothing, node and link clocks that stay equal, and windows that follow clocks raised on other threads.
 - **`channel_update`** — what one channel update changes and when: the reply's window of effect, batches on one link, a moved pending update, profile eligibility (leading `tdl` step, tap count of a fading link), and an update thread against a node thread, which the ThreadSanitizer run checks.
 - **`interference_pruning`** — the channel state manager's decision and its consequences on both backends: thresholds and hysteresis, noise folding, reading needed edges only, a fixed-matrix link under an update, the frequency offset of a returning link, and the per-node pruning result.
 - **`broker`** pruning scenarios — two cells joined by pruned links stay in step, a returning link comes in once without a gap, and a node with every link pruned outputs silence in step with its sources.
 
-The suite has 16 tests. A test that needs only a processor takes it from `tests/core/test_processors.h`, which keeps a channel state manager beside the processor, because in the emulator the application owns the manager. Three remote scripts run it on the RTX workstation, each after uploading the working tree:
+The suite has 17 tests. A test that needs only a processor takes it from `tests/core/test_processors.h`, which keeps a channel state manager beside the processor, because in the emulator the application owns the manager. Three remote scripts run it on the RTX workstation, each after uploading the working tree:
 
 - `scripts/remote/cpu-ctest.sh` builds without CUDA and runs CTest. With `--tsan` it builds with `-fsanitize=thread` and fails on any reported data race outside libzmq.
 - `scripts/remote/gpu-test-sequence.sh` runs the same tests in the CUDA build, then the relay stages described below.

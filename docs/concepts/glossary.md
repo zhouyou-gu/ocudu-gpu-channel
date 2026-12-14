@@ -12,12 +12,12 @@ The diagrams below name buffers, indices, and struct fields directly from `src/c
 |----|----|
 | node | a device in the graph (a gNB or a UE); the broker serves one RX signal per node, per slot. On a multi-port radio the node is the **radio** and the endpoint pair is a **port** — see [Radio nodes — a radio is not its socket](radio-topology.md#mimo-nodes) |
 | port | one ZMQ endpoint pair, its TX ring and its puller. A single-antenna radio has exactly one, and then "port" and "node" name the same thing |
-| radio node | one or more ports that are one radio: they share a sample epoch, a throttle, a cursor set and one channel call. Declared under `radio_nodes:`, where **writing order is the matrix index** ([Radio nodes — a radio is not its socket](radio-topology.md#mimo-nodes)) |
+| radio node | one or more ports that are one radio: they share a sample epoch, a throttle, a node clock and one channel call. Declared under `radio_nodes:`, where **writing order is the matrix index** ([Radio nodes — a radio is not its socket](radio-topology.md#mimo-nodes)) |
 | physical link | the directed pair of radio nodes, and the owner of one channel realization: one seed, one absolute-time origin, one correlation factor ([The matrix channel — fixed, correlated, and coherent LOS](channel-models.md#mimo-matrix)) |
 | lane | one `(rx_port, tx_port)` coefficient of a physical link, and an ordinary edge to the engine. A physical link expands to `Nt × Nr` lanes |
 | Nt / Nr | transmit / receive port counts of a physical link's two radios, taken from the node declarations rather than from any matrix block |
 | edge | a directed channel from one node to another, configured under `links:` in the YAML topology with a named `model`. **This doc says "edge" in prose** (a node's "incoming edges" are the edges pointing at it); the YAML key `links:` and the runtime identifiers `link_id` / `link_key` keep the word "link" because they are API names |
-| incoming edges | for destination node `d`, the subset of links where `link.to == d`. Resolved once per server thread at broker startup (`src/broker.cpp`); this list is the index space for cursors ([Signal alignment and time discipline](timing.md#alignment)), staged slots ([The staged buffer — packing N edges for one H2D](../reference/backends.md#staged)), per-edge `stage_link()` calls ([The channel — applied per edge (device kernel by default, host fallback)](../reference/device-pipeline.md#kernels)), and the kernel's per-thread edge loop ([Superposition — N edges summed per GPU thread](../reference/device-pipeline.md#superposition)) |
+| incoming edges | for destination node `d`, the subset of links where `link.to == d`. Resolved once per server thread at broker startup (`src/broker.cpp`); this list is the index space for the window's ring reads ([Signal alignment and time discipline](timing.md#alignment)), staged slots ([The staged buffer — packing N edges for one H2D](../reference/backends.md#staged)), per-edge `stage_link()` calls ([The channel — applied per edge (device kernel by default, host fallback)](../reference/device-pipeline.md#kernels)), and the kernel's per-thread edge loop ([Superposition — N edges summed per GPU thread](../reference/device-pipeline.md#superposition)) |
 | model | a chain of channel steps (tdl, path_loss, phase, CFO, AWGN) applied per-edge under `models:` in the YAML |
 | rx_model | an optional second model applied **once to the summed RX** of a node — typically a thermal-noise floor |
 | gNB / UE | 5G base station (gNodeB) / user equipment; both are just "nodes" to the emulator |
@@ -33,7 +33,7 @@ The diagrams below name buffers, indices, and struct fields directly from `src/c
 | N · link_count | number of incoming edges into a destination node; the per-thread loop bound in `superpose_kernel` |
 | k | per-edge loop index inside `superpose_kernel` (0 … N − 1) |
 | idx | per-thread / per-sample index (0 … `count` − 1) — every diagram's `idx` is this |
-| sequence number | monotonic `uint64_t` tag on every sample written into a source's IQ ring; used by the broker for cursor co-init and common-window reads |
+| sequence number | monotonic `uint64_t` tag on every sample written into a source's IQ ring. Every ring starts at 0, so a sequence number is a time in samples from the start of the run, and a window is read at the same sequence number on every source ring |
 
 ### Timing and buffer faults
 
@@ -98,7 +98,11 @@ Per-edge state lives in `CudaLinkSlot` (just the `LinkModelState` — the chain 
 | process_superposition | one whole window for a caller that already holds the samples: it makes the channel state manager's calls and `process_window` in order. Used by the benchmark and the tests, with one edge for the single-edge case (an earlier `process_into` API was unified away — see [Methodology and test matrices](../reports/performance/measured-boundaries.md#perf-method)) |
 | channel state manager | the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state of every physical link, applies channel updates, and decides which edges are omitted from calculation (`include/ocudu_gpu_channel/channel_state.h`) |
 | serve | one broker iteration for a destination node: read inputs from each source's ring, stage them, run the kernel, send the result over ZMQ |
-| cursor | per-edge `std::atomic<uint64_t>` pointing into its source's IQ ring; co-initialised across edges so superposition aligns every edge's same virtual instant |
+| cursor | the sequence number of the next sample to read from a ring. An RX ring has one, moved by its REP worker. An incoming edge has none of its own: every edge of a node is read at the node clock |
+| sample clock | a `std::atomic<uint64_t>` count of samples from the start of the run, raised by one thread and read by others ([Window time](../development/designs/window-time.md)) |
+| arrival clock | the sample clock of a TX port: its samples before this time are ready to read. Raised by the port's puller |
+| delivery clock | the sample clock of an RX port: the radio has taken its samples before this time. Raised by the port's REP worker |
+| node clock | the sample clock of a radio node: its windows have covered the samples before this time. Held and raised by the channel state manager; it is the read position of every incoming edge of the node |
 | pinned memory | host memory allocated with `cudaHostAlloc`; required for `cudaMemcpyAsync` to actually run async over PCIe DMA |
 | Philox4_32_10 | NVIDIA's **counter-based** stateless RNG; same `(seed, counter)` always produces the same draw, so AWGN is bit-reproducible across runs and across thread schedules |
 
