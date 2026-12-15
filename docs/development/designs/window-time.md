@@ -66,7 +66,7 @@ No sample count goes from the broker to the manager. `complete_window` takes the
 
 - It stores arriving samples and raises the arrival clocks. It answers the radios' requests and raises the delivery clocks.
 - It waits. The producer sleeps until a clock of its node has moved, reports a stall, and counts a starvation when the wait for input passes the deadline.
-- It frees input samples. A puller frees its TX ring's samples before the earliest node clock among the nodes that read the port. A node that has had no window is at time 0, so nothing is freed before every reader has started.
+- It sets the release point for input samples. The puller uses the earliest node clock among readers of its TX port. For indexed inputs, it retains a full [delay history](gpu-window.md) before that clock. It frees older samples. A reader starts at time 0.
 - It paces output to the sample rate, as before.
 
 ### A caller that holds the samples

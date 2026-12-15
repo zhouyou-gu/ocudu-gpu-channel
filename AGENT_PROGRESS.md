@@ -4,7 +4,9 @@
 
 ## Repository State
 
-- The CPU and CUDA backends on `main` prune each TX/RX port pair independently. The [manager design](docs/development/designs/channel-state-manager.md#the-pruning-decision) describes per-edge hysteresis and the shared clocks.
+- Indexed GPU channels read delayed samples from the [TX port ring](docs/development/designs/gpu-window.md#reactivation). All edges from each transmitting port share its input history on `main`.
+
+- The CPU and CUDA backends share [one threshold](docs/development/designs/channel-state-manager.md#the-pruning-decision) for pruning and reactivation. The manager compares each TX/RX port pair independently and includes equality in the active set.
 
 - Commit `ffd517b` on `main` moves active input indexing to the GPU for broker windows. The [design](docs/development/designs/gpu-window.md) covers ownership, wraparound, and CPU power measurements.
 
@@ -67,7 +69,7 @@
 - With copied host memory, nodes on the device kernel path read GPU rings only; the puller copies each message once. Host-staging nodes and mapped host memory read the TX rings. A node with over 128 source ports is refused.
 - A traced run (`nsys --trace=cuda`) of the threaded bench with GPU rings hangs in 3 to 8 of 30 runs, inside `libcupti` (#24); 0 of 60 hung untraced. No live radio run has used GPU rings, now the default on a discrete GPU.
 - Rank-1 2×1/4×1 DL MISO and 1×2/1×4 UL SIMO work through the CUDA broker with a one-port srsUE. Synthetic captures prove multi-branch computation; the tested live DL radiates only gNB port 0, so live DL evidence is a scalar check.
-- Identical and gain/phase-only matrix updates preserve CPU/CUDA history. Delay/layout changes reset history and warmup. Control delays are limited to 1023 samples with a 1031-sample device ring; dynamic CUDA matrices require the device-channel route.
+- Compatible matrix updates retain earlier samples. The GPU reserves 1,031 samples per indexed TX port for delays up to 1,023 samples plus interpolation, and records the first valid sample for each edge.
 - Sionna RT integration and one multi-gNB dashboard are merged. Delivery freshness uses two seconds; scheduler freshness remains five seconds. Connected, stale, empty and disconnected feeds are distinct.
 - **Continuous moving two-gNB/two-UE traffic and strict zero-miss real-time qualification remain failed.** The 2026-11-03 single-cell/two-UE moving run delivered every packet over 600 seconds while accumulating 1.517 seconds of radio-time lag.
 - Geometry changes are not seamless; full NR RLM, seamless handover and same-PRB MU-MIMO remain unqualified. OAI rank-2 gates and contributor evidence are now merged; srsUE remains rank-1, and live OAI trials were not repeated during integration.
@@ -76,10 +78,12 @@
 
 ## Validation Record
 
-The latest row covers `ffd517b` on RTX 5090. Synthetic broker checks do not establish live-radio or hardware qualification.
+The latest row covers shared TX history on the RTX 5090 and DGX Spark. Synthetic broker checks do not establish live-radio or hardware qualification.
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| [Shared TX history](docs/development/designs/gpu-window.md#shared-history-validation), 2026-12-15 | Identical fingerprints on RTX 5090 (162) and Spark (189). Both passed relays and GPU memory checks. RTX passed 17/17 CPU, CUDA and TSAN. | Spark passed 16/17 in both builds, with [#13](docs/issues/0013-spark-cpu-iq-equality.md) reproduced on the control. |
+| Single threshold with reactivation history, 2026-12-15 | Spark matched all 189 control fingerprints. Both memory modes met the processing budget over 120,000 timed windows and delivered the paced crossing workloads without starvation. | CPU and CUDA builds passed 16/17 each. The control reproduces [#13](docs/issues/0013-spark-cpu-iq-equality.md). |
 | GPU window indexing, 2026-12-15 | RTX 5090 passed 17/17 each for CPU, ThreadSanitizer and CUDA, 9/9 functional stages with both memory settings, and 162/162 fingerprints against `c7c3ed7`. | Forced mapped memory missed two-cell timing. Spark SSH timed out. |
 | Window time decided by the channel state manager, 2026-12-14, `feat/window-time` | RTX 5090: CPU CTest 17/17, ThreadSanitizer 17/17, CUDA CTest 17/17, GPU sequence passed with GPU rings required and with mapped host memory, 162 fingerprints and the relay stream hash equal `f39bd8f`. Spark: CTest 16/17 in the CUDA and CPU builds against 15/16 at the base, fingerprints identical, relay stream hash equal, GPU sequence passed mapped and copied. | `cpu_parallel` fails in every Spark build, at the base too (#13). No live radio run. Evidence in ignored `validation/window-time-20261214/`. |
 | GPU ring as the single copy-mode input, 2026-12-11, `feat/gpu-ring-default` | RTX 5090: CPU CTest 16/16, ThreadSanitizer 16/16, CUDA CTest 16/16, GPU sequence 9/9 with GPU rings required, 135 fingerprints equal `d90fc59`, 27/27 mapped cases equal. Spark, final tree: CTest 16/16 in the CUDA builds and 15/16 in the CPU builds, for base and new alike; fingerprints identical; 27/27 copied cases equal; GPU sequence passed mapped and copied. | `cpu_parallel` fails in the Spark CPU builds (#13). No live radio run. |
@@ -106,6 +110,28 @@ The latest row covers `ffd517b` on RTX 5090. Synthetic broker checks do not esta
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### Single pruning threshold — 2026-12-15
+
+- Spark matched all 189 fingerprints from the previous implementation at zero margin. In the 2×2 test, four edges crossing each 500 µs window took 90 µs with mapped memory and 147 µs with copied memory at p99.
+- On Spark, the three-node broker accepted 1,600 alternating gain updates in each memory mode without starvation, overflow, sequence gaps or ZMQ errors. Individual processing times exceeded 500 µs in the mapped trial.
+- Both Spark builds reproduced the existing serial and parallel CPU mismatch in [#13](docs/issues/0013-spark-cpu-iq-equality.md). The unchanged test passed on both revisions after recompiling only `cpu_backend.cpp` with `-ffp-contract=off`.
+- Both Spark memory modes passed relay stages 3–9 without starvation. The indexed GPU test passed Compute Sanitizer, and the temporary container and workspace were removed after archiving [the results](validation/spark-single-threshold-20261215/logs/summary.txt).
+- Removed the separate reactivation margin from the manager, both backend interfaces, configuration, fingerprint tool and current documentation. The configuration parser rejects the removed key.
+- CPU and CUDA tests cover equality from both directions and 32 consecutive threshold crossings. Every reactivated sample matched the continuously active reference, including delayed contributions.
+- All 17 tests passed on the RTX 5090 workstation in CPU, CUDA and ThreadSanitizer builds. All nine GPU stages passed without receive starvation, and all 162 output fingerprints matched the previous binary configured with zero margin.
+- With four edges crossing each 0.5 ms window, median p99 time was 151 µs including input copies and updates. Across all tested cases the new code exceeded the window duration six times in 100,000 windows.
+- Two paced three-node trials applied 1,600 alternating gain updates each without starvation, overflow, sequence gaps or ZMQ errors. All 27 mapped outputs matched copied memory, and both Compute Sanitizer cases passed.
+- Strict documentation and site validation passed. The [local test summary](validation/single-threshold-20261215/logs/summary.txt) includes the comparison settings and limitations, and both temporary workstation copies and builds were removed.
+
+### Reactivation history — 2026-12-15
+
+- Indexed GPU inputs retain 1,031 samples per transmitting port behind the earliest reader without reducing the unread queue. The GPU restores the returning edge's delay history before processing its first active window.
+- Explicit windows supply samples for pruned edges with delay lines. The CPU and CUDA backends preserve history across pruning and exclude samples from before a structural profile change.
+- The previous implementation failed the delayed-sample regression. The new tests compare every resumed sample with a continuously active edge and cover short and long gaps, fractional delays, oscillator phase, ring wraparound and a profile change during pruning.
+- On the RTX 5090 workstation all 17 tests passed in each CPU, CUDA and ThreadSanitizer build. All 162 existing output fingerprints matched `858a3cc`.
+- All nine GPU stages passed with zero receive starvations and 27 mapped outputs matched copied memory. Compute Sanitizer reported zero errors and leaks for the matrix and indexed GPU cases.
+- The strict documentation build and site checks passed. Local evidence is in `validation/reactivation-history-20261215/logs/`, and all three temporary workstation copies and builds were removed.
 
 ### Per-edge pruning — 2026-12-15
 
@@ -694,9 +720,11 @@ Historical ledgers:
 
 ## Next Resume Point
 
-- Per-edge pruning passed RTX 5090 validation. Two DGX Spark SSH attempts timed out, and live radio testing remains outstanding.
+- Shared TX history on `main` matched the preceding working tree in all fingerprint comparisons. Spark CPU equality and live radio validation remain open.
 
-- GPU window indexing is on `main` in `ffd517b`. Default RTX 5090 checks passed. Forced mapped memory missed two-cell timing, DGX Spark SSH timed out, and live radios remain untested.
+- Per-edge pruning passed RTX 5090 validation. The later Spark checks include per-edge pruning with the single threshold.
+
+- GPU window indexing is on `main` in `ffd517b`. Default RTX 5090 checks passed, but forced mapped memory missed two-cell timing in that revision.
 
 Window time: branch `feat/window-time` is merged into `main` and pushed on the user's word (2026-12-14), with every check passed on RTX 5090 and Spark. No live radio run has used it.
 

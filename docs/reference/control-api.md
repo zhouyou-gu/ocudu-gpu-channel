@@ -95,7 +95,7 @@ Seven runtime-mutable scalar params (v1): `path_loss_db`, `awgn_snr_db`, `cfo_hz
 
 ### History and warmup
 
-The delay line stores recent **input samples**, which can be reused with new coefficients. For matrix profiles, equal dimensions, tap counts, ordered delays and all non-gain/phase settings preserve history. Delay equality is exact. Identical or gain/phase-only updates update coefficients without clearing, resizing or reinitializing lane history. The decision is shared by every antenna pair on the physical link.
+The GPU reads recent **input samples** from the TX port ring. A structural change advances the earliest valid sample for the affected edges without clearing the shared ring. For matrix profiles, equal dimensions, tap counts, ordered delays and all non-gain/phase settings preserve history. Delay equality is exact. Identical or gain/phase-only updates update coefficients without clearing, resizing or reinitializing lane history. The decision is shared by every antenna pair on the physical link.
 
 A first matrix profile or a change in delays, tap layout or other settings resets history and starts warmup; different antenna dimensions are rejected. Scalar `profile_swap` retains its existing reset behavior. A preserving matrix update neither restarts nor prematurely ends a warmup already in progress. `control_warmup_begin` and `control_warmup_end` describe actual reset intervals, not every accepted control update.
 

@@ -55,9 +55,7 @@ struct ProcessorTimings {
   double call_us = 0.0;
   // True when the most recent CUDA call read its input samples from GPU rings.
   bool gpu_ring = false;
-  // Lanes whose tap state on the device was rebuilt in the most recent CUDA
-  // call. Each costs a copy from the device, a stream synchronisation and a
-  // copy back.
+  // Number of edge parameter uploads in the most recent CUDA window.
   std::size_t device_state_refreshes = 0;
 };
 
@@ -71,8 +69,8 @@ struct ProcessorTimings {
 struct SuperpositionInput {
   std::string link_key;
   const ModelConfig* model = nullptr;
-  // Empty for active edges when the GPU reads by sequence number. CPU
-  // filtering and noise folding still receive their selected samples.
+  // Indexed GPU inputs only need a host span for noise folding. Explicit
+  // inputs supply delayed edges even while pruned, to preserve TX history.
   std::span<const IqSample> samples;
   // Which output row this lane accumulates into: the destination radio's
   // RX-port index. Every lane with the same rx_port sums into the same row.
@@ -153,6 +151,10 @@ public:
   // Bind once in incoming edge order after registration. Keep the storage
   // in place until release_gpu_rings() after all workers stop.
   virtual bool indexes_tx_rings(const std::string& /*dst_key*/) const { return false; }
+  // Additional TX ring slots reserved behind the slowest reader. A bound
+  // ring must keep these samples until all readers have passed them by
+  // this distance. The wrap extension is separate.
+  virtual std::size_t tx_history_samples() const { return 0; }
   virtual void bind_tx_rings(const std::string& /*dst_key*/, std::span<const TxRingBinding> /*rings*/)
   {
     throw std::runtime_error("this backend does not index TX rings");

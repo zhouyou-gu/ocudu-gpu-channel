@@ -21,7 +21,7 @@ The **channel state manager** (`include/ocudu_gpu_channel/channel_state.h`, `src
 - the pruning configuration and, for every edge, whether it is active;
 - for every radio node, the result of its last window.
 
-A backend keeps only what its own signal path needs: delay lines, the phase of `cfo` steps, noise counters, and on CUDA the device copies of taps and mixing matrices.
+The backend keeps phase and noise counters. The GPU reads earlier IQ samples from each TX port and holds the edge parameters and mixing matrices on the device.
 
 ### A channel update
 
@@ -56,18 +56,18 @@ The node's producer thread makes four calls for each window.
 
 ### The pruning decision
 
-The manager computes each edge's gain at registration and during update preparation. In the first window and after each update, `begin_window` compares that edge's gain in dB to `runtime.prune_threshold_db`. A pruned edge returns at the threshold plus `runtime.prune_hysteresis_db`. Equal gains in the hysteresis band preserve the previous decision for each edge.
+The manager computes each edge's gain at registration and during update preparation. In the first window and after each update, `begin_window` compares that edge's gain in dB to `runtime.prune_threshold_db`. At or above the threshold the edge is active. Below it the edge is pruned. The manager uses the previous decision to detect a change in the active set and signal reactivation.
 
 `begin_window` reports changes to shared settings through `LinkSnapOutcome`. Each `WindowLane` records activity and reactivation for one edge.
 
 | Flag | What a backend does |
 |----|----|
 | `taps_changed` | Rebuilds its copy of the edge's taps. Path loss, SNR, CFO and correlation are not part of it. |
-| `history_reset_required` | Clears the edge's delay lines. |
+| `history_reset_required` | Advances the first valid sample index on the GPU. Host convolution clears the affected delay lines. |
 | `correlation_changed` | Uploads the link's mixing matrix. |
-| `reactivated` | Clears the returning edge's delay history and restores its device taps and clock. Other edges retain their histories. |
+| `reactivated` | Refreshes the edge parameters. The GPU reads the TX port history at the current channel time. |
 
-A pruned edge skips IQ processing. Its frequency offset phase continues to advance. If any edge of a correlated group remains active, mixing still needs every independent fading grid in the group. The CUDA index list places these additional grids after the active edges. Only the grid generator reads this suffix.
+A pruned edge contributes no waveform. Its frequency offset phase continues to advance. For explicit windows the GPU backend retains one input suffix per source port of the receiving node. The CPU retains the samples that enter each delay line, including the output of preceding steps in a CPU chain. If any edge of a correlated group remains active, mixing still needs every independent fading grid in the group. The CUDA index list places these additional grids after the active edges. Only the grid generator reads this suffix.
 
 ## Ownership
 

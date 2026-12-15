@@ -29,7 +29,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 
 ## Architecture and Timing
 
-- Decide pruning and hysteresis independently for each TX/RX port pair. Preserve the shared channel update boundary and clock. Verify mixed active and pruned edges in the same receiving port and preserve active histories during reactivation.
+- Use one gain threshold for pruning and reactivation. Decide independently for each TX/RX port pair and test equality from both sides. Preserve the shared channel update boundary and clock. Check mixed active and pruned edges at one receiving port. Compare the entire first window after reactivation with a continuously active edge, including delay history across ring wraparound. Only a structural profile change starts a new history.
 
 - Use the full terms “discrete GPU architecture” and “unified memory architecture” consistently in slide text, chart labels and notes. Keep CPU and GPU model names alongside platform comparisons.
 
@@ -38,7 +38,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Prefer configurable topologies and per-edge models. Assume a single link only when the task requires it.
 - Follow the srsRAN GRC broker: independent per-direction REQ pullers and REP servers with symmetric throttling. Hold requests until processed IQ exists; never zero-fill replies.
 - The broker moves IQ samples and decides nothing about a window. The channel state manager decides each window from sample clocks, and the broker passes it no sample count (user decision, 2026-12-14).
-- Bind TX rings once for GPU filtering. Index each source on the GPU from the receiving node’s window start and the ring’s logical capacity. Keep CPU sample access for power measurements and paths that process IQ on the host.
+- Bind TX rings once for GPU filtering. Retain the maximum supported delay plus interpolation before the slowest reader regardless of pruning. Use the port ring for past and current samples and preserve each edge’s first valid sample index. Index each source on the GPU from the receiving node’s window start and the ring’s logical capacity. Keep CPU sample access for power measurements and paths that process IQ on the host.
 - End a window where the samples end. A fixed window dead-locks lock-step radios whose lead is shorter than the window.
 - Keep one time per radio node: read every incoming edge at the node clock, and stop the run on a sequence gap instead of moving one edge.
 - Bound immediate catch-up credit to one publication unit; limit sustained recovery separately from the retained clock delay, and account at actual publication after late wakes.

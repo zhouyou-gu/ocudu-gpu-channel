@@ -8,22 +8,22 @@
 
 The wireless channel `h`<sub>`(src→dst)`</sub>`(t, τ)` is a **per-edge** object: each incoming edge of an RX node carries its own delay spread, Doppler shift, and LOS K-factor, parameterised by the YAML `tdl` step plus its optional `fading` sub-config. The broker applies that channel **per edge**, before the staged buffer reaches `superpose_kernel`. The kernel that follows never sees raw, un-channelised IQ from any source.
 
-**Per-edge invariant.** Multipath and Doppler are applied independently per edge, with each edge's own delay-line ring and Jakes sub-ray state, before aggregation. The channel `h`<sub>`(src→dst)`</sub>`(t, τ)` is a property of the edge, not the receiver — summing raw IQ before applying the channel would collapse the per-edge statistics and is mathematically wrong.
+**Channel state and samples.** Each edge applies its own multipath delays, tap weights and fading before aggregation. Every edge from the same transmitting port reads the same ring of IQ samples.
 
-The default path is the **device kernel** `apply_channel_kernel` in `src/device_channel.cu` (Phase 2 D2b + D3 + D4, landed): per-edge state lives in `DeviceLinkState` in GPU global memory, the per-tap Jakes coarse grid is materialised cooperatively in block shared memory at each slot's start, and each output sample is computed by one CUDA thread reading sample `read_idx` of the source window of `s->src_index` + interpolating `g`<sub>`k`</sub>`(t`<sub>`idx`</sub>`)`. The **src_index indirection (D4)** means edges sharing a source share a single input window. With copied host memory that window lies in the [GPU ring](backends.md#gpu-ring) of the source's TX port, which the port's puller fills once per message, so H2D bandwidth scales with the number of TX ports, for any number of edges and receiving nodes. With mapped host memory the kernels read the window in place. See [The PCIe bottleneck — host↔device link is the wall](../reports/performance/measured-boundaries.md#perf-pcie) for the measured cost of the host↔device link. The **host fallback** is `stage_link()` calling `apply_tdl_step{_fading}` in `delay.h` — used when the per-node dispatch gate (`CudaSuperposeState::use_device_channel`, set in `prepare()`) doesn't fire, i.e. when an incoming edge has no leading `tdl` step. Both paths share one numerical specification in [`delay.h`](https://github.com/zhouyou-gu/ocudu-gpu-channel/blob/main/include/ocudu_gpu_channel/delay.h); the CPU↔CUDA fading comparison asserts agreement at `1e-3` tolerance. The math itself lives in [Channel physics — Jakes, Rician, TDL profiles](../concepts/channel-models.md#physics) (Diagrams P / Q / R).
+The GPU reads the tap parameters from `DeviceLinkState`. For a given receiving node the original source index identifies the [TX ring](backends.md#gpu-ring) across changes in the active edge list. All receiving nodes that use a port share its ring.
 
 (pipeline)=
 
 ### Pipeline op order — what each stream actually launches
 
-Before the per-component deep dives (Diagram S below, then dispatch gate / lifecycle / polyphase / ring continuity), here is the strict per-serve op order on one destination's stream. Memory buffers below are defined in the memory-map section (Diagram D); cudaEvents bracket H2D / kernel / D2H so each phase is measured independently in the `event=gpu_timings` log.
+Each receiving node has its own stream. The timing events separate transfers, kernel execution and output delivery.
 
 **Device-channel path** — default when every incoming edge of the destination has a leading `tdl` step (gate `sp.use_device_channel == true`, see [Dispatch gate — when the device path engages](device-pipeline.md#dispatch-gate)):
 
-1.  **Per-source input (D4)**. At startup the broker binds each source TX ring to its original `DeviceLinkState::src_index`. The [GPU](../development/designs/gpu-window.md) uses the window start modulo the logical ring capacity to locate the first sample. Both kernels read the same range from a [GPU ring](backends.md#gpu-ring) or directly from mapped TX storage. For packed mapped inputs and clients supplying selected ranges, `DeviceSourceTable` also supports a flat buffer and a list of pointers.
+1. At startup the broker binds the original source indices to the port rings. The GPU locates the window start modulo the ring capacity.
 2.  **H2D of the tables** (no samples): `next_slot_start`, `host_steps → device_steps`, `host_step_meta → device_step_meta`, (optional) `rx_steps`.
-3.  **`apply_channel_kernel`** — multi-tap convolution + Jakes + Rician LOS per edge. Each thread block reads its source window through the table entry of `s->src_index` — edges sharing a source share the input window, then apply their own per-edge channel state. Writes `device_staged[k · count + idx]`.
-4.  **`update_delay_line_kernel`** — roll each edge's `delay_line` ring forward by `count` samples; advance `slot_start_samples` (cross-slot continuity, [Cross-slot delay-line ring continuity](device-pipeline.md#ring-continuity)). Reads source IQ via the same `src_index` indirection.
+3. Generate fading values and apply spatial correlation for configured groups.
+4. Each thread of `apply_channel_kernel` computes a sample on one active edge. It reads the window and [earlier samples](#ring-continuity) directly from the port ring.
 5.  **`superpose_kernel`** — sum every edge's per-sample chain output into `device_output`.
 
 6.  **`apply_steps_kernel`** (only when `rx_model` is set) — in-place receiver chain, typically a single AWGN noise floor.
@@ -32,17 +32,13 @@ Before the per-component deep dives (Diagram S below, then dispatch gate / lifec
 **Host-fallback path** — for destinations with at least one non-tdl-leading incoming edge (gate `false`):
 
 1.  **Host `stage_link`** writes already-shaped IQ into `host_staged` per edge.
-2.  **H2D**: `host_staged → device_staged` (skipping `apply_channel_kernel` + `update_delay_line_kernel`).
+2.  **H2D**: `host_staged → device_staged`.
 3.  **`superpose_kernel`** + (optional) rx_model + D2H, identical to steps 5–7 above.
 
 Both paths converge at `device_staged` and share `superpose_kernel` downstream — the dispatch difference is only *where* the per-edge channel ran, not the surrounding pipeline.
 
 (ars)=
- ![Diagram S — high-level shape of the per-edge channel. The per-node dispatch gate ( §11.1, Diagram SG ) routes the destination to one of two paths: DEVICE when every incoming edge has a leading tdl step ( apply_channel_kernel runs the convolution + Jakes + LOS on the GPU; update_delay_line_kernel rolls the cross-slot ring; the Phase 2 D3 + D4 path); HOST FALLBACK otherwise ( stage_link calls apply_tdl_step{\_fading} from delay.h on the host, ships already-shaped IQ via H2D). Both paths converge at device_staged with the same layout; superpose_kernel (§12) downstream is path-agnostic. Math + state internals are in the sub-diagrams: SG (gate) , X (per-edge state lifecycle) , Y (8-tap polyphase read) , Z (cross-slot ring) , §6 (channel physics) . CPU↔CUDA agreement at 1e-3 tolerance is asserted by the parity tests in tests/core/test_processing.cpp .](../assets/diagrams/reference-08.svg)
-
-<a href="../assets/diagrams/reference-08.svg">Open this diagram at full size</a>
-
-Diagram S — high-level shape of the per-edge channel. The per-node dispatch gate ([Dispatch gate — when the device path engages](device-pipeline.md#dispatch-gate)) routes the destination to one of two paths: **DEVICE** when every incoming edge has a leading `tdl` step (`apply_channel_kernel` runs the convolution + Jakes + LOS on the GPU; `update_delay_line_kernel` rolls the cross-slot ring; the Phase 2 D3 + D4 path); **HOST FALLBACK** otherwise (`stage_link` calls `apply_tdl_step{_fading}` from `delay.h` on the host, ships already-shaped IQ via H2D). Both paths converge at `device_staged` with the same layout; `superpose_kernel` ([Superposition — N edges summed per GPU thread](device-pipeline.md#superposition)) downstream is path-agnostic. Math + state internals are in the sub-diagrams: [SG (gate)](device-pipeline.md#dispatch-gate), [X (per-edge state lifecycle)](device-pipeline.md#link-lifecycle), [Y (8-tap polyphase read)](device-pipeline.md#polyphase), [Z (cross-slot ring)](device-pipeline.md#ring-continuity), [Channel physics — Jakes, Rician, TDL profiles](../concepts/channel-models.md#physics). CPU↔CUDA agreement at 1e-3 tolerance is asserted by the parity tests in `tests/core/test_processing.cpp`.
+[Diagram S](../assets/diagrams/reference-08.svg) documents the previous kernel sequence. The current sequence reads the port ring directly and omits the delay update kernel.
 
 Once the per-edge channel has been applied — by `apply_channel_kernel` on the GPU (default), or by host `stage_link()` on the mixed-node fallback — the staged buffer contains N slots in which the channel has been fully applied. From this point on, the kernel only needs to apply the memoryless RF impairments per sample ([RF impairments — the device-side per-sample chain](device-pipeline.md#rf-chain)) and sum across edges ([Superposition — N edges summed per GPU thread](device-pipeline.md#superposition)).
 
@@ -62,11 +58,7 @@ Diagram SG — the per-destination dispatch gate. All-or-nothing per node: any n
 ### Per-edge state lifecycle — prepare once, serve many
 
 (arxn)=
- ![Diagram X — DeviceLinkState lifecycle. Built once in prepare() from the YAML, copied H2D, then immutable except for the per-edge delay_line ring and slot_start_samples counter that the second kernel rolls forward each slot. This is what makes the per-edge channel a pure function of (state, raw IQ in) → (shaped IQ out, new state) — no malloc / lookup / lock on the hot path, no host round-trip during the serve. Read-only fields (alphabetical): src_index (D4: which slot of device_source_iq this edge reads from), tap_delay_int / tap_frac / tap_gain_amp / tap_cos_phi / tap_sin_phi / tap_polyphase\[K\]\[8\] / fading_enabled / f_d_max_hz / grid_us / tap_alpha\[K\]\[M\] / tap_phi\[K\]\[M\] / tap_is_los / tap_los_factor / tap_rayleigh_factor / tap_los_angle_rad / tap_phi_los ; mutable fields: delay_line\[dl_size\] / slot_start_samples .](../assets/diagrams/reference-10.svg)
-
-<a href="../assets/diagrams/reference-10.svg">Open this diagram at full size</a>
-
-Diagram X — `DeviceLinkState` lifecycle. Built once in `prepare()` from the YAML, copied H2D, then immutable except for the per-edge `delay_line` ring and `slot_start_samples` counter that the second kernel rolls forward each slot. This is what makes the per-edge channel a pure function of (state, raw IQ in) → (shaped IQ out, new state) — no malloc / lookup / lock on the hot path, no host round-trip during the serve. Read-only fields (alphabetical): `src_index` (D4: which slot of `device_source_iq` this edge reads from), `tap_delay_int / tap_frac / tap_gain_amp / tap_cos_phi / tap_sin_phi / tap_polyphase[K][8] / fading_enabled / f_d_max_hz / grid_us / tap_alpha[K][M] / tap_phi[K][M] / tap_is_los / tap_los_factor / tap_rayleigh_factor / tap_los_angle_rad / tap_phi_los`; mutable fields: `delay_line[dl_size] / slot_start_samples`.
+The host prepares and uploads each edge's tap parameters. The GPU reads these parameters and the manager's current clock. A tap update requires only a new upload from the host. The earlier [Diagram X](../assets/diagrams/reference-10.svg) shows the superseded device state.
 
 (polyphase)=
 
@@ -82,16 +74,11 @@ Diagram Y — the 8-tap polyphase fractional-delay reads. `τ = tap.delay_sample
 
 (ring-continuity)=
 
-### Cross-slot delay-line ring continuity
+### Input history across windows
 
-Multi-tap channels have echoes longer than one slot's worth of input. The per-edge `delay_line` ring keeps the most recent `dl_size` raw input samples around so that the next slot's polyphase reads can resolve negative `read_idx` against history instead of zero-padding. The ring is rolled at the END of each slot by `apply_tdl_step` (host) or `update_delay_line_kernel` (device); the two implementations are bit-equivalent.
+A delayed tap reads earlier samples from the same TX ring as its current window. The broker reserves the maximum supported delay plus the interpolation length before the slowest reader. The GPU wraps indices at the ring boundary and treats samples before the edge's first valid input as zero. A structural profile change moves that boundary for the affected edges. Reactivation uses the existing ring directly.
 
-(arz)=
- ![Diagram Z — the delay_line ring is the bridge between adjacent slots. The last dl_size samples of slot N−1's in_buffer get written into delay_line by update_delay_line_kernel ; slot N's apply_channel_kernel reads them back when its 8-tap filter reaches into negative read_idx (i.e. earlier than this slot started). The bytes are physically the same — 32 samples copied once at the boundary — but logically they straddle the slot edge so a multi-tap echo born in slot N−1 lands correctly in slot N. Slot N's own tail then becomes the ring for slot N+1 (dashed arrow), and so on. Without this, every slot boundary would have a ~12 µs discontinuity at 23.04 MS/s — a measurable spectral edge that would corrupt every multi-tap channel test. slot_start_samples advances by count in the same kernel so the Jakes phase generator (Diagram Q) picks up exactly where it left off.](../assets/diagrams/reference-12.svg)
-
-<a href="../assets/diagrams/reference-12.svg">Open this diagram at full size</a>
-
-Diagram Z — the `delay_line` ring is the bridge between adjacent slots. The last `dl_size` samples of slot N−1's `in_buffer` get written into `delay_line` by `update_delay_line_kernel`; slot N's `apply_channel_kernel` reads them back when its 8-tap filter reaches into negative `read_idx` (i.e. earlier than this slot started). The bytes are physically the same — 32 samples copied once at the boundary — but logically they straddle the slot edge so a multi-tap echo born in slot N−1 lands correctly in slot N. Slot N's own tail then becomes the ring for slot N+1 (dashed arrow), and so on. Without this, every slot boundary would have a ~12 µs discontinuity at 23.04 MS/s — a measurable spectral edge that would corrupt every multi-tap channel test. `slot_start_samples` advances by `count` in the same kernel so the Jakes phase generator (Diagram Q) picks up exactly where it left off.
+The [GPU window design](../development/designs/gpu-window.md) describes lifetime and explicit inputs. The earlier [Diagram Z](../assets/diagrams/reference-12.svg) shows the previous per-edge copies.
 
 (section-12)=
 

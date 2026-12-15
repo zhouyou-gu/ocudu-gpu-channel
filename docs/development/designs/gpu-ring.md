@@ -23,7 +23,7 @@ A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's rin
 | `copy_to_gpu_ring(samples)` | puller | Copies one block of the TX ring's storage to the same position of the GPU ring and waits for the copy. |
 | Arrival clock | puller writes, manager reads | Counts samples available in the TX ring and its GPU copy. |
 | `bind_tx_rings(node, lanes)` | broker start | Records the address and logical capacity of each source ring once per receiving node. |
-| `process_window` | producer | Gives the GPU the node’s starting sequence number and the ring table. The filtering and delay history kernels locate each source window. |
+| `process_window` | producer | Gives the GPU the node’s starting sequence number and the ring table. The channel kernel reads the window and earlier samples from the same port. |
 | `release_gpu_rings()` | broker end | Frees the GPU rings before the TX rings are freed. |
 
 ### Order in the puller
@@ -40,7 +40,7 @@ The [channel state manager](window-time.md) selects the starting sequence number
 
 ### What stays on the CPU
 
-The TX ring stays the reference copy. Noise folding, the per-source power for `snr_db` noise and wire capture read it. Delay lines stay per edge on the GPU, so the output is bit-identical to the copy inside the call that GPU rings replaced, and to mapped host memory.
+The TX ring stays the reference copy. Noise folding, the per-source power for `snr_db` noise and wire capture read it. The GPU reads earlier samples from the same port ring as the current window. The broker retains the full [delay history](gpu-window.md#reactivation) before the earliest reader even with pruning disabled.
 
 ### Nodes without GPU ring input
 
@@ -50,7 +50,7 @@ The TX ring stays the reference copy. Noise folding, the per-source power for `s
 
 ### Callers without a broker
 
-A direct client that supplies sample ranges registers its TX buffers and copies them before processing. The backend rejects ranges outside the registered buffers. The fingerprint tool uses the same ring bindings as the broker and chooses a capacity of one batch plus one sample to exercise wraparound.
+A direct client that supplies sample ranges registers its TX buffers and copies them before processing. The backend rejects ranges outside the registered buffers. Clients binding indexed rings include `tx_history_samples()` in each capacity and retain that many samples before the earliest reader. The fingerprint tool adds one batch plus one sample to this history to exercise wraparound.
 
 ## Limits
 

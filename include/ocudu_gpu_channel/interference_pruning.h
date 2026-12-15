@@ -144,20 +144,6 @@ inline double link_gain_db(const std::vector<LaneGainModel>& lanes,
   return power_to_db(max_row_gain);
 }
 
-// Evaluates whether an edge stays active given its current effective
-// power gain in dB, threshold, and hysteresis margin.
-inline bool evaluate_pruning_active(bool currently_active,
-                                    bool initialized,
-                                    double edge_gain_db,
-                                    double threshold_db,
-                                    double hysteresis_db)
-{
-  if (!initialized || currently_active) {
-    return edge_gain_db >= threshold_db;
-  }
-  return edge_gain_db >= (threshold_db + hysteresis_db);
-}
-
 // Deterministic uniform-stride power estimate for `prune_fold_to_awgn`.
 inline double estimate_tx_power_subsampled(std::span<const IqSample> samples)
 {

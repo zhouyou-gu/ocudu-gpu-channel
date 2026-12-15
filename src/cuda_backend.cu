@@ -83,13 +83,8 @@ GpuStep make_step(int type, float a, float b)
 // GPU steps plus the per-step CFO phase and AWGN counters that persist across
 // batches. build_steps() operates on this; it owns no device memory.
 //
-// The chain-leading propagation step (tdl, multi-tap convolution) runs HOST-
-// SIDE during staging, not in the per-sample CUDA kernel, because the kernel
-// reads only the current sample. `delay_line` carries the previous batch's
-// tail across calls; `tdl_polyphase` caches the per-tap windowed-sinc
-// coefficient sets. Tap data itself is NOT cached here -- the staging path
-// reads `step.taps` live from the owning ModelConfig (single source of truth,
-// no duplication between CPU and CUDA backends).
+// Only mixed nodes use CPU channel processing. GPU channel processing
+// reads the transmitting port's samples directly.
 struct LinkModelState {
   std::size_t step_capacity = 0;
   std::vector<GpuStep> host_steps;
@@ -101,7 +96,7 @@ struct LinkModelState {
   bool has_tdl = false;
   const std::vector<TapSpec>* tdl_taps = nullptr;  // borrowed view into ModelConfig::chain[0].taps
   std::vector<std::array<float, kTdlFracFilterTaps>> tdl_polyphase;
-  std::vector<IqSample> delay_line;
+  std::vector<IqSample> delay_line;  // allocated only for CPU convolution on mixed nodes
   // Per-link fading sub-config state (Phase 1.4). Populated by
   // configure_leading_propagation when the chain-leading tdl step has
   // fading_enabled; stage_link dispatches to apply_tdl_step_fading in that
@@ -258,24 +253,20 @@ double param_or(const ModelStep& step, const std::string& name, double fallback)
 // through physical_link_seed + lane_fading_seed -- the same two functions the
 // CPU backend uses, which is what makes a lane's Jakes realisation identical
 // on both backends.
-void configure_leading_propagation(LinkModelState& state, const ModelConfig& model,
-                                    std::uint64_t fading_seed)
+std::size_t configure_leading_propagation(LinkModelState& state, const ModelConfig& model,
+                                          std::uint64_t fading_seed)
 {
   state.has_tdl = false;
   state.tdl_taps = nullptr;
   state.tdl_polyphase.clear();
   state.delay_line.clear();
   state.tdl_fading = TdlFadingState{};  // reset to disabled
-  if (model.chain.empty()) {
-    return;
-  }
+  if (model.chain.empty() || model.chain.front().type != ModelStepType::Tdl) return 0;
   const auto& first = model.chain.front();
-  if (first.type == ModelStepType::Tdl) {
-    state.has_tdl = true;
-    state.tdl_taps = &first.taps;  // borrow the live ModelConfig tap list -- not copied
-    prepare_tdl_state(first.taps, state.tdl_polyphase, state.delay_line);
-    prepare_tdl_fading_state(first, fading_seed, state.tdl_fading);
-  }
+  state.has_tdl = true;
+  state.tdl_taps = &first.taps;
+  prepare_tdl_fading_state(first, fading_seed, state.tdl_fading);
+  return prepare_tdl_coefficients(first.taps, state.tdl_polyphase);
 }
 
 // Stages one link's `count` input samples into `out`, applying the chain-
@@ -310,9 +301,7 @@ void stage_link(LinkModelState& state, const IqSample* in, IqSample* out,
   }
 }
 
-// Per-link model state (chain phase / AWGN counter / delay_line ring) held
-// alongside the per-destination superposition state. Every incoming edge of
-// a destination contributes one of these to the staged buffer.
+// Per-edge chain parameters, oscillator phase and noise counters.
 struct CudaLinkSlot {
   LinkModelState model;
 };
@@ -348,8 +337,11 @@ struct CudaSuperposeState {
   DeviceTxRing* device_tx_rings = nullptr;
   std::vector<TxRingBinding> host_tx_rings;
   std::size_t tx_window_limit = 0;
-  // The manager supplies the next start for each physical link. The delay
-  // history kernel writes it to each edge of that link.
+  // Explicit input windows expire after each call. Reserve a mapped
+  // suffix per original port only for callers without bound TX rings.
+  IqSample* host_explicit_history = nullptr;
+  IqSample* device_explicit_history = nullptr;
+  // The channel and fading kernels use the same manager clock.
   unsigned long long* host_next_slot_start = nullptr;
   unsigned long long* device_next_slot_start = nullptr;
   // M3.3: this slot's Jakes grids for every incoming edge, written by
@@ -475,6 +467,7 @@ void unbind_tx_rings(CudaSuperposeState& state)
 void free_superpose_state(CudaSuperposeState& state)
 {
   unbind_tx_rings(state);
+  if (state.host_explicit_history != nullptr) cudaFreeHost(state.host_explicit_history);
   // v3 follow-on: CudaSuperposeState contains LinkModelState (rx_model)
   // which carries a non-movable atomic via BrokerLinkControl, so the
   // implicit operator= is deleted. Null each pointer inline after
@@ -699,6 +692,11 @@ public:
            (!sp.zc_in || (sp.zc_direct_in && sp.num_sources <= kDeviceMaxDirectSources));
   }
 
+  std::size_t tx_history_samples() const override
+  {
+    return kTxHistorySamples;
+  }
+
   void bind_tx_rings(const std::string& dst_key, std::span<const TxRingBinding> lanes) override
   {
     auto& sp = superpose_states_.at(dst_key);
@@ -711,9 +709,10 @@ public:
     for (std::size_t k = 0; k < lanes.size(); ++k) {
       const auto& ring = lanes[k];
       const auto s = static_cast<std::size_t>(sp.host_link_states[k].src_index);
-      if (!ring.capacity || ring.storage.size() < ring.capacity ||
-          ring.storage.size() - ring.capacity < std::min(ring.capacity, sp.capacity)) {
-        throw std::runtime_error("TX ring lacks space for a wrapped window: " + dst_key);
+      const auto history = tx_history_samples();
+      if (ring.capacity <= history || ring.storage.size() < ring.capacity ||
+          ring.storage.size() - ring.capacity < std::min(ring.capacity - history, sp.capacity)) {
+        throw std::runtime_error("TX ring lacks space for history and a wrapped window: " + dst_key);
       }
       if (sources[s].data != nullptr) {
         if (host[s].storage.data() != ring.storage.data() || host[s].capacity != ring.capacity) {
@@ -721,7 +720,7 @@ public:
         }
         continue;
       }
-      limit = std::min(limit, ring.capacity);
+      limit = std::min(limit, ring.capacity - history);
       host[s] = ring;
       const IqSample* base = ring.storage.data();
       if (!sp.zc_in) {
@@ -784,7 +783,6 @@ public:
     zc_parts_ = resolve_zero_copy_parts(resolve_zero_copy(config.runtime.cuda_host_memory, device_), device_);
     stream_priority_ = config.runtime.cuda_stream_priority;
     channel_state_.configure_pruning(config.runtime.prune_threshold_db,
-                                     config.runtime.prune_hysteresis_db,
                                      config.runtime.prune_fold_to_awgn);
     {
       const char* multirow = std::getenv("OCG_ZC_MULTIROW_DIRECT");
@@ -800,8 +798,7 @@ public:
       channel_state_.register_node(node.id);
     }
 
-    // Per-lane model state (chain phase / AWGN counter / delay_line). One slot
-    // per lane, looked up by the lane key when packing the staged buffer.
+    // Register each lane with the channel manager before preparing its taps.
     for (const auto& lane : resolved.lanes) {
       const auto* model = find_model(config, lane.model_id);
       auto dst_it = node_by_id.find(lane.dst_node);
@@ -820,7 +817,7 @@ public:
       // The leading tdl is chain step 0 by construction (validate_cuda_support
       // rejects a non-leading one), so the lane's step-0 seed is the one this
       // backend needs.
-      configure_leading_propagation(
+      const auto history_samples = configure_leading_propagation(
           slot.model, *model,
           lane_fading_seed(physical_link_seed(lane.physical_link_key),
                            lane.rx_port, lane.tx_port, /*step_index=*/0));
@@ -845,11 +842,8 @@ public:
               ? static_cast<int>(model->chain.front().taps.size())
               : 0;
 
-      // v2.2 follow-on: per-link hints for the control plane's
-      // warmup-cap check. delay_line.size() is set by
-      // configure_leading_propagation when has_leading_tdl is true.
       if (link.control.chain_has_leading_tdl) {
-        link.control.dl_size_samples_hint = static_cast<int>(slot.model.delay_line.size());
+        link.control.dl_size_samples_hint = static_cast<int>(history_samples);
       }
       // M4.4: dimensions the control thread validates a swap against.
       link.control.nt_hint = lane.nt;
@@ -1003,9 +997,7 @@ public:
       }
 
       // Build one DeviceLinkState per incoming edge of this destination,
-      // in the same YAML-order the broker uses when it builds its
-      // `incoming` filter (src/broker.cpp). Consumed by the per-serve
-      // apply_channel_kernel + update_delay_line_kernel dispatch below.
+      // in the same order used by the broker.
       sp.host_link_states.assign(incoming, DeviceLinkState{});
       check(cudaMalloc(reinterpret_cast<void**>(&sp.device_link_states),
                        incoming * sizeof(DeviceLinkState)),
@@ -1122,7 +1114,6 @@ public:
           if (!build_device_link_state(model->chain.front(),
                                          lms.tdl_polyphase,
                                          lms.tdl_fading,
-                                         static_cast<int>(lms.delay_line.size()),
                                          src_idx,
                                          sp.host_link_states[k_idx])) {
             device_capacity_error = lane.key;
@@ -1160,8 +1151,12 @@ public:
                                  std::to_string(kDeviceMaxDirectSources));
       }
       for (const auto* lane : per_edge_lane) {
-        link_slots_.at(lane->key).model.channel->link->control.taps_updatable =
-            sp.use_device_channel;
+        auto& model = link_slots_.at(lane->key).model;
+        model.channel->link->control.taps_updatable = sp.use_device_channel;
+        if (!sp.use_device_channel && model.has_tdl) {
+          // Mixed chains run on the host and use the CPU convolution routine.
+          model.delay_line.resize(tdl_history_samples(*model.tdl_taps));
+        }
       }
 
       // M3.4: group this node's edges by physical link, and build the mixing
@@ -1254,13 +1249,7 @@ public:
         sp.active_layout_dirty = true;
       }
 
-      // The initial uploads go on sp.stream, not the legacy default stream.
-      // sp.stream is non-blocking, so it is not ordered after legacy-stream
-      // work, and a cudaMemcpy from pageable memory may return before its DMA
-      // lands. The first slot's snap-refresh D2H then read the device state
-      // before it arrived (all zeros, has_tdl=0) whenever another CUDA context
-      // delayed that DMA, and the late DMA later overwrote the refreshed
-      // state. Synchronize here so prepare() returns with the state resident.
+      // Complete the initial upload before the first channel update.
       check(cudaMemcpyAsync(sp.device_link_states, sp.host_link_states.data(),
                             incoming * sizeof(DeviceLinkState), cudaMemcpyHostToDevice, sp.stream),
             "cudaMemcpyAsync device_link_states H2D");
@@ -1351,7 +1340,7 @@ public:
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       const auto& edge = inputs[k];
       const auto& lane = window.lanes[k];
-      const bool needs_span = lane.needed && !(sp.device_tx_rings && lane.active);
+      const bool needs_span = sp.device_tx_rings ? !lane.active && channel_state_.folding() : lane.needed;
       if (edge.model == nullptr || (needs_span && edge.samples.size() != count)) {
         throw std::runtime_error("CUDA superposition input is malformed");
       }
@@ -1435,8 +1424,7 @@ public:
       }
     }
 
-    // Apply per-edge snap refreshes (device link states, correlation groups,
-    // and host fallback delay-line resets).
+    // Apply the window boundary to edge parameters and correlation groups.
     std::size_t device_state_refreshes = 0;
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       auto& lms_for_snap = link_slots_.at(inputs[k].link_key).model;
@@ -1444,6 +1432,11 @@ public:
       PhysicalLinkRuntime& link = *window_link.runtime;
       const LinkSnapOutcome& outcome = window_link.outcome;
       const bool reactivated = window.lanes[k].reactivated;
+      if (outcome.history_reset_required) {
+        // Record this boundary even on pruned edges. A later reactivation
+        // uploads it with the tap profile, leaving the TX ring untouched.
+        sp.host_link_states[k].history_start = link.clock.slot_start_samples;
+      }
 
       // The device copy of a lane's taps is rebuilt when the taps changed and
       // when this edge returns. Correlation also needs the current tap
@@ -1454,10 +1447,6 @@ public:
         ++device_state_refreshes;
         DeviceLinkState* d_state = sp.device_link_states + k;
         DeviceLinkState* h_state = &sp.host_link_states[k];
-        check(cudaMemcpyAsync(h_state, d_state, sizeof(DeviceLinkState),
-                              cudaMemcpyDeviceToHost, sp.stream),
-              "snap-refresh D2H");
-        check(cudaStreamSynchronize(sp.stream), "snap-refresh D2H sync");
         h_state->live = lms_for_snap.channel->live;
         if (link.live_matrix_profile_active) {
           const auto& matrix = link.live_matrix_profile;
@@ -1469,9 +1458,6 @@ public:
           if (outcome.history_reset_required || reactivated) {
             refresh_all_taps_from_live(*h_state, lane_profile.n_taps,
                                        lane_profile.taps);
-            for (int i = 0; i < kDeviceMaxDelayLine; ++i) {
-              h_state->delay_line[i] = IqSample{};
-            }
           } else {
             for (int tap = 0; tap < lane_profile.n_taps; ++tap) {
               const auto& value = lane_profile.taps[tap];
@@ -1484,21 +1470,8 @@ public:
         } else if (link.live_profile_active) {
           refresh_all_taps_from_live(*h_state, link.live_profile.n_taps,
                                      link.live_profile.taps);
-          if (outcome.profile_activated || reactivated) {
-            for (int i = 0; i < kDeviceMaxDelayLine; ++i) {
-              h_state->delay_line[i] = IqSample{};
-            }
-          }
         } else {
           refresh_tap0_from_live(*h_state);
-          if (reactivated) {
-            for (int i = 0; i < kDeviceMaxDelayLine; ++i) {
-              h_state->delay_line[i] = IqSample{};
-            }
-          }
-        }
-        if (reactivated) {
-          h_state->slot_start_samples = link.clock.slot_start_samples;
         }
         check(cudaMemcpyAsync(d_state, h_state, sizeof(DeviceLinkState),
                               cudaMemcpyHostToDevice, sp.stream),
@@ -1529,8 +1502,9 @@ public:
           break;
         }
       }
-      if ((outcome.profile_activated || reactivated) && !sp.use_device_channel) {
-        std::fill(lms_for_snap.delay_line.begin(), lms_for_snap.delay_line.end(), IqSample{});
+      // CPU staging already retains the input of active edges.
+      if (!sp.use_device_channel && !window.lanes[k].active && lms_for_snap.has_tdl) {
+        append_delay_samples(lms_for_snap.delay_line, inputs[k].samples);
       }
     }
 
@@ -1551,6 +1525,7 @@ public:
     DeviceSourceTable source_table;
     source_table.rings = sp.device_tx_rings;
     source_table.start = window.start;
+    source_table.next_slot_start = sp.device_next_slot_start;
     source_table.base = sp.device_source_iq;
     source_table.direct = direct_in ? 1 : 0;
     // Slot s of the per-source scratch (host_source_ptrs, host_source_power)
@@ -1566,6 +1541,13 @@ public:
       return sp.source_needs_snr_power[original_source(s)];
     };
     if (sp.use_device_channel && !sp.device_tx_rings) {
+      if (!sp.host_explicit_history) {
+        const auto samples = sp.num_sources * kTxHistorySamples;
+        alloc_host_device_pair(true, &sp.host_explicit_history, &sp.device_explicit_history,
+                               samples * sizeof(IqSample), "explicit TX history");
+        std::fill_n(sp.host_explicit_history, samples, IqSample{});
+      }
+      source_table.explicit_history = sp.device_explicit_history;
       for (std::size_t s = 0; s < active_num_sources; ++s) {
         const int k = pruning ? sp.host_active_source_first_edge[s] : sp.source_first_edge[s];
         if (k < 0 || static_cast<std::size_t>(k) >= inputs.size()) {
@@ -1687,8 +1669,7 @@ public:
       total_steps += nsteps;
     }
 
-    // A pruned edge has no delay-line update on the GPU. Its independent
-    // fading grid still follows the shared clock if a sibling uses it.
+    // A pruned edge still contributes to a correlated sibling's fading grid.
     for (int a = active_count; a < grid_count; ++a) {
       const auto& lane = window.lanes[sp.host_active_edges[a]];
       sp.host_next_slot_start[a] = lane.state->link->clock.slot_start_samples + count;
@@ -1849,15 +1830,6 @@ public:
                                           dev_active_edges,
                                           dev_active_src_index);
       check(cudaGetLastError(), "apply_channel_kernel launch");
-      launch_update_delay_line_kernel(sp.device_link_states,
-                                       source_table,
-                                       sp.device_next_slot_start,
-                                       active_count,
-                                       static_cast<int>(count),
-                                       sp.stream,
-                                       dev_active_edges,
-                                       dev_active_src_index);
-      check(cudaGetLastError(), "update_delay_line_kernel launch");
     }
 
     constexpr int block_size = 256;
@@ -1896,6 +1868,14 @@ public:
     check(cudaEventRecord(sp.d2h_done, sp.stream), "cudaEventRecord superpose d2h_done");
     check(cudaStreamSynchronize(sp.stream), "cudaStreamSynchronize superpose");
     const auto out_start = std::chrono::steady_clock::now();
+    if (source_table.explicit_history) {
+      // The GPU has finished reading the previous suffix. Keep one copy of
+      // each port's new samples, including ports with no active edges.
+      for (std::size_t s = 0; s < sp.num_sources; ++s) {
+        append_delay_samples({sp.host_explicit_history + s * kTxHistorySamples, kTxHistorySamples},
+                             inputs[sp.source_first_edge[s]].samples);
+      }
+    }
     if (!sp.zc_direct) {
       const std::size_t total_out_bytes = sp.rows * sample_bytes;
       if (prep_executor_ && total_out_bytes >= kMinParallelOutBytes) {

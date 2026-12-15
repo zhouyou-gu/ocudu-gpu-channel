@@ -13,8 +13,8 @@
 //   - which edges are active and which are pruned,
 //   - the noise power that pruned lanes add to each RX port.
 //
-// A backend keeps only what its own signal path needs: delay lines, phase and
-// noise counters, and on CUDA the device copies of those.
+// Indexed GPU processing shares input history in each TX port ring.
+// Host convolution retains the samples entering each delay line.
 //
 // A channel update enters through handle_update(), on the update thread. The
 // manager checks the request, and for an accepted one update_link()
@@ -144,7 +144,9 @@ struct LaneChannelState {
   PhysicalLinkRuntime* link = nullptr;
   int lane_index = 0;
   int lane_count = 1;
-  // Hysteresis belongs to this TX/RX port pair, even for a shared update.
+  // Number of chain steps through the last delay, zero for a memoryless chain.
+  std::size_t through_delay = 0;
+  // Cache the last decision to detect a change in the active edge set.
   bool prune_initialized = false;
   bool prune_active = true;
 };
@@ -155,11 +157,9 @@ struct WindowLane {
   std::size_t link = 0; // index into ChannelWindow::links
   int rx_port = 0;
   bool active = true; // false: the lane is pruned in this window
-  bool reactivated = false; // clear only this lane's stale delay history
-  // The window reads this lane's samples: the lane is active, or it is pruned
-  // and its power goes into the noise. A caller reads the needed lanes only;
-  // a lane that is not needed carries no samples. The broker still waits for
-  // every lane, so that a node stays in step with all its sources.
+  bool reactivated = false; // the edge resumes with the preceding TX samples
+  // Explicit windows supply samples for active edges, noise folding and
+  // delay history. Indexed GPU inputs already retain history in the TX ring.
   bool needed = true;
 };
 
@@ -232,8 +232,7 @@ public:
   std::string handle_update(const std::string& request_body);
   ChannelUpdateStats update_stats() const;
 
-  void configure_pruning(std::optional<double> threshold_db, double hysteresis_db,
-                         bool fold_to_awgn);
+  void configure_pruning(std::optional<double> threshold_db, bool fold_to_awgn);
   bool pruning() const { return prune_threshold_db_.has_value(); }
   bool folding() const { return pruning() && prune_fold_to_awgn_; }
 
@@ -270,9 +269,9 @@ public:
 
   // The node clock: the time of the first sample of the node's next window.
   // complete_window raises it, on the node's thread. Other threads read it:
-  // every incoming lane of the node has been read up to this time, so the
-  // broker frees a TX port's samples before the earliest node clock among the
-  // nodes that read the port. The reference stays valid while the manager
+  // the broker retains the required TX history before the earliest node
+  // clock among readers of that port and frees older samples.
+  // The reference stays valid while the manager
   // lives. Throws std::out_of_range for an unknown node.
   const SampleClock& node_clock(const std::string& node_key) const;
 
@@ -330,7 +329,6 @@ public:
 
 private:
   std::optional<double> prune_threshold_db_;
-  double prune_hysteresis_db_ = 0.0;
   bool prune_fold_to_awgn_ = false;
   // One radio node: its last window, its clock, and the clocks that limit its
   // windows when the broker has set them.

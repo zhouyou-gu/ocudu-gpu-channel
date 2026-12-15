@@ -10,10 +10,9 @@
 namespace ocg {
 
 void ChannelStateManager::configure_pruning(std::optional<double> threshold_db,
-                                            double hysteresis_db, bool fold_to_awgn)
+                                            bool fold_to_awgn)
 {
   prune_threshold_db_ = threshold_db;
-  prune_hysteresis_db_ = hysteresis_db;
   prune_fold_to_awgn_ = fold_to_awgn;
 }
 
@@ -35,6 +34,10 @@ void ChannelStateManager::load_lane(LaneChannelState& lane, const MutableParams&
 {
   lane.live = configured;
   lane.own_tap0 = fixed_matrix;
+  lane.through_delay = 0;
+  for (std::size_t i = 0; i < model.chain.size(); ++i) {
+    if (model.chain[i].type == ModelStepType::Tdl) lane.through_delay = i + 1;
+  }
   PhysicalLinkRuntime& link = *lane.link;
   BrokerLinkControl& ctl = link.control;
   const std::lock_guard<std::mutex> lock(ctl.mutex);
@@ -237,16 +240,14 @@ void ChannelStateManager::open_window(ChannelWindow& window,
       if (!state.prune_initialized || link.outcome.values_changed) {
         const auto index = static_cast<std::size_t>(state.lane_index);
         const bool was_active = state.prune_active;
-        state.prune_active = evaluate_pruning_active(
-            was_active, state.prune_initialized, power_to_db(link.runtime->lane_gain[index]),
-            *prune_threshold_db_, prune_hysteresis_db_);
+        state.prune_active = power_to_db(link.runtime->lane_gain[index]) >= *prune_threshold_db_;
         lane.reactivated = state.prune_initialized && !was_active && state.prune_active;
         link.active_changed |= !state.prune_initialized || was_active != state.prune_active;
         state.prune_initialized = true;
       }
       lane.active = state.prune_active;
     }
-    lane.needed = lane.active || folding();
+    lane.needed = lane.active || folding() || state.through_delay != 0;
     if (lane.active) {
       ++link.runtime->active_lanes;
       ++window.active_lanes;

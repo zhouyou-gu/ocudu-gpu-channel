@@ -1,28 +1,7 @@
 #pragma once
-// Device-side per-edge channel pipeline (Phase 2, shipped through D3).
-//
-// The per-edge channel work (multi-tap convolution + Jakes fading + Rician
-// LOS) runs on the GPU by default. The CUDA backend's prepare() builds one
-// DeviceLinkState per (dst_node x incoming edge); at serve time, if every
-// incoming edge of a destination node has a leading tdl step,
-// process_superposition() dispatches apply_channel_kernel + the per-link
-// delay_line ring update. Mixed (non-tdl-leading) nodes fall back to the
-// host-side stage_link path. The dispatch decision is observable via
-// ProcessorTimings.used_device_channel.
-//
-// See docs/history/designs/device-channel-pipeline.md for the staging plan and the
-// measured pre/post numbers.
-//
-// Memory model:
-//   - DeviceLinkState lives in GPU global memory, one per (dst_node × incoming
-//     edge). Topology fields are populated once at startup and never change
-//     during a run.
-//   - The cross-slot delay_line is updated by the kernel each serve.
-//   - slot_start_samples is NOT accumulated on the device: it is written each
-//     serve from the physical link's host-side clock (physical_link.h), so lanes
-//     of one link cannot drift into different instants of the same channel.
-//   - The kernel mirrors per-link state into shared memory for the duration
-//     of one slot's worth of work, then writes the cross-slot updates back.
+// GPU channel processing for nodes with a leading TDL on every edge.
+// IQ history belongs to the transmitting port. The manager supplies window
+// clocks and the host updates edge parameters at window boundaries.
 
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/correlation.h"
@@ -41,7 +20,7 @@ namespace ocg {
 constexpr int kDeviceMaxTaps = 32;
 
 // Preallocated storage covers every accepted runtime delay plus the filter.
-constexpr int kDeviceMaxDelayLine = kMaxProfileDelaySamples + kTdlFracFilterTaps;
+constexpr int kTxHistorySamples = kMaxProfileDelaySamples + kTdlFracFilterTaps;
 
 // Reuse the host-side sub-ray count so device and host agree on the Jakes
 // generator. The device kernel loops `m < kDeviceMaxFadingSubrays` and uses
@@ -77,17 +56,11 @@ struct DeviceCorrelationGroup {
   float mixing_im[kMaxCorrelatedLanes][kMaxCorrelatedLanes];
 };
 
-// One per (dst_node × incoming edge). Built host-side from
-// LinkModelState + TdlFadingState + the link's TapSpec array, copied to
-// device once at prepare(). The kernel reads the topology fields read-only
-// and updates only the cross-slot state (delay_line, slot_start_samples).
-//
-// All fields are POD so the struct is cudaMemcpy-able.
+// One per incoming edge. The GPU only reads this state.
 struct DeviceLinkState {
-  // ---- Topology (read-only after prepare) -------------------------------
+  // ---- Tap parameters and source port ----------------------------------
   int n_taps;                                                      // 1..kDeviceMaxTaps
   int has_tdl;                                                     // 0 if the link has no leading tdl
-  int delay_line_size;                                             // active prefix of delay_line[]
   int src_index;                                                   // D4: index into device_source_iq[] for this edge's source
 
   int   tap_delay_int[kDeviceMaxTaps];                             // floor(delay_samples)
@@ -120,21 +93,10 @@ struct DeviceLinkState {
   float tap_alpha[kDeviceMaxTaps][kDeviceMaxFadingSubrays];        // sub-ray angles (uniform [0, 2pi))
   float tap_phi[kDeviceMaxTaps][kDeviceMaxFadingSubrays];          // sub-ray initial phases
 
-  // ---- Cross-slot state (kernel reads + writes each serve) --------------
-  IqSample delay_line[kDeviceMaxDelayLine];
-  // Absolute sample index of the slot this state is about to be used for. Read
-  // by apply_channel_kernel as the fading time origin, and written each serve
-  // by update_delay_line_kernel from the value the host passes in -- the device
-  // holds a copy of the physical link's clock, not a counter of its own.
-  unsigned long long slot_start_samples;
+  // First valid sample on the channel clock after the last structural
+  // update. Other edges sharing this TX port can have different boundaries.
+  unsigned long long history_start;
 
-  // ---- Runtime-mutable scalar params (Phase 3 v1) -----------------------
-  // Populated at prepare() from YAML; in Phase 3 C2+ this field is also the
-  // destination of a snap-from-shadow step that runs at slot boundaries,
-  // before the H2D, when the ZMQ control plane has pushed an update. The
-  // kernel does NOT yet read from `live` in C1 — that wire-in lands in C2.
-  // Mirrors LinkModelState::live (CPU fallback) and LinkState::live (CPU
-  // backend) so both code paths converge on one source of truth per link.
   MutableParams live;
 };
 
@@ -148,28 +110,15 @@ struct DeviceLinkState {
 // step's tap count (the caller's responsibility — typically taken straight
 // from LinkModelState::tdl_polyphase and TdlFadingState::tap_alpha/phi).
 //
-// Returns false if the link has more taps than kDeviceMaxTaps or a tap delay
-// exceeds the ring capacity; in that case the caller should fall back to the
-// host-side stage_link() path for this link.
+// Reject profiles outside the supported tap count or TX history capacity.
 bool build_device_link_state(
     const ModelStep& step,
     const std::vector<std::array<float, kTdlFracFilterTaps>>& host_polyphase,
     const TdlFadingState& host_fading,
-    int delay_line_size,
     int src_index,
     DeviceLinkState& out);
 
-// Phase 3 v1-fin-B: recompute the leading-tap (tap 0) derived fields in
-// `s` from `s.live` (tap0_delay_samples / tap0_gain_db / tap0_phase_rad /
-// los_k_db). Used by the snap-from-shadow path in cuda_backend.cu when
-// the ZMQ control plane has bumped the link's seqno: the host first D2H
-// reads the DeviceLinkState back to capture device-owned cross-slot
-// state (delay_line + slot_start_samples), calls this to refresh the
-// tap-0 derived fields from the snapped live values, then H2D re-uploads
-// the whole struct. tap_*[1..] are left untouched (multi-tap profile
-// swaps are v2). LOS factors are recomputed only when tap_is_los[0] is
-// set in the original YAML; los_k_db on a non-LOS tap is silently
-// ignored, matching the build_device_link_state semantics.
+// Refresh the first tap in the host copy before uploading changes.
 void refresh_tap0_from_live(DeviceLinkState& s);
 
 // Phase 3 v2.0-F3b: recompute ALL per-tap derived fields in `s` from a
@@ -193,18 +142,9 @@ void refresh_all_taps_from_live(DeviceLinkState& s,
 //     y[k][idx] = sum_{kt=0..n_taps-1} gain_kt · e^{j·phi_kt}
 //                     · sum_{i=0..7} h_kt[i] · x[idx − tau_int_kt + 3 − i]
 // where `h_kt` is the 8-tap windowed-sinc polyphase coefficient set
-// precomputed host-side. x reads come from
-// `source_iq[states[k].src_index * count + read_idx]` (Phase 2 D4: one
-// IQ slot per UNIQUE source, shared by every edge with that source) for
-// read_idx in [0, count) or from `states[k].delay_line` for negative
-// indices. Future indices (read_idx >= count) read as zero, matching the
-// host kernel.
-//
-// `source_iq`  : `n_sources * count` IqSamples (raw, one slot per source)
-// `out_buffer` : `n_links * count` IqSamples (shaped, per-edge slots)
-// `states`     : `n_links` DeviceLinkStates (topology, read-only; each
-//                carries `src_index` into source_iq)
-//
+// precomputed host-side. Reads before the window use the same source
+// port as current samples. Invalid history and future samples are zero.
+
 // Non-tdl links (`states[k].has_tdl == 0`) pass-through unchanged
 // (copies source_iq[src_index] → out_buffer[k]).
 //
@@ -264,7 +204,7 @@ struct DeviceTxRing {
   std::size_t capacity;
 };
 
-// Both kernels receive this table by value. Bound inputs use rings and
+// The edge kernel receives this table by value. Bound inputs use rings and
 // start. For explicit windows, ptr[s] gives a direct address or the packed
 // buffer holds source s at base + s * count.
 constexpr int kDeviceMaxDirectSources = 128;
@@ -272,6 +212,10 @@ struct DeviceSourceTable {
   // Broker: use the original source index even when pruning compacts edges.
   const DeviceTxRing* rings = nullptr;
   std::uint64_t start = 0;
+  // Per-edge end of the current window in the same order as the fading grid.
+  const unsigned long long* next_slot_start = nullptr;
+  // Only explicit windows lack a bound ring. One suffix per original TX port.
+  const IqSample* explicit_history = nullptr;
   // Clients supplying a window directly, or explicitly packed inputs.
   const IqSample* base = nullptr;
   int direct = 0;
@@ -286,32 +230,6 @@ void launch_apply_channel_kernel_static(
     int n_links,
     int count,
     float sample_rate_hz,
-    void* stream,
-    const int* active_edges = nullptr,
-    const int* active_src_index = nullptr);
-
-// Roll the per-link delay_line ring forward and set each link's
-// slot_start_samples to the value the host supplies. Called after
-// launch_apply_channel_kernel so the cross-slot continuity matches the
-// host-side apply_tdl_step's post-loop ring update in delay.h. Reads source_iq
-// via `states[k].src_index` — same shared per-source layout as
-// apply_channel_kernel above (D4).
-//
-// `next_slot_start` is a device array of `n_links` values: entry k is the
-// absolute sample index at which edge k's NEXT slot begins, taken from that
-// edge's physical-link clock on the host (M2.3). The kernel assigns rather
-// than accumulates, so a device-side copy cannot develop a time of its own --
-// which is the whole point: every lane of a link must evaluate its channel at
-// the same instant, and that instant has one owner.
-//
-// Launch: dim3(n_links), dim3(1) — serial per link. The work per link is
-// at most kDeviceMaxDelayLine memory ops, trivial.
-void launch_update_delay_line_kernel(
-    DeviceLinkState* states,
-    const DeviceSourceTable& sources,
-    const unsigned long long* next_slot_start,
-    int n_links,
-    int count,
     void* stream,
     const int* active_edges = nullptr,
     const int* active_src_index = nullptr);

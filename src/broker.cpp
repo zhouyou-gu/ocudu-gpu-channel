@@ -499,7 +499,8 @@ struct PortRuntime {
   RingProgress tx_room_changed;
   RingProgress rx_data_changed;
   std::size_t batch = 0;
-  std::size_t queue_samples = 0; // tx_ring capacity
+  std::size_t queue_samples = 0; // capacity for unread input
+  std::size_t tx_history = 0;    // TX history retained before the slowest reader
   // Index of the owning RadioNodeRuntime, and this port's position in that
   // node's tx/rx port lists (the canonical matrix index from M1 onwards).
   std::size_t node_index = 0;
@@ -834,7 +835,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     port->queue_samples =
         device.tx_queue_samples != 0 ? device.tx_queue_samples : config_.runtime.queue_samples;
     port->gpu_ring = gpu_ring_ports.count(device.id) != 0;
-    port->tx_ring.reset(port->queue_samples, indexed_ports.count(device.id) ? wrap_extension : 0);
+    const bool indexed = indexed_ports.count(device.id) != 0;
+    port->tx_history = indexed ? processor_->tx_history_samples() : 0;
+    port->tx_ring.reset(port->queue_samples + port->tx_history, indexed ? wrap_extension : 0);
     if (!capture_.directory.empty() && capture_.samples_per_port > 0) {
       port->capture_limit = capture_.samples_per_port;
       port->capture_skip = capture_.skip_samples;
@@ -1129,7 +1132,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     try {
       PortRuntime& dev = *ports[d];
       // recv_buf must hold the largest single ZMQ payload the peer can send.
-      // The ring capacity is that hard upper bound: a larger payload could
+      // The unread queue capacity is that hard upper bound: a larger payload could
       // never be relayed and is rejected by recv_samples_into().
       IqBuffer recv_buf(std::max<std::size_t>(dev.queue_samples, dev.batch));
       bool request_outstanding = false;
@@ -1141,11 +1144,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       bool pending_counted = false;  // ring-full already counted for this message
       while (!stop_requested.load()) {
         const auto room_ticket = dev.tx_room_changed.ticket();
-        // Free the samples that every node reading this port has passed: those
-        // before the earliest of their node clocks. A node that has had no
-        // window is at time 0, so nothing is freed before every reader has
-        // started. A port that no node reads keeps nothing. Then check for
-        // room.
+        // Keep a full delay history behind the slowest reader. Dedicated
+        // history slots leave the configured unread queue capacity intact.
         std::size_t room = 0;
         {
           std::lock_guard<std::mutex> lk(dev.ring_mutex);
@@ -1153,8 +1153,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           for (const std::size_t n : port_consumers[d]) {
             passed = std::min(passed, node_clock[n]->load());
           }
-          dev.tx_ring.discard_before(passed);
-          room = dev.tx_ring.free_capacity();
+          const auto unread = dev.tx_ring.next_sequence() - passed;
+          dev.tx_ring.discard_before(passed > dev.tx_history ? passed - dev.tx_history : 0);
+          room = dev.queue_samples - unread;
         }
         // Land a previously pulled message before pulling the next one. The
         // message is held in recv_buf and retried until it fits, never dropped.
@@ -1164,7 +1165,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           std::array<std::span<const IqSample>, 3> stored{};
           {
             std::lock_guard<std::mutex> lk(dev.ring_mutex);
-            pushed = dev.tx_ring.push(std::span<const IqSample>(pending_data, pending));
+            pushed = pending <= room &&
+                     dev.tx_ring.push(std::span<const IqSample>(pending_data, pending));
             if (pushed) {
               pushed_end = dev.tx_ring.next_sequence();
             }
@@ -1433,7 +1435,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         for (const std::size_t p : node_sources[n]) {
           PortRuntime& src = *ports[p];
           std::lock_guard<std::mutex> lk(src.ring_mutex);
-          if (channel_window.start < src.tx_ring.earliest_sequence()) {
+          const auto history = indexed ? src.tx_history : 0;
+          const auto first = channel_window.start > history ? channel_window.start - history : 0;
+          if (first < src.tx_ring.earliest_sequence()) {
             stats.tx_sequence_gaps.fetch_add(1);
             diag.sequence_gaps.fetch_add(1, std::memory_order_relaxed);
             throw std::runtime_error("window of node " + node.id +
@@ -1467,7 +1471,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
             }
           }
         }
-        // Pruned lanes are not shaped. With noise folding on, their power in
+        // Pruned lanes are omitted from the sum. With noise folding on, their power in
         // this window goes into the noise of the RX port they end at.
         channel_state.fold(channel_window, superposition);
         if (channel_state.pruning()) {

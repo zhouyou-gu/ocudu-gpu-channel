@@ -136,7 +136,6 @@ void check_edge_pruning(ocg::Backend backend)
 {
   Fixture f(2, 2, backend);
   f.config.runtime.prune_threshold_db = -10.0;
-  f.config.runtime.prune_hysteresis_db = 3.0;
   f.prepare();
   auto& state = f.processor->channel_state();
   auto gains = [&](double a, double b, double c, double d) {
@@ -154,30 +153,31 @@ void check_edge_pruning(ocg::Backend backend)
   require(first.active && first.active_lanes == 2 && first.total_lanes == 4,
           "telemetry distinguishes partial pruning from a fully active matrix");
   f.clear_inputs();
-  const auto separate = gains(-8, -8, -8, -8);
+  const auto separate = gains(-8, -11, -11, -8);
   const float scale = std::pow(10.0F, -8.0F / 20.0F);
   require(state.window("rx").active_lanes == 2 &&
           std::abs(separate[0][4].i - scale) < 1e-5 && std::abs(separate[0][4].q) < 1e-5 &&
           std::abs(separate[1][4].q - scale) < 1e-5 && std::abs(separate[1][4].i) < 1e-5,
-          "equal gains within the hysteresis band preserve independent edge decisions");
+          "only edges at or above the threshold contribute to each RX row");
 
   // Switch one edge off and another on without changing the active count.
   f.inputs[0][7] = {1, 0};
   f.inputs[1][7] = {0, 1};
-  gains(0, -7, -11, -12);
-  require(state.window("rx").active_lanes == 2, "reactivate at the upper threshold");
+  gains(0, -10, -11, -12);
+  require(state.window("rx").active_lanes == 2, "reactivate at the pruning threshold");
   f.clear_inputs();
-  const auto swapped = gains(0, -11, -7, -12);
+  const auto swapped = gains(0, -11, -10, -12);
   require(state.window("rx").active_lanes == 2 &&
           std::abs(swapped[0][4].i - 1) < 1e-5 && std::abs(swapped[0][4].q) < 1e-5 &&
-          ocg::power(swapped[1][4]) < 1e-10,
-          "only a returning edge clears its history, and the active list follows the swap");
+          std::abs(swapped[1][4].i - std::pow(10.0, -10.0 / 20.0)) < 1e-5 &&
+          std::abs(swapped[1][4].q) < 1e-5,
+          "the returning edge and the continuously active edge both use the preceding TX sample");
   require(f.telemetry().slot == 3 && state.link("tx>rx:dynamic").clock.slot_start_samples == 32,
           "the four edges advance the shared clocks once per window");
   f.inputs[0][0] = {1, 0};
   const auto resumed = f.run();
-  require(std::abs(resumed[1][5].i - std::pow(10.0, -7.0 / 20.0)) < 1e-5,
-          "the returning edge contributes at the reactivation threshold");
+  require(std::abs(resumed[1][5].i - std::pow(10.0, -10.0 / 20.0)) < 1e-5,
+          "the returning edge contributes at the pruning threshold");
   f.clear_inputs();
   const auto returned = gains(0, -7, -12, -12);
   require(ocg::power(returned[0][4]) < 1e-10,
@@ -187,6 +187,53 @@ void check_edge_pruning(ocg::Backend backend)
   gains(-11, -11, -12, -12);
   require(!f.telemetry().active && state.window("rx").active_lanes == 0,
           "a row sum above threshold does not keep weak edges active");
+}
+
+// Compare every sample after reactivation with a continuously active edge.
+// The delay spans many short windows, including samples before pruning.
+void check_reactivation_history(ocg::Backend backend, double delay)
+{
+  Fixture reference(1, 1, backend), pruned(1, 1, backend);
+  pruned.config.runtime.prune_threshold_db = -10;
+  pruned.prepare();
+  for (auto* f : {&reference, &pruned}) {
+    f->matrix.lanes[0].taps[0].delay_samples = delay;
+  }
+  for (int w = 0; w < 92; ++w) {
+    // After the two gaps and the profile change, cross the threshold
+    // every window. The 12-sample delay spans more than one window.
+    const bool alternating = w >= 60;
+    const bool dropped = alternating ? w % 2 == 0 :
+        (w >= 20 && w < 22) || (w >= 25 && w < 48) || w == 50;
+    for (auto* f : {&reference, &pruned}) {
+      for (int j = 0; j < 8; ++j) {
+        f->inputs[0][j] = {float(8 * w + j + 1) / 512, float(j - w) / 512};
+      }
+      // Change the delay while pruned. The first four samples after
+      // reactivation predate the new profile and have zero contribution.
+      if (w == 50) f->matrix.lanes[0].taps[0].delay_samples = 12;
+      if (alternating || w == 0 || w == 20 || w == 22 || w == 25 || w == 48 || w == 50 || w == 51) {
+        const double gain = alternating ? (dropped ? -10.25 : -9.75) : (dropped ? -20 : 0);
+        f->matrix.lanes[0].taps[0].gain_db = gain;
+        f->apply();
+      }
+    }
+    const auto expected = reference.run();
+    const auto actual = pruned.run();
+    const auto& lane = pruned.processor->channel_state().window("rx").lanes.front();
+    require(lane.active == !dropped, "the current gain determines activity");
+    if (alternating) require(lane.reactivated == !dropped, "reactivate on each upward crossing");
+    for (int j = 0; j < 8; ++j) {
+      if (w == 51) {
+        const float echo = j < 4 ? 0.0F : float(8 * w + j + 1 - 12) / 512;
+        require(std::abs(actual[0][j].i - echo) < 1e-6F,
+                "restored samples must start at the latest profile change");
+      }
+      const auto sample = dropped ? ocg::IqSample{} : expected[0][j];
+      require(actual[0][j].i == sample.i && actual[0][j].q == sample.q,
+              "delay history changed across a short or long pruning interval");
+    }
+  }
 }
 
 void check_edge_folding(ocg::Backend backend)
@@ -528,10 +575,12 @@ int main()
 {
   try {
     check_edge_pruning(ocg::Backend::Cpu);
+    for (double delay : {5.0, 120.5}) check_reactivation_history(ocg::Backend::Cpu, delay);
     check_edge_folding(ocg::Backend::Cpu);
     check_correlated_edge_pruning(ocg::Backend::Cpu);
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
     check_edge_pruning(ocg::Backend::Cuda);
+    for (double delay : {5.0, 120.5}) check_reactivation_history(ocg::Backend::Cuda, delay);
     check_edge_folding(ocg::Backend::Cuda);
     check_correlated_edge_pruning(ocg::Backend::Cuda);
 #endif

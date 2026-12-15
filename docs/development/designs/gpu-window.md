@@ -17,43 +17,113 @@ uses its own sequence number with the same rings.
 
 1. At startup the broker gives the CUDA backend the storage and capacity
    of each source TX ring. The backend records one GPU address and one
-   logical capacity per TX port for the receiving node. The wrap extension
+   logical capacity per TX port for the receiving node. This capacity includes
+   the unread queue and `tx_history_samples()` extra samples. The wrap extension
    belongs to storage and is excluded from the capacity.
 2. The puller writes the TX ring. With separate GPU memory it finishes
    copying the new blocks, including the repeated prefix, before publishing
    the arrival clock. With direct mapped access the GPU reads TX storage.
 3. The manager uses all arrival clocks, including those of pruned edges,
    the batch limit and RX space to select a window. The broker checks for
-   sequence gaps. It leaves active samples in their rings.
-4. The filtering and delay history kernels use the original source index
-   of the edge. Both start at the ring base plus the window's 64-bit
-   starting sequence number modulo that ring's capacity. Pruning changes
-   the list of active edges and leaves the source identities fixed.
+   sequence gaps in both the window and its retained history.
+4. The GPU channel kernel reads current and earlier samples from the
+   transmitting port's ring using the edge's original source index. It
+   computes the start position once from the 64-bit window start modulo
+   the logical capacity. For a tap that reads before position zero it
+   adds the capacity once. Pruning changes only the active edge list.
 5. After GPU work finishes, the manager advances the receiving node's
-   clock. A puller only reuses positions passed by every reader. The
-   broker releases ring bindings after all workers stop.
+   clock. A puller retains the required history before the earliest reader's
+   clock and reuses older positions. The broker releases ring bindings after
+   all workers stop.
+
+## Reactivation
+
+Each indexed TX port reserves the maximum supported tap delay plus the
+interpolation length, even when pruning is disabled. This is 1,023 plus
+eight samples in the current implementation. All readers share this
+history. The configured queue size still bounds the unread samples.
+
+The edge stores the first valid sample index. A structural profile change
+moves this boundary to the current channel time, including during pruning.
+Gain and phase changes leave it in place. Reads before this boundary or
+after the window contribute zero. One edge changing its profile leaves
+the samples available to all other readers of that port.
+
+On reactivation the kernel uses the same port and clock as on an active
+edge. No restoration or per-window history update kernel is needed.
+The clock supplied by the manager determines both the valid history
+and the time used for fading.
 
 ## Scope
 
-This applies to the broker's GPU filter path with copied input or direct
-mapped input. CPU filtering, explicitly packed mapped input, and clients
-that already supply a selected sample range keep their current interfaces.
+This applies to the broker's indexed GPU path with separate GPU rings or
+directly mapped TX storage. Clients supplying explicit windows have no
+persistent ring. After the GPU finishes, the backend retains one input
+suffix per original source port for each receiving node. It keeps this
+suffix even while all edges from a source are pruned. Host convolution
+for mixed chains and the CPU reference keep their own history.
 CPU calculations of omitted interference power and signal power for
-SNR-based noise still read the samples they need. A port shared with a CPU
-consumer retains the same arrival and release rules.
+SNR-based noise still read the samples they need.
 
 ## Checks
 
 The `gpu_indexed_windows` test compares the GPU output with independently
 generated windows. It covers unequal capacities, wraparound, a start above
-2³², pruning and reactivation, delay history and SNR-based noise. The
-fingerprint tool also binds TX rings, with capacity set to one batch plus
-one sample so that successive windows cross the end of each ring.
+2³², reactivation across a ring boundary, a profile change during pruning
+and SNR-based noise. With pruning disabled it also evaluates integer
+and fractional taps on an independently generated signal across short
+windows and compares every sample. The fingerprint tool reserves one batch plus one
+sample beyond the required history to exercise wraparound.
 
 On 2026-12-15 all 162 fingerprints matched revision `c7c3ed7` on the
 RTX 5090. All 17 tests passed in each CPU, ThreadSanitizer and CUDA build.
 Compute Sanitizer reported zero errors and zero leaked bytes for
 `gpu_indexed_windows`.
+
+### Shared history validation
+
+On 2026-12-15, the comparison used the working tree immediately before
+and after removing the GPU delay lines. Both versions included the same
+pruning and reactivation changes above `858a3cc`.
+
+- The RTX 5090 matched all 162 output fingerprints. CPU, CUDA and
+  ThreadSanitizer builds passed 17/17 tests each. All nine stages of the
+  CUDA sequence passed with separate GPU rings.
+- The DGX Spark matched all 189 output fingerprints. Both mapped and
+  copied inputs passed relay stages 3 through 9 without receive starvation.
+  CPU and CUDA builds passed 16/17 tests each. Both baseline builds
+  reproduced the same [CPU equality failure](../../issues/0013-spark-cpu-iq-equality.md).
+- Compute Sanitizer found no errors or leaked bytes for
+  `test_broker gpu_indexed_windows` on either GPU.
+
+On the Spark, `sizeof(DeviceLinkState)` fell from 15,752 to 7,504 bytes.
+The removed array held 1,031 complex samples of eight bytes each.
+Before the change, indexed ports reserved history only with pruning
+enabled. Without pruning the new design adds 8,248 bytes per TX ring
+for every memory copy of that ring. With pruning enabled it reuses the
+existing reservation. Count each port once across all receiving nodes.
+
+The synthetic timing comparison on the Spark (GB10, Cortex-X925/A725)
+used CUDA with two transmitting and two receiving ports at 23.04 MS/s,
+a tap delay of 5.25 samples, path loss, a 100 Hz carrier frequency
+offset and receiver noise. Each case used 100 warm-up windows and
+three trials of 2,000 measured windows each. The table gives the
+median of the three 99th percentiles for processing a 23,040-sample
+window. This interval excludes the initial transfer into the TX ring.
+The four-edge case alternated all edges between active and pruned
+on consecutive windows.
+
+| Input | Edges changing state per window | Previous (µs) | Shared TX history (µs) |
+|---|---:|---:|---:|
+| Mapped | 0 | 51.09 | 41.12 |
+| Mapped | 4 | 85.60 | 50.91 |
+| Copied | 0 | 60.48 | 57.57 |
+| Copied | 4 | 105.23 | 68.33 |
+
+The full sweep included 11,520-sample windows and single-edge changes.
+All 120,000 measured windows per version finished within their signal
+duration including the input transfer. This test covers the processor
+and excludes live radio delivery.
 
 ### Two-cell timing check
 

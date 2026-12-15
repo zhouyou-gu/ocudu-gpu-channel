@@ -77,8 +77,7 @@ Format: one entry per line, `Word: short description.`
 - carrier frequency offset: a mismatch between the reference frequencies used by the sending and receiving radios.
 - noise: unwanted random changes added to a signal.
 - interference: other signals that affect reception of the desired signal.
-- threshold: a stated power or gain value below which an edge is omitted from calculation.
-- hysteresis: a margin above a threshold required before an omitted edge returns to calculation.
+- pruning threshold: the gain in decibels below which an edge is pruned. An edge is active at or above this gain.
 - superposition: the addition of channel outputs representing the same receive time.
 - receiver model: a channel model applied after the incoming channel outputs have been added together.
 - matrix: a table arranged in rows and columns.
@@ -104,8 +103,9 @@ Format: one entry per line, `Word: short description.`
 - node clock: the sample clock of a radio node, counting the samples that its windows have covered.
 - channel state manager: the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state, applies channel updates, decides each radio node's windows from sample clocks, and decides which edges are omitted from calculation.
 - active edge: an edge kept in channel calculation and superposition.
-- pruned edge: an edge omitted from channel calculation and superposition.
-- needed edge: an edge whose input samples a window's calculation reads.
+- pruned edge: an edge omitted from the receiving port's waveform sum. Its frequency offset and delay history still advance.
+- needed edge: an edge whose explicit input samples are required for channel processing, noise folding or delay history.
+- delay history: the earlier samples needed by a channel's delayed paths. The GPU reads them from the same transmitting port ring as the current samples, including after reactivation. Each edge records the first sample valid for its current tap profile.
 - fingerprint: a number calculated from output samples that is equal for equal outputs.
 
 ## Adjectives

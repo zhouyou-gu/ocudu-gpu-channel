@@ -173,7 +173,6 @@ void CpuChannelProcessor::prepare(const TopologyConfig& config)
   }
 
   channel_state_.configure_pruning(config.runtime.prune_threshold_db,
-                                   config.runtime.prune_hysteresis_db,
                                    config.runtime.prune_fold_to_awgn);
   for (const auto& node : resolved.nodes) {
     channel_state_.register_node(node.id);
@@ -363,6 +362,11 @@ void CpuChannelProcessor::apply_chain_to_link(LinkState& state,
         break;
       }
       case ModelStepType::Tdl: {
+        // On a pruned chain, only earlier steps feed this last delay line.
+        if (!state.channel->prune_active && step_index + 1 == state.channel->through_delay) {
+          append_delay_samples(step_state.delay_line, current);
+          return;
+        }
         // Delegated to the shared apply_tdl_step / apply_tdl_step_fading
         // helpers in delay.h so the CPU and CUDA backends call literally the
         // same multi-tap convolution.
@@ -505,10 +509,9 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
     const WindowLane& lane = window.lanes[k];
     const WindowLink& link = window.links[lane.link];
     LinkState& state = *lane_states[k];
-    // A structural update changes every delay line. A gap in one edge's
-    // history leaves the other edges' samples intact.
-    if (link.outcome.history_reset_required || lane.reactivated) {
-      if (link.outcome.history_reset_required && !state.steps.empty()) {
+    // Only a structural update starts a new delay history.
+    if (link.outcome.history_reset_required) {
+      if (!state.steps.empty()) {
         const ProfileShadow* profile = nullptr;
         if (link.runtime->live_matrix_profile_active) {
           profile = &link.runtime->live_matrix_profile.lanes[state.channel->lane_index];
@@ -526,8 +529,9 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
       }
     }
     // Correlation mixes the whole vector of independent fading processes.
-    // Only active edges read IQ samples for channel processing.
-    if (lane.active || (link.runtime->active_lanes && !link.runtime->fading.mixing.empty())) {
+    // Earlier steps of a cascaded delay chain also need their current grids.
+    if (lane.active || lane.state->through_delay > 1 ||
+        (link.runtime->active_lanes && !link.runtime->fading.mixing.empty())) {
       refresh_lane_grids(state, *inputs[k].model, count, sample_rate_hz);
     }
   }
@@ -548,15 +552,20 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
       throw std::runtime_error("CPU superposition input is malformed");
     }
     if (!window.lanes[k].active) {
-      // Pruned: its power is already in the row's noise. Its frequency offset
-      // is an oscillator that keeps running, so the lane returns at the phase
-      // it would have had.
+      LinkState& state = *lane_states[k];
+      // A leading TDL needs only the unmodified TX samples. CPU chains
+      // with a later delay need the output of the preceding steps.
+      if (state.channel->through_delay > 1) {
+        apply_chain_to_link(state, *lane.model, lane.samples, shaped, sample_rate_hz);
+      } else if (state.channel->through_delay == 1) {
+        append_delay_samples(state.steps.front().delay_line, lane.samples);
+      }
+      // Earlier steps have already advanced their frequency offset.
       if (sample_rate_hz != 0) {
-        LinkState& state = *lane_states[k];
         const double increment = 2.0 * std::numbers::pi *
                                  static_cast<double>(state.channel->live.cfo_hz) /
                                  static_cast<double>(sample_rate_hz);
-        for (std::size_t i = 0; i != lane.model->chain.size(); ++i) {
+        for (std::size_t i = state.channel->through_delay; i < lane.model->chain.size(); ++i) {
           if (lane.model->chain[i].type == ModelStepType::Cfo) {
             state.steps[i].phase_rad =
                 std::fmod(state.steps[i].phase_rad + increment * static_cast<double>(count),

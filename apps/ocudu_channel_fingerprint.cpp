@@ -9,7 +9,6 @@
 //
 //   ocudu-channel-fingerprint <topology.yaml> <cpu|cuda> <windows> [key=value ...]
 //     prune=<dB>        runtime.prune_threshold_db
-//     hyst=<dB>         runtime.prune_hysteresis_db
 //     fold=1            runtime.prune_fold_to_awgn
 //     prep_threads=<n>  runtime.cuda_prep_threads
 //     cpu_threads=<n>   runtime.cpu_threads
@@ -104,8 +103,6 @@ int run(int argc, char** argv)
       updates_path = v;
     } else if (k == "prune") {
       cfg.runtime.prune_threshold_db = std::stod(v);
-    } else if (k == "hyst") {
-      cfg.runtime.prune_hysteresis_db = std::stod(v);
     } else if (k == "fold") {
       cfg.runtime.prune_fold_to_awgn = (v == "1");
     } else if (k == "prep_threads") {
@@ -177,9 +174,10 @@ int run(int argc, char** argv)
       rings.try_emplace(lane.src_device);
     }
   }
+  const auto history = proc->tx_history_samples();
   for (auto& [device, ring] : rings) {
     const auto batch = tx.at(device).size();
-    ring.reset(batch + 1, batch);
+    ring.reset(batch + 1 + history, batch);
     if (gpu_ring_devices.count(device)) proc->register_gpu_ring(ring.storage());
   }
   for (const auto& node : res.nodes) {
@@ -217,7 +215,7 @@ int run(int argc, char** argv)
       if (auto it = rings.find(device); it != rings.end()) {
         auto& ring = it->second;
         const auto start = ring.next_sequence();
-        ring.discard_before(start);
+        ring.discard_before(start > history ? start - history : 0);
         if (!ring.push(buf)) throw std::runtime_error("fingerprint TX ring overflow");
         if (gpu_ring_devices.count(device)) {
           for (const auto block : ring.stored(start, buf.size())) {

@@ -150,8 +150,6 @@ void apply_runtime(RuntimeConfig& runtime, const std::string& key, const std::st
     } else {
       runtime.prune_threshold_db = parse_double(value, key);
     }
-  } else if (key == "prune_hysteresis_db") {
-    runtime.prune_hysteresis_db = parse_double(value, key);
   } else if (key == "prune_fold_to_awgn") {
     runtime.prune_fold_to_awgn = parse_bool(value, key);
   } else {
@@ -803,12 +801,6 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
   }
   if (config.runtime.prune_threshold_db.has_value() && !std::isfinite(*config.runtime.prune_threshold_db)) {
     errors.emplace_back("runtime.prune_threshold_db must be a finite number of dB");
-  }
-  if (!std::isfinite(config.runtime.prune_hysteresis_db) || config.runtime.prune_hysteresis_db < 0.0) {
-    errors.emplace_back("runtime.prune_hysteresis_db must be a finite non-negative number of dB");
-  }
-  if (config.runtime.prune_hysteresis_db != 0.0 && !config.runtime.prune_threshold_db.has_value()) {
-    errors.emplace_back("runtime.prune_hysteresis_db requires runtime.prune_threshold_db");
   }
   if (config.runtime.prune_fold_to_awgn && !config.runtime.prune_threshold_db.has_value()) {
     errors.emplace_back("runtime.prune_fold_to_awgn requires runtime.prune_threshold_db");

@@ -3,8 +3,8 @@
 #
 # A change that must not alter the output is checked by running this script
 # before and after the change and comparing the two listings: equal lines mean
-# equal output bytes. The cases cover the CPU and CUDA backends, pruning with
-# and without hysteresis and noise folding, and channel updates replayed from
+# equal output bytes. The cases cover the CPU and CUDA backends, pruning at
+# different thresholds, noise folding, and channel updates replayed from
 # tests/fingerprint/.
 #
 # It uploads the local working tree first, so it measures uncommitted code.
@@ -93,28 +93,28 @@ cases=(
   "graph-fold|${graph}|12|prune=-10 fold=1"
   "graph-updates|${graph}|12|updates=${updates}/updates.graph.txt"
   "graph-updates-prune|${graph}|12|prune=-10 updates=${updates}/updates.graph.txt"
-  "graph-updates-fold|${graph}|12|prune=-10 hyst=3 fold=1 updates=${updates}/updates.graph.txt"
+  "graph-updates-fold|${graph}|12|prune=-10 fold=1 updates=${updates}/updates.graph.txt"
   "mgnb-default|${mgnb}|18|"
   "mgnb-prune|${mgnb}|18|prune=-10"
-  "mgnb-hyst|${mgnb}|18|prune=-10 hyst=3"
+  "mgnb-boundary|${mgnb}|18|prune=-6"
   "mgnb-updates|${mgnb}|18|updates=${updates}/updates.multi-gnb.txt"
   "mgnb-updates-prune|${mgnb}|18|prune=-10 updates=${updates}/updates.multi-gnb.txt"
-  "mgnb-updates-hyst|${mgnb}|18|prune=-10 hyst=3 updates=${updates}/updates.multi-gnb.txt"
+  "mgnb-updates-boundary|${mgnb}|18|prune=-6 updates=${updates}/updates.multi-gnb.txt"
   "mgnbnf-default|${mgnbnf}|18|"
   "mgnbnf-fold|${mgnbnf}|18|prune=-10 fold=1"
-  "mgnbnf-updates-fold|${mgnbnf}|18|prune=-10 hyst=3 fold=1 updates=${updates}/updates.multi-gnb.txt"
+  "mgnbnf-updates-fold|${mgnbnf}|18|prune=-10 fold=1 updates=${updates}/updates.multi-gnb.txt"
   "tdla-default|${tdla}|6|"
   "tdla-allpruned|${tdla}|6|prune=20"
   "mimo-default|${mimo}|8|"
   "mimo-updates|${mimo}|8|updates=${updates}/updates.mimo-2x2-correlated.txt"
-  "mimo-updates-prune|${mimo}|8|prune=8.7 hyst=0.2 updates=${updates}/updates.mimo-2x2-correlated.txt"
+  "mimo-updates-prune|${mimo}|8|prune=8.7 updates=${updates}/updates.mimo-2x2-correlated.txt"
   "oai-default|${oai}|8|"
   "oai-updates|${oai}|8|updates=${updates}/updates.oai-2x2.txt"
   "oai-updates-prune|${oai}|8|prune=-4 updates=${updates}/updates.oai-2x2.txt"
   "matrix-default|${matrix}|12|"
   "matrix-updates|${matrix}|12|updates=${updates}/updates.matrix-2x2.txt"
-  "matrix-updates-prune|${matrix}|12|prune=-10 hyst=2 updates=${updates}/updates.matrix-2x2.txt"
-  "matrix-updates-fold|${matrix}|12|prune=-10 hyst=2 fold=1 updates=${updates}/updates.matrix-2x2.txt"
+  "matrix-updates-prune|${matrix}|12|prune=-10 updates=${updates}/updates.matrix-2x2.txt"
+  "matrix-updates-fold|${matrix}|12|prune=-10 fold=1 updates=${updates}/updates.matrix-2x2.txt"
 )
 
 run_case() {

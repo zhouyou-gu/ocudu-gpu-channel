@@ -1,4 +1,4 @@
-// Interference pruning unit, parity, hysteresis, reactivation, and AWGN-folding tests.
+// Interference pruning unit, parity, reactivation, and AWGN-folding tests.
 //
 // Exercises:
 //   1. Config parsing and validation (including rejection + negative controls).
@@ -6,8 +6,8 @@
 //      negative control (over-pruning a strong interferer changes output).
 //   3. All-edges-pruned zero output and receiver-model preservation.
 //   4. 2x2 MIMO edge pruning with CPU/CUDA parity across both RX rows.
-//   5. Dynamic path_loss_db and profile_swap transitions with hysteresis,
-//      re-activation delay-line reset, and CPU/CUDA parity.
+//   5. Dynamic path_loss_db and profile_swap transitions,
+//      reactivation with preserved delay history, and CPU/CUDA parity.
 //   6. Residual AWGN folding (`prune_fold_to_awgn`) analytic variance check
 //      and silent-slot zero-power check on both CPU and CUDA.
 
@@ -183,7 +183,7 @@ models:
         noise_power: 1.0e-6
 )";
 
-  // 1. Valid pruning config with hysteresis and AWGN folding.
+  // 1. Valid pruning config with AWGN folding.
   {
     const std::string path = write_temp_yaml(
         "runtime:\n"
@@ -191,14 +191,12 @@ models:
         "  batch_samples: 64\n"
         "  queue_samples: 256\n"
         "  prune_threshold_db: -60.0\n"
-        "  prune_hysteresis_db: 3.0\n"
         "  prune_fold_to_awgn: true\n" +
         base_devices_and_models);
     const auto cfg = ocg::load_config_file(path);
     std::remove(path.c_str());
     require(cfg.runtime.prune_threshold_db.has_value(), "prune_threshold_db parsed");
     require(std::fabs(*cfg.runtime.prune_threshold_db - (-60.0)) < 1e-9, "prune_threshold_db value");
-    require(std::fabs(cfg.runtime.prune_hysteresis_db - 3.0) < 1e-9, "prune_hysteresis_db value");
     require(cfg.runtime.prune_fold_to_awgn, "prune_fold_to_awgn value");
   }
 
@@ -216,15 +214,14 @@ models:
     require(!cfg.runtime.prune_threshold_db.has_value(), "prune_threshold_db=off leaves option unset");
   }
 
-  // 3. Reject negative hysteresis.
+  // 3. Reject a nonfinite threshold.
   {
     const std::string path = write_temp_yaml(
         "runtime:\n"
         "  backend: cpu\n"
         "  batch_samples: 64\n"
         "  queue_samples: 256\n"
-        "  prune_threshold_db: -60.0\n"
-        "  prune_hysteresis_db: -1.0\n" +
+        "  prune_threshold_db: nan\n" +
         base_devices_and_models);
     bool threw = false;
     try {
@@ -233,17 +230,17 @@ models:
       threw = true;
     }
     std::remove(path.c_str());
-    require(threw, "negative prune_hysteresis_db must be rejected");
+    require(threw, "nonfinite prune_threshold_db must be rejected");
   }
 
-  // 4. Reject hysteresis without threshold.
+  // 4. Reject noise folding without a pruning threshold.
   {
     const std::string path = write_temp_yaml(
         "runtime:\n"
         "  backend: cpu\n"
         "  batch_samples: 64\n"
         "  queue_samples: 256\n"
-        "  prune_hysteresis_db: 2.0\n" +
+        "  prune_fold_to_awgn: true\n" +
         base_devices_and_models);
     bool threw = false;
     try {
@@ -252,7 +249,7 @@ models:
       threw = true;
     }
     std::remove(path.c_str());
-    require(threw, "prune_hysteresis_db without prune_threshold_db must be rejected");
+    require(threw, "prune_fold_to_awgn without prune_threshold_db must be rejected");
   }
 
   // 5. Reject prune_fold_to_awgn without explicit noise_power rx_model.
@@ -301,7 +298,6 @@ models:
 
 ocg::TopologyConfig make_multicell_1x1(ocg::Backend backend, std::size_t count,
                                        std::optional<double> threshold_db,
-                                       double hysteresis_db = 0.0,
                                        bool fold_to_awgn = false,
                                        double rx_noise_power = -1.0)
 {
@@ -311,7 +307,6 @@ ocg::TopologyConfig make_multicell_1x1(ocg::Backend backend, std::size_t count,
   cfg.runtime.batch_samples = count;
   cfg.runtime.queue_samples = count * 4;
   cfg.runtime.prune_threshold_db = threshold_db;
-  cfg.runtime.prune_hysteresis_db = hysteresis_db;
   cfg.runtime.prune_fold_to_awgn = fold_to_awgn;
 
   const std::string rx_id = rx_noise_power >= 0.0 ? "rx_noise" : "";
@@ -491,7 +486,7 @@ void test_mimo_2x2_pruning_parity()
   }
 }
 
-void test_dynamic_hysteresis_and_reactivation()
+void test_dynamic_pruning_and_reactivation()
 {
   constexpr std::size_t kCount = 256;
   const auto s0 = make_signal(kCount, 0.10F, 0.0F);
@@ -504,7 +499,6 @@ void test_dynamic_hysteresis_and_reactivation()
     cfg.runtime.batch_samples = kCount;
     cfg.runtime.queue_samples = kCount * 4;
     cfg.runtime.prune_threshold_db = -60.0;
-    cfg.runtime.prune_hysteresis_db = 5.0; // re-activate requires >= -55 dB
     cfg.devices = {
         {.id = "gnb0", .sample_rate_hz = 23040000, .tx_endpoint = "t0", .rx_endpoint = "r0"},
         {.id = "gnb1", .sample_rate_hz = 23040000, .tx_endpoint = "t1", .rx_endpoint = "r1"},
@@ -550,24 +544,24 @@ void test_dynamic_hysteresis_and_reactivation()
     outputs.push_back(std::move(o0));
     refreshes.push_back(t0.device_state_refreshes);
 
-    // Slot 1: -58 dB -> inside hysteresis band [-60, -55), stays pruned.
-    set_pl(58.0F);
+    // Slot 1: equality reactivates the edge.
+    set_pl(60.0F);
     auto [o1, t1] = step();
-    require(t1.active_lanes == 1, "slot 1: -58 dB stays pruned due to hysteresis");
+    require(t1.active_lanes == 2, "slot 1: -60 dB reactivates at the threshold");
     outputs.push_back(std::move(o1));
     refreshes.push_back(t1.device_state_refreshes);
 
-    // Slot 2: -12 dB -> above -55 dB, re-activates cleanly.
+    // Slot 2: above the threshold, still active.
     set_pl(12.0F);
     auto [o2, t2] = step();
-    require(t2.active_lanes == 2, "slot 2: -12 dB re-activates");
+    require(t2.active_lanes == 2, "slot 2: -12 dB stays active");
     outputs.push_back(std::move(o2));
     refreshes.push_back(t2.device_state_refreshes);
 
-    // Slot 3: -58 dB -> now active, above -60 dB threshold, stays active.
-    set_pl(58.0F);
+    // Slot 3: equality also keeps an active edge in the sum.
+    set_pl(60.0F);
     auto [o3, t3] = step();
-    require(t3.active_lanes == 2, "slot 3: -58 dB stays active due to hysteresis");
+    require(t3.active_lanes == 2, "slot 3: -60 dB stays active at the threshold");
     outputs.push_back(std::move(o3));
     refreshes.push_back(t3.device_state_refreshes);
 
@@ -578,7 +572,7 @@ void test_dynamic_hysteresis_and_reactivation()
     outputs.push_back(std::move(o4));
     refreshes.push_back(t4.device_state_refreshes);
 
-    // Slot 5: profile_swap to strong 0 dB tap (still path_loss 65 -> -65 dB) then +15 dB tap -> -50 dB active.
+    // Slot 5: a +15 dB tap raises the gain to -50 dB.
     {
       ocg::ProfileShadow profile;
       profile.n_taps = 1;
@@ -592,14 +586,14 @@ void test_dynamic_hysteresis_and_reactivation()
 
     if (backend == ocg::Backend::Cuda) {
       // The device holds a lane's taps. They are rebuilt when the link
-      // returns from pruning (slots 2 and 5), and not for a change of path
+      // returns from pruning (slots 1 and 5), and not for a change of path
       // loss, nor for any update of a link that stays pruned.
       std::cout << "device tap-state refreshes per slot:";
       for (const std::size_t n : refreshes) {
         std::cout << ' ' << n;
       }
       std::cout << "\n";
-      require(refreshes == std::vector<std::size_t>({0, 0, 1, 0, 0, 1}),
+      require(refreshes == std::vector<std::size_t>({0, 1, 0, 0, 0, 1}),
               "device tap state is rebuilt only for a tap change on an active link or a return");
     }
     return outputs;
@@ -611,7 +605,7 @@ void test_dynamic_hysteresis_and_reactivation()
     require(cpu_seq.size() == gpu_seq.size(), "same sequence length");
     for (std::size_t i = 0; i != cpu_seq.size(); ++i) {
       require(max_abs_diff(cpu_seq[i], gpu_seq[i]) < 1e-3F,
-              "dynamic hysteresis/reactivation CPU/CUDA parity");
+              "dynamic pruning and reactivation CPU/CUDA parity");
     }
   }
 }
@@ -706,9 +700,8 @@ void test_residual_awgn_folding()
   }
 }
 
-// A window reads the samples of its needed lanes only. A pruned lane whose
-// power does not go into the noise carries no samples, and the output is the
-// same as when it carries them. With noise folding on, every lane is needed.
+// A pruned edge with no delay or folding needs no samples. A delayed edge
+// still needs its TX samples for later reactivation.
 void test_window_reads_needed_lanes_only()
 {
   constexpr std::size_t kCount = 512;
@@ -718,13 +711,18 @@ void test_window_reads_needed_lanes_only()
   enum class Samples { All, NeededOnly, NoneForLane0 };
 
   auto run = [&](ocg::Backend backend, bool fold, Samples samples, std::size_t& needed_out) {
-    auto cfg = make_multicell_1x1(backend, kCount, -60.0, 0.0, fold, fold ? 1.0e-6 : -1.0);
+    auto cfg = make_multicell_1x1(backend, kCount, -60.0, fold, fold ? 1.0e-6 : -1.0);
+    auto memoryless = cfg.models.at("far_if");
+    memoryless.id = "memoryless";
+    memoryless.chain.erase(memoryless.chain.begin());
+    cfg.models.emplace(memoryless.id, memoryless);
+    cfg.links[3].model = "memoryless";
     auto proc = ocgtest::create_processor(cfg);
     std::vector<ocg::SuperpositionInput> inputs = {
         {.link_key = "gnb0>ue0:serving",   .model = &cfg.models.at("serving"),   .samples = signals[0]},
         {.link_key = "gnb1>ue0:strong_if", .model = &cfg.models.at("strong_if"), .samples = signals[1]},
         {.link_key = "gnb2>ue0:far_if",    .model = &cfg.models.at("far_if"),    .samples = signals[2]},
-        {.link_key = "gnb3>ue0:far_if",    .model = &cfg.models.at("far_if"),    .samples = signals[3]},
+        {.link_key = "gnb3>ue0:memoryless", .model = &cfg.models.at("memoryless"), .samples = signals[3]},
     };
     const ocg::ModelConfig* rx_model = fold ? &cfg.models.at("rx_noise") : nullptr;
     std::vector<ocg::IqSample> out(kCount);
@@ -734,8 +732,8 @@ void test_window_reads_needed_lanes_only()
     ocg::ChannelWindow& window = state.begin_window("ue0", inputs, 1, kCount);
     needed_out = 0;
     for (std::size_t k = 0; k != inputs.size(); ++k) {
-      require(window.lanes[k].needed == (window.lanes[k].active || fold),
-              "a lane is needed when it is active or its power goes into the noise");
+      require(window.lanes[k].needed == (k != 3 || fold),
+              "explicit windows retain delayed inputs even with folding off");
       if (window.lanes[k].needed) {
         ++needed_out;
       } else if (samples == Samples::NeededOnly) {
@@ -756,7 +754,7 @@ void test_window_reads_needed_lanes_only()
   auto check_backend = [&](ocg::Backend backend, const char* name) {
     std::size_t needed = 0;
     const auto full = run(backend, false, Samples::All, needed);
-    require(needed == 2, "without noise folding only the 2 active lanes are needed");
+    require(needed == 3, "two active edges and one delayed edge need samples");
     const auto sparse = run(backend, false, Samples::NeededOnly, needed);
     require(max_abs_diff(full, sparse) == 0.0F,
             "a pruned lane without samples must give the same output as one with samples");
@@ -893,7 +891,8 @@ void test_cfo_keeps_running_while_pruned()
   const auto s0 = make_signal(kCount, 0.10F, 0.0F);
   const auto s1 = make_signal(kCount, 0.27F, 0.4F);
 
-  auto make_cfg = [&](ocg::Backend backend, bool prune) {
+  enum class Layout { LeadingDelay, GainBeforeDelay, HostStaging };
+  auto make_cfg = [&](ocg::Backend backend, bool prune, Layout layout) {
     ocg::TopologyConfig cfg;
     cfg.runtime.backend = backend;
     cfg.runtime.batch_samples_auto = false;
@@ -916,6 +915,13 @@ void test_cfo_keeps_running_while_pruned()
     cfg.models.emplace("serving", make_tdl_pathloss_model("serving", 6.0, 2.0));
     // 5 kHz: the phase advances by about one radian over three windows.
     ocg::ModelConfig drifting = make_tdl_pathloss_model("drifting", 12.0, 4.0);
+    if (layout == Layout::GainBeforeDelay) {
+      drifting.chain.insert(drifting.chain.begin(),
+                            {.type = ocg::ModelStepType::Gain, .params = {{"gain_db", 6.0}}});
+    } else if (layout == Layout::HostStaging) {
+      auto& serving = cfg.models.at("serving").chain;
+      serving.erase(serving.begin());
+    }
     ocg::ModelStep cfo;
     cfo.type = ocg::ModelStepType::Cfo;
     cfo.params["cfo_hz"] = 5000.0;
@@ -931,8 +937,8 @@ void test_cfo_keeps_running_while_pruned()
     std::size_t active_while_away = 0;
     std::size_t active_back = 0;
   };
-  auto run = [&](ocg::Backend backend, bool prune) {
-    auto cfg = make_cfg(backend, prune);
+  auto run = [&](ocg::Backend backend, bool prune, Layout layout) {
+    auto cfg = make_cfg(backend, prune, layout);
     auto proc = ocgtest::create_processor(cfg);
     ocg::BrokerLinkControl* ctl = proc->channel_state().control_links().at("gnb1>ue0:drifting");
     std::vector<ocg::SuperpositionInput> inputs = {
@@ -960,15 +966,14 @@ void test_cfo_keeps_running_while_pruned()
     return result;
   };
 
-  auto check_backend = [&](ocg::Backend backend, const char* name) {
-    const Run reference = run(backend, /*prune=*/false);
-    const Run pruned = run(backend, /*prune=*/true);
+  auto check_backend = [&](ocg::Backend backend, const char* name, Layout layout) {
+    const Run reference = run(backend, /*prune=*/false, layout);
+    const Run pruned = run(backend, /*prune=*/true, layout);
     require(pruned.active_while_away == 1 && pruned.active_back == 2,
             "the drifting link is pruned in window 3 and back in window 4");
-    // The returning lane starts from an empty delay line, so its first
-    // samples are left out: the tap delay plus the fractional filter.
+    // Include the first delayed samples in the phase comparison.
     float diff = 0.0F;
-    for (std::size_t i = 16; i != kCount; ++i) {
+    for (std::size_t i = 0; i != kCount; ++i) {
       diff = std::max(diff, std::fabs(reference.back[i].i - pruned.back[i].i));
       diff = std::max(diff, std::fabs(reference.back[i].q - pruned.back[i].q));
     }
@@ -976,9 +981,11 @@ void test_cfo_keeps_running_while_pruned()
               << "max difference to the run without pruning = " << diff << "\n";
     require(diff < 1e-4F, "a link must return from pruning at the phase of its frequency offset");
   };
-  check_backend(ocg::Backend::Cpu, "CPU");
+  check_backend(ocg::Backend::Cpu, "CPU", Layout::LeadingDelay);
+  check_backend(ocg::Backend::Cpu, "CPU gain before delay", Layout::GainBeforeDelay);
   if (has_cuda_gpu()) {
-    check_backend(ocg::Backend::Cuda, "CUDA");
+    check_backend(ocg::Backend::Cuda, "CUDA", Layout::LeadingDelay);
+    check_backend(ocg::Backend::Cuda, "CUDA host staging", Layout::HostStaging);
   }
 }
 
@@ -1048,7 +1055,7 @@ int main()
   test_config_parsing_and_validation();
   test_static_1x1_pruning_and_negative_control();
   test_mimo_2x2_pruning_parity();
-  test_dynamic_hysteresis_and_reactivation();
+  test_dynamic_pruning_and_reactivation();
   test_residual_awgn_folding();
   test_window_reads_needed_lanes_only();
   test_update_keeps_fixed_matrix_tap_weights();

@@ -9,7 +9,7 @@
 Four mechanisms govern sample alignment and timing:
 
 1.  **Sequence-aligned superposition** — every incoming edge of a node is read at one time, the node clock, on every serve ([Window time](../development/designs/window-time.md)), so the kernel's `staged[k·count + idx]` for different `k` always represents the same instant in source time.
-2.  **Per-edge propagation delay** — a chain-leading `tdl` step shifts an edge back in time (and optionally splits it across multipath taps), with continuity preserved across slot boundaries via a per-edge `delay_line` ring (in `DeviceLinkState` global memory on the device path, in `LinkModelState` on the host fallback).
+2.  **Per-edge propagation delay** — each tap reads the signal at its own delay. The GPU reads earlier samples from the same TX port ring as the current window. Host convolution retains its own delay line.
 3.  **Wall-clock throttle** — the producer retains the original nominal schedule and permits at most one batch of immediate catch-up credit. A separate limiter bounds sustained recovery to the configured rate above nominal, at most 1%. Delays remain eligible for recovery; they are not erased by moving the nominal deadline. Buffer availability and processing headroom still determine achieved progress ([bounded catch-up](timing.md#mimo-pacing)).
 4.  **One epoch per radio** — on a multi-port radio, all ports advance on the same window, decided once by the channel state manager and cut on the same boundaries all the way to the wire ([One sample epoch per radio](timing.md#mimo-epoch)). Per-port state that can drift independently is not an acceptable implementation of a matrix channel.
 

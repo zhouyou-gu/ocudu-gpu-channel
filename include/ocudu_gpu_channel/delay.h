@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <numbers>
 #include <random>
+#include <span>
 #include <vector>
 
 namespace ocg {
@@ -65,35 +66,46 @@ inline void compute_windowed_sinc_taps(double frac,
   }
 }
 
-// One-shot setup for a `tdl` chain step's per-link runtime state, shared by the
-// CPU and CUDA backends so the polyphase coefficient set and the cross-slot
-// `delay_line` ring are computed identically on either path.
-//
-// `taps` is a const ref to the step's tap list in the owning `ModelConfig`
-// (which persists for the run) -- the helper does not cache or copy the tap
-// data. `polyphase` is sized to one 8-tap Hamming-windowed sinc coefficient set
-// per tap; `delay_line` is sized to `ceil(max tau_k) + kTdlFracFilterTaps`
-// samples so the filter for the largest-tau tap always reads from valid data
-// in the previous-slot tail. Both are mutated in place; both must outlive the
-// link's processing calls.
+// A host convolution keeps the input suffix. GPU filtering uses the same
+// interpolation coefficients but reads older samples from the TX port.
+inline std::size_t tdl_history_samples(const std::vector<TapSpec>& taps)
+{
+  double max_tau = 0.0;
+  for (const auto& tap : taps) max_tau = std::max(max_tau, tap.delay_samples);
+  return static_cast<std::size_t>(std::ceil(max_tau)) + kTdlFracFilterTaps;
+}
+
+inline std::size_t prepare_tdl_coefficients(
+    const std::vector<TapSpec>& taps,
+    std::vector<std::array<float, kTdlFracFilterTaps>>& polyphase)
+{
+  polyphase.resize(taps.size());
+  for (std::size_t k = 0; k != taps.size(); ++k) {
+    const double tau = taps[k].delay_samples;
+    compute_windowed_sinc_taps(tau - std::floor(tau), polyphase[k]);
+  }
+  return tdl_history_samples(taps);
+}
+
 inline void prepare_tdl_state(const std::vector<TapSpec>& taps,
                               std::vector<std::array<float, kTdlFracFilterTaps>>& polyphase,
                               std::vector<IqSample>& delay_line)
 {
-  polyphase.assign(taps.size(), std::array<float, kTdlFracFilterTaps>{});
-  double max_tau = 0.0;
-  for (std::size_t k = 0; k != taps.size(); ++k) {
-    const double tau = taps[k].delay_samples;
-    max_tau = std::max(max_tau, tau);
-    const double frac = tau - std::floor(tau);
-    compute_windowed_sinc_taps(frac, polyphase[k]);
-  }
-  const std::size_t ring_size =
-      static_cast<std::size_t>(std::ceil(max_tau)) +
-      static_cast<std::size_t>(kTdlFracFilterTaps);
+  const auto ring_size = prepare_tdl_coefficients(taps, polyphase);
   if (delay_line.size() < ring_size) {
     delay_line.assign(ring_size, IqSample{0.0F, 0.0F});
   }
+}
+
+// The delay line holds the raw input suffix in time order. Short windows
+// retain the older samples still needed by the next window.
+inline void append_delay_samples(std::span<IqSample> history, std::span<const IqSample> input)
+{
+  const auto count = std::min(history.size(), input.size());
+  if (count == 0) return;
+  const auto retained = history.subspan(count);
+  std::move(retained.begin(), retained.end(), history.begin());
+  std::copy(input.last(count).begin(), input.end(), history.last(count).begin());
 }
 
 // Multi-tap windowed-sinc convolution shared by both backends. For each output
@@ -165,19 +177,7 @@ inline void apply_tdl_step(const IqSample* in,
   };
   if (executor) executor->for_each_range(count, calculate);
   else calculate(0, count);
-  // Roll the ring forward: the new tail is the last `delay_line.size()` samples
-  // of the current slot's input. If the slot is shorter than the ring, shift
-  // the existing tail left and append all of the current slot at the end.
-  const std::size_t dl_size = delay_line.size();
-  if (count >= dl_size) {
-    std::copy(in + (count - dl_size), in + count, delay_line.begin());
-  } else {
-    const std::size_t keep_old = dl_size - count;
-    std::move(delay_line.begin() + static_cast<std::ptrdiff_t>(count),
-              delay_line.end(), delay_line.begin());
-    std::copy(in, in + count,
-              delay_line.begin() + static_cast<std::ptrdiff_t>(keep_old));
-  }
+  append_delay_samples(delay_line, {in, count});
 }
 
 // Number of sinusoids per tap in the Jakes / sum-of-sinusoids generator.
@@ -518,19 +518,7 @@ inline void apply_tdl_step_fading(const IqSample* in,
   if (executor) executor->for_each_range(count, calculate);
   else calculate(0, count);
 
-  // Roll the cross-slot ring forward (same as the static apply_tdl_step). The
-  // tap-modulated samples are written to `out`; the ring stores raw input so
-  // the next slot's polyphase reads have unmodulated history.
-  const std::size_t dl_size = delay_line.size();
-  if (count >= dl_size) {
-    std::copy(in + (count - dl_size), in + count, delay_line.begin());
-  } else {
-    const std::size_t keep_old = dl_size - count;
-    std::move(delay_line.begin() + static_cast<std::ptrdiff_t>(count),
-              delay_line.end(), delay_line.begin());
-    std::copy(in, in + count,
-              delay_line.begin() + static_cast<std::ptrdiff_t>(keep_old));
-  }
+  append_delay_samples(delay_line, {in, count});
 }
 
 } // namespace ocg

@@ -1,13 +1,4 @@
-// Device-side per-edge channel pipeline (Phase 2, shipped through D3).
-//
-// build_device_link_state() runs once per link in prepare(), populating a
-// per-(dst_node x edge) DeviceLinkState array. apply_channel_kernel +
-// update_delay_line_kernel are dispatched per serve from
-// CudaChannelProcessor::process_superposition() when every incoming edge
-// of a destination node has a leading tdl step. Mixed nodes fall back to
-// host-side stage_link.
-//
-// Plan and rationale: docs/history/designs/device-channel-pipeline.md.
+// The GPU channel kernel reads current and delayed IQ from the same TX port.
 
 #include "ocudu_gpu_channel/device_channel.h"
 #include <algorithm>
@@ -192,17 +183,35 @@ __global__ void mix_fading_grid_kernel(
   }
 }
 
-// Both filtering and delay history read the same window. Only the edge list
-// is compacted for bound rings. Their source indices never change.
-__device__ inline const IqSample* source_samples(const DeviceSourceTable& sources,
-                                                int source, const int* active_sources, int edge, int count)
+// Current samples are contiguous through the repeated prefix. Earlier
+// samples wrap at most once because the ring reserves the full history.
+struct InputWindow {
+  const IqSample* current;
+  const IqSample* history;
+  std::size_t position;
+  std::size_t capacity;
+
+  __device__ inline IqSample previous(std::size_t lag) const
+  {
+    return history[(lag <= position ? position : position + capacity) - lag];
+  }
+};
+
+__device__ inline InputWindow source_window(const DeviceSourceTable& sources,
+                                             int source, const int* active_sources, int edge, int count)
 {
   if (sources.rings != nullptr) {
     const DeviceTxRing ring = sources.rings[source];
-    return ring.data + (sources.start % ring.capacity);
+    const auto position = sources.start % ring.capacity;
+    return {ring.data + position, ring.data, position, ring.capacity};
   }
-  const int src_index = active_sources != nullptr ? active_sources[edge] : source;
-  return sources.direct != 0 ? sources.ptr[src_index] : sources.base + static_cast<std::size_t>(src_index) * count;
+  // Explicit windows may be compacted. Their history keeps the original
+  // port index so that pruning never changes which samples a tap reads.
+  const int slot = active_sources != nullptr ? active_sources[edge] : source;
+  const auto* current = sources.direct != 0 ? sources.ptr[slot] :
+                        sources.base + static_cast<std::size_t>(slot) * count;
+  const auto* history = sources.explicit_history + static_cast<std::size_t>(source) * kTxHistorySamples;
+  return {current, history, kTxHistorySamples, kTxHistorySamples};
 }
 
 __global__ void apply_channel_kernel(
@@ -231,8 +240,8 @@ __global__ void apply_channel_kernel(
   }
   const int k = active_edges != nullptr ? active_edges[a] : a;
   const DeviceLinkState* s = &states[k];
-  const IqSample* __restrict__ source_iq =
-      source_samples(sources, s->src_index, active_src_index, a, count);
+  const auto input = source_window(sources, s->src_index, active_src_index, a, count);
+  const auto* source_iq = input.current;
 
   // Non-tdl link: pass-through (the kernel still runs on these for uniformity;
   // the cost is one global-memory read + write per sample, negligible).
@@ -245,7 +254,8 @@ __global__ void apply_channel_kernel(
   }
 
   const int n_taps = s->n_taps;
-  const int dl_size = s->delay_line_size;
+  const auto start = sources.next_slot_start[a] - count;
+  const auto valid = start - s->history_start;
   const bool fading_on = (s->fading_enabled != 0);
 
   // -------- Cooperatively materialise the per-tap Jakes coarse grid and
@@ -281,7 +291,7 @@ __global__ void apply_channel_kernel(
     // slot_start_t stays in double for the angle0 product; the float version
     // is only used for step_angle (small, no drift across grid points).
     const double slot_start_t_d =
-        (double)s->slot_start_samples / (double)sample_rate_hz;
+        (double)start / (double)sample_rate_hz;
     constexpr double kTwoPiD = 6.28318530717958647692;
 
     // The LOS specular stays here: it is a per-sample phase accumulation, not
@@ -368,15 +378,10 @@ __global__ void apply_channel_kernel(
         const IqSample sam = source_iq[read_idx];
         si = sam.i;
         sq = sam.q;
-      } else {
-        // Negative index: read from the per-link delay_line ring tail.
-        const int ring_idx = dl_size + read_idx;
-        if (ring_idx >= 0 && ring_idx < dl_size) {
-          const IqSample sam = s->delay_line[ring_idx];
-          si = sam.i;
-          sq = sam.q;
-        }
-        // ring_idx < 0 (pre-history): zero (matches host kernel)
+      } else if (static_cast<unsigned long long>(-read_idx) <= valid) {
+        const IqSample sam = input.previous(-read_idx);
+        si = sam.i;
+        sq = sam.q;
       }
       const float h = s->tap_polyphase[kt][i];
       x_i += h * si;
@@ -401,65 +406,12 @@ __global__ void apply_channel_kernel(
   out_buffer[static_cast<std::size_t>(a) * count + idx] = out;
 }
 
-// Roll the per-link delay_line ring forward and take the next slot's time
-// origin from the host. Mirrors the post-loop ring update at the bottom of
-// apply_tdl_step() in delay.h. One block per link; one thread per block (work
-// per link is at most kDeviceMaxDelayLine memory ops, trivially serial).
-__global__ void update_delay_line_kernel(
-    DeviceLinkState* __restrict__ states,
-    const __grid_constant__ DeviceSourceTable sources,
-    const unsigned long long* __restrict__ next_slot_start,
-    int n_links,
-    int count,
-    const int* __restrict__ active_edges,
-    const int* __restrict__ active_src_index)
-{
-  const int a = blockIdx.x;
-  if (a >= n_links) {
-    return;
-  }
-  const int k = active_edges != nullptr ? active_edges[a] : a;
-  DeviceLinkState* s = &states[k];
-  // Written before any early return, so the device copy tracks the physical
-  // link's clock for every edge, including ones that own no delay line.
-  s->slot_start_samples = next_slot_start[a];
-  if (s->has_tdl == 0) {
-    return;
-  }
-  const int dl_size = s->delay_line_size;
-  if (dl_size <= 0) {
-    return;
-  }
-  // D4: read this edge's source slot. Multiple edges sharing a source all
-  // roll their own delay_line from the same source_iq slot — that's correct;
-  // each link's delay_line is per-link state, but the input bytes are shared.
-  const IqSample* __restrict__ source_iq =
-      source_samples(sources, s->src_index, active_src_index, a, count);
-
-  if (count >= dl_size) {
-    // Last dl_size samples of input become the new ring.
-    for (int i = 0; i < dl_size; ++i) {
-      s->delay_line[i] = source_iq[(count - dl_size) + i];
-    }
-  } else {
-    // Shift ring left by `count`, append all of input at the end.
-    const int keep_old = dl_size - count;
-    for (int i = 0; i < keep_old; ++i) {
-      s->delay_line[i] = s->delay_line[i + count];
-    }
-    for (int i = 0; i < count; ++i) {
-      s->delay_line[keep_old + i] = source_iq[i];
-    }
-  }
-}
-
 } // namespace
 
 bool build_device_link_state(
     const ModelStep& step,
     const std::vector<std::array<float, kTdlFracFilterTaps>>& host_polyphase,
     const TdlFadingState& host_fading,
-    int delay_line_size,
     int src_index,
     DeviceLinkState& out)
 {
@@ -482,18 +434,13 @@ bool build_device_link_state(
   if (n_taps < 1 || n_taps > kDeviceMaxTaps) {
     return false;
   }
-  if (delay_line_size <= 0 || delay_line_size > kDeviceMaxDelayLine) {
-    return false;
-  }
   for (const auto& tap : step.taps) {
     if (!std::isfinite(tap.delay_samples) || tap.delay_samples < 0 ||
-        tap.delay_samples > kMaxProfileDelaySamples ||
-        std::ceil(tap.delay_samples) + kTdlFracFilterTaps > delay_line_size) return false;
+        tap.delay_samples > kMaxProfileDelaySamples) return false;
   }
 
   out.has_tdl = 1;
   out.n_taps = n_taps;
-  out.delay_line_size = delay_line_size;
 
   for (int k = 0; k < n_taps; ++k) {
     const TapSpec& tap = step.taps[k];
@@ -547,7 +494,6 @@ bool build_device_link_state(
     }
   }
 
-  out.slot_start_samples = 0ULL;
   return true;
 }
 
@@ -608,10 +554,8 @@ void refresh_all_taps_from_live(DeviceLinkState& s, int n_taps, const TapSpec* t
     }
   }
   s.n_taps = n_taps;
-  double max_delay = 0.0;
   for (int k = 0; k < n_taps; ++k) {
     const TapSpec& t = taps[k];
-    max_delay = std::max(max_delay, t.delay_samples);
     const double tau_int = std::floor(t.delay_samples);
     s.tap_delay_int[k] = static_cast<int>(tau_int);
     s.tap_frac[k]      = static_cast<float>(t.delay_samples - tau_int);
@@ -632,7 +576,6 @@ void refresh_all_taps_from_live(DeviceLinkState& s, int n_taps, const TapSpec* t
       s.tap_rayleigh_factor[k] = 1.0F;
     }
   }
-  s.delay_line_size = static_cast<int>(std::ceil(max_delay)) + kTdlFracFilterTaps;
   // Zero the unused tail so the kernel's read-from-the-end safety on a
   // shorter profile doesn't read whatever was left from the previous
   // (longer) profile.
@@ -701,24 +644,6 @@ void launch_apply_channel_kernel_static(
   apply_channel_kernel<<<grid, block, 0, s>>>(
       states, sources, reinterpret_cast<const float2*>(fading_grid), out_buffer, n_links, count,
       sample_rate_hz, active_edges, active_src_index);
-}
-
-void launch_update_delay_line_kernel(
-    DeviceLinkState* states,
-    const DeviceSourceTable& sources,
-    const unsigned long long* next_slot_start,
-    int n_links,
-    int count,
-    void* stream,
-    const int* active_edges,
-    const int* active_src_index)
-{
-  if (n_links <= 0) {
-    return;
-  }
-  cudaStream_t s = static_cast<cudaStream_t>(stream);
-  update_delay_line_kernel<<<n_links, 1, 0, s>>>(states, sources, next_slot_start,
-                                                 n_links, count, active_edges, active_src_index);
 }
 
 } // namespace ocg

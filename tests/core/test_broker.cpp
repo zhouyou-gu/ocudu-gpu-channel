@@ -17,10 +17,12 @@
 #include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/iq.h"
+#include "ocudu_gpu_channel/delay.h"
 #include "ocudu_gpu_channel/pacing.h"
 #include "ocudu_gpu_channel/runtime_control.h"
 #include "ocudu_gpu_channel/timing_metrics.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1341,21 +1343,26 @@ void scenario_gpu_indexed_windows()
   config.runtime.backend = ocg::Backend::Cuda;
   config.runtime.cuda_host_memory = ocg::CudaHostMemory::Copy;
   config.runtime.batch_samples = 17;
+  config.runtime.prune_threshold_db = -30.0;
   std::swap(config.links[1], config.links[7]); // ueB precedes ueA into gnbA
+  config.models.at("far").chain.front().taps.front().delay_samples = 5.0;
   auto& clean = config.models.at("clean").chain;
-  clean.front().taps.front().delay_samples = 3.0;
+  clean.front().taps.front().delay_samples = 3.25;
   clean.push_back({.type = ocg::ModelStepType::Awgn, .params = {{"snr_db", 20.0}}});
   const auto capture = [&](bool indexed) {
-    constexpr std::size_t capacity[] = {23, 31};
+    ocg::ChannelStateManager state;
+    state.configure_updates({.logger = [](std::string_view) {}});
+    auto proc = ocg::create_channel_processor(config, state);
+    const bool pruning = config.runtime.prune_threshold_db.has_value();
+    const auto history = proc->tx_history_samples();
+    require(history >= 37, "reserve TX history even with pruning disabled");
+    const std::size_t capacity[] = {history + 23, history + 31};
     const auto sample = [&](std::size_t k, std::uint64_t t) {
       const float value = static_cast<float>(1 + k * 100 + t % capacity[k]);
       return ocg::IqSample{value, -0.5F * value};
     };
     ocg::IqBuffer storage[2];
     ocg::TxRingBinding rings[2];
-    ocg::ChannelStateManager state;
-    state.configure_updates({.logger = [](std::string_view) {}});
-    auto proc = ocg::create_channel_processor(config, state);
     require(proc->indexes_tx_rings("gnbA"), "expected GPU indexing for gnbA");
     std::vector<ocg::SuperpositionInput> inputs = {
         {.link_key = "ueB>gnbA:far", .model = &config.models.at("far")},
@@ -1380,19 +1387,38 @@ void scenario_gpu_indexed_windows()
         refused = true;
       }
       require(refused, "TX storage without a wrap extension was accepted");
+      short_rings[0] = {rings[0].storage, history};
+      refused = false;
+      try {
+        proc->bind_tx_rings("gnbA", short_rings);
+      } catch (const std::runtime_error&) {
+        refused = true;
+      }
+      require(refused, "TX storage with no room beyond the history was accepted");
       proc->bind_tx_rings("gnbA", rings);
     }
     ocg::IqBuffer output;
     std::size_t step = 0;
-    for (const std::size_t count : {13, 17, 4, 16, 11, 17, 3}) {
-      if (step == 3) {
+    for (const std::size_t count : {13, 17, 4, 16, 11, 17, 3, 17}) {
+      if (pruning && (step == 3 || step == 6)) {
         const auto reply = state.handle_update(R"({"link_id":"ueB>gnbA:far","param":"path_loss_db","value":0})");
         require(reply.find("\"ok\":true") != std::string::npos, "reactivation update rejected");
+      } else if (pruning && step == 4) {
+        const auto reply = state.handle_update(R"({"link_id":"ueB>gnbA:far","param":"path_loss_db","value":40})");
+        require(reply.find("\"ok\":true") != std::string::npos, "pruning update rejected");
+      } else if (pruning && step == 5) {
+        // Only 17 samples belong to the new profile at the second return.
+        const auto reply = state.handle_update(
+            R"({"type":"profile_swap","link_id":"ueB>gnbA:far","taps":[{"delay_samples":20,"gain_db":0,"phase_rad":0}]})");
+        require(reply.find("\"ok\":true") != std::string::npos, "profile update while pruned rejected");
       }
       auto& w = state.begin_window("gnbA", inputs, 1, count);
-      // Start beyond 32 bits without sending billions of samples.
-      if (step == 0) w.start = (std::uint64_t{1} << 32) + 24;
-      require(w.lanes[0].active == (step >= 3) && w.lanes[1].active, "unexpected active edges");
+      // Cross both ring boundaries in the third window. The five samples
+      // preceding the first reactivation then straddle the boundary.
+      const auto period = capacity[0] * capacity[1];
+      if (step == 0) w.start = ((std::uint64_t{1} << 32) / period + 2) * period - 32;
+      if (step == 3) require(w.start % capacity[0] == 2, "history did not cross the ring boundary");
+      require(w.lanes[0].active == (!pruning || step == 3 || step >= 6) && w.lanes[1].active, "unexpected active edges");
       if (!indexed) {
         for (std::size_t k = 0; k < inputs.size(); ++k) {
           for (std::size_t j = 0; j < count; ++j) storage[k][j] = sample(k, w.start + j);
@@ -1404,6 +1430,32 @@ void scenario_gpu_indexed_windows()
       std::span<ocg::IqSample> rows[] = {std::span<ocg::IqSample>(output).last(count)};
       state.fold(w, inputs);
       proc->process_window("gnbA", w, inputs, nullptr, 23040000, rows);
+      if (!pruning) {
+        // Evaluate the taps on the generated signal directly, independent
+        // of both storage paths. The ring contains nonzero data before
+        // stream start and beyond the window. Neither region is valid.
+        const auto delayed = [&](int port, int j, double delay) {
+          std::array<float, ocg::kTdlFracFilterTaps> coeff;
+          const int whole = static_cast<int>(std::floor(delay));
+          ocg::compute_windowed_sinc_taps(delay - whole, coeff);
+          ocg::IqSample sum{};
+          const int first = -static_cast<int>(output.size() - count);
+          for (int i = 0; i < ocg::kTdlFracFilterTaps; ++i) {
+            const int t = j - whole + ocg::kTdlFracFilterTaps / 2 - 1 - i;
+            if (t < first || t >= static_cast<int>(count)) continue;
+            const auto x = sample(port, w.start + t);
+            sum.i = std::fma(coeff[i], x.i, sum.i);
+            sum.q = std::fma(coeff[i], x.q, sum.q);
+          }
+          return sum;
+        };
+        for (std::size_t j = 0; j < count; ++j) {
+          const auto a = delayed(0, j, config.models.at("far").chain.front().taps.front().delay_samples);
+          const auto b = delayed(1, j, clean.front().taps.front().delay_samples);
+          require(rows[0][j].i == a.i + b.i && rows[0][j].q == a.q + b.q,
+                  "wrong delayed sample across short windows or TX ring wrap");
+        }
+      }
       state.complete_window(w);
       ++step;
     }
@@ -1415,6 +1467,20 @@ void scenario_gpu_indexed_windows()
   require(expected.size() == actual.size() &&
               std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(ocg::IqSample)) == 0,
           "GPU indexing changed the samples across wrap, pruning or reactivation");
+
+  // The longer delay spans several windows and wraps on the first
+  // nonzero read. Earlier samples remain available without pruning.
+  config.runtime.prune_threshold_db.reset();
+  auto& far = config.models.at("far").chain;
+  far.front().taps.front().delay_samples = 37.0;
+  far.back().params["path_loss_db"] = 0.0;
+  clean.pop_back(); // no noise in the independent reference
+  clean.front().taps.front().delay_samples = 5.25;
+  const auto bound = capture(true);
+  const auto explicit_input = capture(false);
+  require(bound.size() == explicit_input.size() &&
+              std::memcmp(bound.data(), explicit_input.data(), bound.size() * sizeof(ocg::IqSample)) == 0,
+          "GPU history differs between ring and explicit inputs without pruning");
 }
 #endif
 

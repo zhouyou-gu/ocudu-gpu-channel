@@ -74,7 +74,7 @@ Raising the priority of a receiving thread does not raise the priority of thread
 | host_step_meta · device_step_meta | `2N × int`: the first `N` entries are each edge's offset into `device_steps`; the next `N` are each edge's chain length |
 | device_rx_steps | optional second chain (the `rx_model`) — consumed by an in-place `apply_steps_kernel` pass after `superpose_kernel` |
 
-Per-edge state lives in `CudaLinkSlot` (just the `LinkModelState` — the chain steps, Philox seed, and `delay_line` ring). The bench-only per-edge scratch buffers (`host_input · device_input · device_steps · host_output · device_output`) and their lazy-allocation path were unified away with the old `process_into` API; the broker's superposition serve carries all required per-call buffers in `CudaSuperposeState`.
+An edge has its own channel parameters, phase and noise counters. For indexed input, the GPU reads current and earlier samples from the same TX port ring. All edges from that port share its history.
 
 ### Chain step ( GpuStep )
 

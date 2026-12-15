@@ -1,25 +1,6 @@
-// Microbench: measure M, the extra per-slot cost the CURRENT runtime-mutation
-// path adds when channel parameters change.
-//
-// Reproduces, in isolation, the block at src/cuda_backend.cu:726-768 that runs
-// per dirty edge on a control update:
-//
-//     cudaMemcpyAsync(h_state, d_state, sizeof(DeviceLinkState), D2H, stream)
-//     cudaStreamSynchronize(stream)          <-- the drain
-//     refresh_tap0_from_live(...)            <-- host recompute
-//     cudaMemcpyAsync(d_state, h_state, sizeof(DeviceLinkState), H2D, stream)
-//
-// Three sweeps:
-//   (A) single-edge M, idle stream            -- the original measurement
-//   (B) M vs edges-mutated-per-slot E=1..32    -- the RL-agent fan-out case;
-//       the per-edge block repeats E times, exactly as the broker loops over
-//       dirty edges within one serve
-//   (C) single-edge M with a BUSY stream       -- queue GPU work before the
-//       mutation block so the drain at line 729 serializes against in-flight
-//       work (the post-double-buffering condition, where the stream is not
-//       idle between serves)
-//
-// Build gated by OCUDU_GPU_CHANNEL_HAS_CUDA (see CMakeLists.txt). Not a ctest.
+// Measure host submission of per-edge tap updates on idle and busy streams.
+// The host owns the tap state. Each update only uploads the changed edge.
+// Wait outside the timed interval before reusing the pinned host state.
 
 #include "ocudu_gpu_channel/device_channel.h"
 
@@ -60,7 +41,7 @@ double mean(const std::vector<double>& v)
 }
 
 // Trivial busy-work kernel: keeps the SMs occupied for a tunable spin so the
-// stream is non-idle when the mutation block's drain hits it.
+// stream is non-idle when the host submits the update.
 __global__ void spin_kernel(volatile int* sink, int spins)
 {
   int acc = 0;
@@ -72,9 +53,6 @@ __global__ void spin_kernel(volatile int* sink, int spins)
 inline void mutate_one_edge(DeviceLinkState* d_state, DeviceLinkState* h_state,
                             cudaStream_t stream)
 {
-  ck(cudaMemcpyAsync(h_state, d_state, sizeof(DeviceLinkState),
-                     cudaMemcpyDeviceToHost, stream), "D2H");
-  ck(cudaStreamSynchronize(stream), "D2H drain");
   refresh_tap0_from_live(*h_state);
   ck(cudaMemcpyAsync(d_state, h_state, sizeof(DeviceLinkState),
                      cudaMemcpyHostToDevice, stream), "H2D");
@@ -99,7 +77,7 @@ int main(int argc, char** argv)
     ck(cudaMallocHost(&h_states[e], sizeof(DeviceLinkState)), "cudaMallocHost h");
     *h_states[e] = DeviceLinkState{};
     h_states[e]->n_taps = 1;
-    h_states[e]->delay_line_size = 8;
+    h_states[e]->has_tdl = 1;
     h_states[e]->live.tap0_gain_db = -3.0F;
     ck(cudaMemcpy(d_states[e], h_states[e], sizeof(DeviceLinkState),
                   cudaMemcpyHostToDevice), "seed H2D");
@@ -122,6 +100,7 @@ int main(int argc, char** argv)
       auto t0 = std::chrono::steady_clock::now();
       for (int e = 0; e < E; ++e) mutate_one_edge(d_states[e], h_states[e], stream);
       auto t1 = std::chrono::steady_clock::now();
+      ck(cudaStreamSynchronize(stream), "complete uploads");
       if (it >= warmup)
         samp.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
     }
@@ -130,10 +109,7 @@ int main(int argc, char** argv)
   }
 
   // ---- (C): single-edge M with a busy stream ----
-  // Queue a spin kernel on the same stream just before the mutation block, so
-  // the drain at line 729 must wait for it. Sweep the spin length to show how
-  // M tracks whatever is in flight (the post-double-buffering regime).
-  std::printf("\n(C) single-edge M with busy stream (drain waits on in-flight kernel):\n");
+  std::printf("\n(C) single-edge update submission with a busy stream:\n");
   std::printf("  %-12s %-10s %-10s %-10s\n", "spin", "p50_us", "p99_us", "mean_us");
   for (int spins : {0, 1000, 10000, 100000}) {
     std::vector<double> samp;

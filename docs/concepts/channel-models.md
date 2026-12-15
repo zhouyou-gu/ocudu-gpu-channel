@@ -12,7 +12,7 @@ Before the device kernel section that runs the math ([The channel — applied pe
 
 ### Static taps — what tdl does
 
-A single chain step on a single edge holds an array of `(delay, complex_gain)` taps. The kernel sums `y[idx] = Σ a`<sub>`k`</sub>` · x[idx − τ`<sub>`k`</sub>`]` in registers using one shared staged buffer plus a small `delay_line` ring for cross-slot history.
+A single chain step on a single edge holds an array of `(delay, complex_gain)` taps. The kernel sums `y[idx] = Σ a`<sub>`k`</sub>` · x[idx − τ`<sub>`k`</sub>`]` in registers using the transmitting port's ring for both current and earlier samples.
 
 **Fractional delays from day one.** Tap delays are `double` samples; sub-sample offsets resolve via the shared `compute_windowed_sinc_taps` helper in `delay.h` (8-tap Hamming-windowed sinc, DC-normalised) — the same coefficient generator both backends call out of `apply_tdl_step`. This avoids snapping CDL delays to the nearest integer sample (which would lose up to ~22 ns of delay-spread fidelity at 23.04 MS/s).
 

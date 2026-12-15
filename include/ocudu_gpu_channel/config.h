@@ -132,9 +132,6 @@ struct RuntimeConfig {
   // power gain falls below `prune_threshold_db`. Unset
   // (std::nullopt) keeps the default full-superposition path bit-identical.
   std::optional<double> prune_threshold_db;
-  // Non-negative hysteresis margin (dB) above `prune_threshold_db` required
-  // before a pruned edge returns to calculation.
-  double prune_hysteresis_db = 0.0;
   // When true, fold the estimated received power of pruned lanes into each
   // RX row's explicit-noise_power receiver model AWGN variance.
   bool prune_fold_to_awgn = false;

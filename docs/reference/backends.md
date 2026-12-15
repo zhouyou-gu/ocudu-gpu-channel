@@ -79,9 +79,11 @@ The CPU/CUDA parity tests compare covered channel configurations at a tolerance 
 
 `runtime.cpu_threads` defaults to `1` for the serial CPU reference. Set it to `24` to share 24 persistent sample workers across all receiving nodes. Workers evaluate disjoint sample ranges within each TDL edge; fading-grid preparation, edge accumulation, CFO and noise remain on the calling thread. Calls join their workers before updating delay history or returning. This option preserves serial IQ output and does not change CUDA execution. It is separate from `OCG_BENCH_THREADS`, which selects concurrent receiving-node calls in the benchmark. Worker scheduling uses the OS; 24 workers does not imply continuous use of all 24 cores or a 24× speedup.
 
-`runtime.prune_threshold_db` is unset by default, so every incoming edge contributes to its RX port. With a threshold set, the manager compares each edge's own power gain in dB against it. The gain includes tap energies, fixed `gain` steps including `tx_scale_db`, and `path_loss_db`. The manager computes linear gains at registration and during update preparation. It tests each edge in the first window and as each update takes effect. A gain below the threshold prunes the edge. A pruned edge returns at or above the threshold plus `runtime.prune_hysteresis_db`. The test applies to every configured edge, including serving edges.
+`runtime.prune_threshold_db` is unset by default, so every incoming edge contributes to its RX port. With a threshold set, the manager compares each edge's own power gain in dB against it. The gain includes tap energies, fixed `gain` steps including `tx_scale_db`, and `path_loss_db`. The manager computes linear gains at registration and during update preparation. It tests each edge in the first window and as each update takes effect. A gain below the threshold prunes the edge. A gain at or above the same threshold keeps the edge active or reactivates it. The test applies to every configured edge, including serving edges.
 
-A node waits for every incoming edge. Edges of the same physical link share the update boundary and clock. Their pruning states are independent. A pruned edge contributes no waveform, and its frequency offset phase keeps advancing. Reactivation clears only that edge's delay history and restores its current taps and clock on the GPU. With spatial correlation, each active edge still uses the independent fading processes of the full group.
+A node waits for every incoming edge. Edges of the same physical link share the update boundary and clock. Their pruning states are independent. A pruned edge contributes no waveform, and its frequency offset phase keeps advancing. With spatial correlation, each active edge still uses the independent fading processes of the full group.
+
+The first window after reactivation uses samples sent during pruning. With [indexed input](../development/designs/gpu-window.md), the GPU reads the TX ring directly for every window. Explicit windows retain one suffix per source port of the receiving node. A structural change advances the affected edge's first valid sample even during pruning.
 
 With `runtime.prune_fold_to_awgn`, the manager estimates each pruned edge's input power from up to 64 evenly spaced samples, multiplies it by the edge gain and adds the result to its RX port's explicit `noise_power`. This approximation assumes uncorrelated interference. Input transfers to GPU rings continue for every TX port.
 
@@ -127,21 +129,17 @@ The [GPU ring report](../reports/performance/2026-12-11-gpu-ring/README.md) comp
 
 The per-slot pipeline that [Pipeline op order — what each stream actually launches](device-pipeline.md#pipeline) describes moves data between two halves of a memory map: a **pinned host side** (allocated with `cudaHostAlloc` so cudaMemcpyAsync is truly asynchronous over PCIe DMA) and a matching **device side** (`cudaMalloc` in GPU global memory). Each state owns its own `cudaStream_t` (non-blocking) plus a quartet of `cudaEvent_t`s that bracket H2D / kernel / D2H for the `event=gpu_timings` log line.
 
-Two state structs hold the broker's signal memory: `CudaSuperposeState` (one per destination node — the broker's only hot-path state) and `CudaLinkSlot` (one per emulator edge, holding the per-edge chain phase / AWGN counter / delay_line ring). The `process_superposition` call walks every incoming edge's `CudaLinkSlot` to pack the staged buffer, then does one fused H2D + kernel + D2H against the per-destination superpose state.
+The broker retains one input history per TX port. Each receiving node owns its output and staging buffers. Each GPU edge stores channel parameters and a first valid sample index.
 
 (ard)=
- ![Diagram D — signal memory map for the broker's superposition hot path. Pinned host buffers pair with device global buffers; the small heap-resident chain metadata gets its H2D piggy-backed on the staged buffer's transfer. CudaLinkSlot holds only the per-edge chain-running state (phase / AWGN counter / delay_line) — no scratch.](../assets/diagrams/reference-16.svg)
-
-<a href="../assets/diagrams/reference-16.svg">Open this diagram at full size</a>
-
-Diagram D — signal memory map for the broker's superposition hot path. Pinned host buffers pair with device global buffers; the small heap-resident chain metadata gets its H2D piggy-backed on the staged buffer's transfer. `CudaLinkSlot` holds only the per-edge chain-running state (phase / AWGN counter / delay_line) — no scratch.
+The [original staging diagram](../assets/diagrams/reference-16.svg) shows the earlier per-edge history allocation. The [GPU window design](../development/designs/gpu-window.md) describes the current storage.
 
 **Analytical footprint per RX node**. For `N` incoming edges, a chain of `S` steps, and a batch of `count` IQ samples (8 bytes each):
 
 - **Staged buffer** — `8 · N · count` bytes, allocated *twice*: pinned on host, mirrored on device. At `N = 8`, `count = 23 040`: ~1.4 MiB per side.
 - **Output buffer** — `8 · count` bytes per side. ~180 KiB.
 - **Steps buffer** — `sizeof(GpuStep) · N · max_steps` bytes per side. At `sizeof(GpuStep) = 24`, `max_steps = 5`: ~960 B per N=8 node — tiny.
-- **delay_line ring** — per edge, `8 · (d + 2)` bytes host-only, where `d` is the chain-leading delay in samples. Negligible unless `d` is huge.
+- **Shared TX history** occupies the maximum supported delay plus the interpolation length per TX port. Count each ring once across receiving nodes. Host convolution keeps its own delay lines.
 
 Total device footprint for an 8-incoming-edge node at 23.04 MS/s fits comfortably in any GPU's L2 (50 MB on H100, 128 MB on B200), and even the full 16-edge stress topology stays in L2. Bandwidth, not capacity, is the working constraint — quantified in [The PCIe bottleneck — host↔device link is the wall](../reports/performance/measured-boundaries.md#perf-pcie).
 
