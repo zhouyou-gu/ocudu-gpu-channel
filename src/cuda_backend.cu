@@ -343,17 +343,13 @@ struct CudaSuperposeState {
   // leading tdl). Mixed nodes fall back to host stage_link.
   DeviceLinkState* device_link_states = nullptr;
   std::vector<DeviceLinkState> host_link_states;
-  // D4: the raw (pre-channel) samples reach apply_channel_kernel once per
-  // UNIQUE SOURCE (num_sources), not once per incoming edge: edges sharing a
-  // source read the same samples via DeviceLinkState::src_index.
-  //   copied host memory: each source window is read from the GPU ring of the
-  //     storage it lies in (DeviceSourceTable direct layout); the call copies
-  //     no input samples.
-  //   mapped host memory: each source window is read in place (zc_direct_in),
-  //     or packed into host_source_iq, which the GPU sees as device_source_iq.
-  // M2.3: per-edge "where the next slot starts", staged host-side from each
-  // edge's physical-link clock and shipped with the slot so
-  // update_delay_line_kernel can assign it. Sized by edge count.
+  // Bound once in the broker, indexed by the original source index. The
+  // host addresses are used only for SNR-based power measurements.
+  DeviceTxRing* device_tx_rings = nullptr;
+  std::vector<TxRingBinding> host_tx_rings;
+  std::size_t tx_window_limit = 0;
+  // The manager supplies the next start for each physical link. The delay
+  // history kernel writes it to each edge of that link.
   unsigned long long* host_next_slot_start = nullptr;
   unsigned long long* device_next_slot_start = nullptr;
   // M3.3: this slot's Jakes grids for every incoming edge, written by
@@ -464,8 +460,19 @@ struct GpuRing {
   cudaStream_t stream = nullptr;
 };
 
+void unbind_tx_rings(CudaSuperposeState& state)
+{
+  if (state.device_tx_rings != nullptr) {
+    cudaFree(state.device_tx_rings);
+    state.device_tx_rings = nullptr;
+    state.active_layout_dirty = true;
+  }
+  state.host_tx_rings.clear();
+}
+
 void free_superpose_state(CudaSuperposeState& state)
 {
+  unbind_tx_rings(state);
   // v3 follow-on: CudaSuperposeState contains LinkModelState (rx_model)
   // which carries a non-movable atomic via BrokerLinkControl, so the
   // implicit operator= is deleted. Null each pointer inline after
@@ -661,6 +668,9 @@ public:
 
   void release_gpu_rings() override
   {
+    for (auto& [_, sp] : superpose_states_) {
+      unbind_tx_rings(sp);
+    }
     for (auto& ring : gpu_rings_) {
       cudaStreamSynchronize(ring.stream);
       cudaStreamDestroy(ring.stream);
@@ -670,14 +680,64 @@ public:
     gpu_rings_.clear();
   }
 
-  // With copied host memory, a node on the GPU channel path reads its input
-  // from GPU rings and from nowhere else. A node on the host staging path
-  // shapes its input on the CPU and reads the caller's samples. With mapped
-  // host memory the kernels read the caller's samples in place.
+  // A separate GPU ring is needed only when the GPU filters copied input.
+  // Directly mapped TX rings also support indexing by sequence number.
   bool reads_gpu_ring(const std::string& dst_key) const override
   {
     const auto it = superpose_states_.find(dst_key);
     return it != superpose_states_.end() && !it->second.zc_in && it->second.use_device_channel;
+  }
+
+  bool indexes_tx_rings(const std::string& dst_key) const override
+  {
+    const auto it = superpose_states_.find(dst_key);
+    if (it == superpose_states_.end()) return false;
+    const auto& sp = it->second;
+    return sp.use_device_channel &&
+           (!sp.zc_in || (sp.zc_direct_in && sp.num_sources <= kDeviceMaxDirectSources));
+  }
+
+  void bind_tx_rings(const std::string& dst_key, std::span<const TxRingBinding> lanes) override
+  {
+    auto& sp = superpose_states_.at(dst_key);
+    if (!indexes_tx_rings(dst_key) || sp.device_tx_rings || lanes.size() != sp.max_links) {
+      throw std::runtime_error("invalid TX ring binding for " + dst_key);
+    }
+    std::vector<DeviceTxRing> sources(sp.num_sources);
+    std::vector<TxRingBinding> host(sp.num_sources);
+    std::size_t limit = sp.capacity;
+    for (std::size_t k = 0; k < lanes.size(); ++k) {
+      const auto& ring = lanes[k];
+      const auto s = static_cast<std::size_t>(sp.host_link_states[k].src_index);
+      if (!ring.capacity || ring.storage.size() < ring.capacity ||
+          ring.storage.size() - ring.capacity < std::min(ring.capacity, sp.capacity)) {
+        throw std::runtime_error("TX ring lacks space for a wrapped window: " + dst_key);
+      }
+      if (sources[s].data != nullptr) {
+        if (host[s].storage.data() != ring.storage.data() || host[s].capacity != ring.capacity) {
+          throw std::runtime_error("edges of one TX port use different rings: " + dst_key);
+        }
+        continue;
+      }
+      limit = std::min(limit, ring.capacity);
+      host[s] = ring;
+      const IqSample* base = ring.storage.data();
+      if (!sp.zc_in) {
+        const GpuRing& gpu = gpu_ring_of(base, ring.storage.size());
+        if (base != gpu.host) {
+          throw std::runtime_error("TX ring must start at its registered base: " + dst_key);
+        }
+        base = gpu.device;
+      }
+      sources[s] = {base, ring.capacity};
+    }
+    const auto bytes = sources.size() * sizeof(DeviceTxRing);
+    check(cudaMalloc(reinterpret_cast<void**>(&sp.device_tx_rings), bytes), "cudaMalloc TX rings");
+    check(cudaMemcpyAsync(sp.device_tx_rings, sources.data(), bytes, cudaMemcpyHostToDevice,
+                          sp.stream), "upload TX ring addresses");
+    check(cudaStreamSynchronize(sp.stream), "bind TX rings");
+    sp.host_tx_rings = std::move(host);
+    sp.tx_window_limit = limit;
   }
 
   void register_gpu_ring(std::span<const IqSample> storage) override
@@ -1090,7 +1150,7 @@ public:
       if (sp.use_device_channel && !device_capacity_error.empty()) {
         throw std::runtime_error("CUDA device channel capacity exceeded for " + device_capacity_error);
       }
-      // GPU ring input names every source window in the DeviceSourceTable.
+      // Unbound clients use the fixed-size pointer table for GPU ring input.
       if (sp.use_device_channel && !sp.zc_in &&
           sp.num_sources > static_cast<std::size_t>(kDeviceMaxDirectSources)) {
         throw std::runtime_error("node " + node.id + " has " + std::to_string(sp.num_sources) +
@@ -1243,7 +1303,10 @@ public:
     if (count == 0) {
       return;
     }
-    if (count > sp.capacity) {
+    if (count != window.length) {
+      throw std::runtime_error("CUDA output length differs from the selected window");
+    }
+    if (count > (sp.device_tx_rings ? sp.tx_window_limit : sp.capacity)) {
       throw std::runtime_error("CUDA superposition batch exceeds preallocated capacity");
     }
     if (inputs.empty()) {
@@ -1275,22 +1338,9 @@ public:
       throw std::runtime_error("CUDA superposition rx_model state was not preallocated: " + dst_key);
     }
 
-    // Stage every incoming edge's input batch contiguously and build its model
-    // chain. Per-edge CFO/AWGN state lives in the edge's own CudaLinkSlot.
-    //
-    // Two dispatch modes (set in prepare()):
-    //   sp.use_device_channel == false  →  host-side stage_link path (legacy):
-    //       per-edge apply_tdl_step / _fading on host, shaped IQ goes into
-    //       host_staged[k·count] and ships H2D into device_staged.
-    //   sp.use_device_channel == true   →  device-kernel path (Phase 2 D2b
-    //       + D4): the device kernel reads the raw source-node IQ once per
-    //       UNIQUE source (not per edge — multiple edges sharing a source
-    //       share it) via DeviceLinkState::src_index: from the source's GPU
-    //       ring with copied host memory, in place or from a pack with mapped
-    //       host memory. Build_steps still walks
-    //       per-edge and reads the raw input for its AWGN snr_db power
-    //       estimate (a small semantic shift from the host path which read
-    //       the shaped output; explicit noise_power AWGN is unaffected).
+    // With GPU filtering, edges sharing a source read the same window.
+    // SNR-based noise uses one power estimate per active source. With host
+    // staging, the CPU filters each edge and measures its filtered power.
     const int link_count = static_cast<int>(inputs.size());
     const bool pruning = channel_state_.pruning();
     const std::size_t sample_bytes = count * sizeof(IqSample);
@@ -1298,7 +1348,9 @@ public:
 
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       const auto& edge = inputs[k];
-      if (edge.model == nullptr || (window.lanes[k].needed && edge.samples.size() != count)) {
+      const auto& lane = window.lanes[k];
+      const bool needs_span = lane.needed && !(sp.device_tx_rings && lane.active);
+      if (edge.model == nullptr || (needs_span && edge.samples.size() != count)) {
         throw std::runtime_error("CUDA superposition input is malformed");
       }
       if (edge.model->chain.size() > sp.max_steps) {
@@ -1357,10 +1409,12 @@ public:
                                 sp.host_active_edges.size() * sizeof(int), cudaMemcpyHostToDevice,
                                 sp.stream),
                 "cudaMemcpyAsync active_edges H2D");
-          check(cudaMemcpyAsync(sp.device_active_src_index, sp.host_active_src_index.data(),
-                                sp.host_active_src_index.size() * sizeof(int), cudaMemcpyHostToDevice,
-                                sp.stream),
-                "cudaMemcpyAsync active_src_index H2D");
+          if (!sp.device_tx_rings) {
+            check(cudaMemcpyAsync(sp.device_active_src_index, sp.host_active_src_index.data(),
+                                  sp.host_active_src_index.size() * sizeof(int), cudaMemcpyHostToDevice,
+                                  sp.stream),
+                  "cudaMemcpyAsync active_src_index H2D");
+          }
         }
         if (!sp.host_active_group_indices.empty()) {
           check(cudaMemcpyAsync(sp.device_active_group_indices, sp.host_active_group_indices.data(),
@@ -1476,38 +1530,31 @@ public:
     const int active_group_count = pruning ? static_cast<int>(sp.host_active_group_indices.size())
                                            : static_cast<int>(sp.n_correlation_groups);
 
-    // D4 per-source input: walk the unique sources once, compacted to the
-    // active sources when pruning is enabled. The first edge that consumes a
-    // source supplies its samples; every edge sharing the source reads the same
-    // tx_ring at the same cursor, so they carry identical bytes.
-    //
-    // Copied host memory, GPU ring input: each table entry points into the GPU
-    // ring of the storage the source's samples lie in. prepare() refused a
-    // node with more sources than the table holds.
-    //
-    // Mapped host memory, Z8 direct input: the kernels read each source's span
-    // in place through the table. Without Z8, or with more sources than the
-    // table holds, the sources are packed into the mapped host_source_iq.
+    // Broker windows pass only the common start and the fixed GPU table.
+    // Explicit spans still serve direct processor clients and packed inputs.
     const bool gpu_ring_in = sp.use_device_channel && !sp.zc_in;
     const bool direct_in =
         gpu_ring_in ||
         (sp.use_device_channel && sp.zc_direct_in &&
          active_num_sources <= static_cast<std::size_t>(kDeviceMaxDirectSources));
     DeviceSourceTable source_table;
+    source_table.rings = sp.device_tx_rings;
+    source_table.start = window.start;
     source_table.base = sp.device_source_iq;
     source_table.direct = direct_in ? 1 : 0;
     // Slot s of the per-source scratch (host_source_ptrs, host_source_power)
     // is packed source s. Without pruning that is the prepared source index;
     // with pruning it is the compacted index, so the SNR-power flag is looked
     // up through the prepared index of the source's first active edge.
-    const auto source_needs_power = [&](std::size_t s) -> bool {
-      if (!pruning) {
-        return sp.source_needs_snr_power[s];
-      }
+    const auto original_source = [&](std::size_t s) -> std::size_t {
+      if (!pruning) return s;
       const auto k = static_cast<std::size_t>(sp.host_active_source_first_edge[s]);
-      return sp.source_needs_snr_power[static_cast<std::size_t>(sp.host_link_states[k].src_index)];
+      return static_cast<std::size_t>(sp.host_link_states[k].src_index);
     };
-    if (sp.use_device_channel) {
+    const auto source_needs_power = [&](std::size_t s) -> bool {
+      return sp.source_needs_snr_power[original_source(s)];
+    };
+    if (sp.use_device_channel && !sp.device_tx_rings) {
       for (std::size_t s = 0; s < active_num_sources; ++s) {
         const int k = pruning ? sp.host_active_source_first_edge[s] : sp.source_first_edge[s];
         if (k < 0 || static_cast<std::size_t>(k) >= inputs.size()) {
@@ -1522,20 +1569,24 @@ public:
           source_table.ptr[s] = edge.samples.data();
         }
       }
-
+    }
+    if (sp.use_device_channel) {
       if (direct_in) {
         if (sp.any_source_needs_snr_power) {
+          const auto measure_power = [&](std::size_t s) {
+            if (!source_needs_power(s)) return;
+            const IqSample* samples = sp.host_source_ptrs[s];
+            if (sp.device_tx_rings) {
+              const auto& ring = sp.host_tx_rings[original_source(s)];
+              samples = ring.storage.data() + window.start % ring.capacity;
+            }
+            sp.host_source_power[s] = compute_signal_power(samples, count);
+          };
           if (prep_executor_ && active_num_sources >= 2) {
-            prep_executor_->parallel_for(active_num_sources, [&](std::size_t s) {
-              if (source_needs_power(s)) {
-                sp.host_source_power[s] = compute_signal_power(sp.host_source_ptrs[s], count);
-              }
-            });
+            prep_executor_->parallel_for(active_num_sources, measure_power);
           } else {
             for (std::size_t s = 0; s < active_num_sources; ++s) {
-              if (source_needs_power(s)) {
-                sp.host_source_power[s] = compute_signal_power(sp.host_source_ptrs[s], count);
-              }
+              measure_power(s);
             }
           }
         }
@@ -1612,8 +1663,7 @@ public:
       sp.host_step_meta[static_cast<std::size_t>(a)] = total_steps;                               // offset
       sp.host_step_meta[static_cast<std::size_t>(active_count) + static_cast<std::size_t>(a)] = nsteps; // count
       if (sp.use_device_channel) {
-        // Device-kernel path: the source power was computed once per unique
-        // active source during packing (in parallel when cuda_prep_threads > 1).
+        // SNR-based noise uses one power measurement per active source.
         const auto src_idx = static_cast<std::size_t>(
             pruning ? sp.host_active_src_index[static_cast<std::size_t>(a)]
                     : sp.host_link_states[static_cast<std::size_t>(k)].src_index);
@@ -1745,7 +1795,7 @@ public:
     check(cudaEventRecord(sp.h2d_done, sp.stream), "cudaEventRecord superpose h2d_done");
 
     const int* dev_active_edges = pruning ? sp.device_active_edges : nullptr;
-    const int* dev_active_src_index = pruning ? sp.device_active_src_index : nullptr;
+    const int* dev_active_src_index = pruning && !sp.device_tx_rings ? sp.device_active_src_index : nullptr;
     const int* dev_row_begin = pruning ? sp.device_active_row_begin : sp.device_row_begin;
     const int* dev_active_groups = pruning ? sp.device_active_group_indices : nullptr;
 

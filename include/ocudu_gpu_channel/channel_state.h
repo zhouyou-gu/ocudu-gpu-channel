@@ -31,7 +31,8 @@
 //                    needed lanes. It needs no samples. While the clocks
 //                    leave no time for a window it changes nothing, and the
 //                    broker calls it again once a clock has moved. The broker
-//                    then reads the needed lanes at the window's time.
+//                    then provides CPU inputs where needed. GPU filtering
+//                    reads bound TX rings at the window's start.
 //   fold             adds the power of pruned lanes to their RX ports' noise
 //   (ChannelProcessor::process_window shapes and sums the active lanes)
 //   complete_window  sizes warmup, publishes telemetry, raises the node clock

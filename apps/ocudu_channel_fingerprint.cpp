@@ -23,6 +23,7 @@
 #include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/processing.h"
+#include "ocudu_gpu_channel/ring.h"
 
 #include <cmath>
 #include <cstdint>
@@ -33,6 +34,7 @@
 #include <map>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -156,11 +158,10 @@ int run(int argc, char** argv)
     seed_of[d.id] = fnv(d.id.data(), d.id.size(), kFnvOffset);
   }
 
-  // Every source device keeps one buffer for the whole run, as it keeps one TX
-  // ring in the broker. Each window's samples are written to it before the
-  // nodes read them. A source that a node reading GPU rings takes samples from
-  // also has its buffer registered as a GPU ring and copied to it each window.
+  // Preserve the input sequence for CPU processing and power measurements.
+  // Exercise GPU indexing with rings whose ends fall inside windows.
   std::map<std::string, std::vector<IqSample>> tx;
+  std::map<std::string, IqRing> rings;
   std::set<std::string> gpu_ring_devices;
   for (const auto& lane : res.lanes) {
     for (const auto& node : res.nodes) {
@@ -172,9 +173,24 @@ int run(int argc, char** argv)
     if (proc->reads_gpu_ring(lane.dst_node)) {
       gpu_ring_devices.insert(lane.src_device);
     }
+    if (proc->indexes_tx_rings(lane.dst_node)) {
+      rings.try_emplace(lane.src_device);
+    }
   }
-  for (const auto& device : gpu_ring_devices) {
-    proc->register_gpu_ring(tx.at(device));
+  for (auto& [device, ring] : rings) {
+    const auto batch = tx.at(device).size();
+    ring.reset(batch + 1, batch);
+    if (gpu_ring_devices.count(device)) proc->register_gpu_ring(ring.storage());
+  }
+  for (const auto& node : res.nodes) {
+    if (!proc->indexes_tx_rings(node.id)) continue;
+    std::vector<TxRingBinding> inputs;
+    for (const auto& lane : res.lanes) {
+      if (lane.dst_node != node.id) continue;
+      const auto& ring = rings.at(lane.src_device);
+      inputs.push_back({ring.storage(), ring.capacity()});
+    }
+    proc->bind_tx_rings(node.id, inputs);
   }
 
   std::ofstream dump;
@@ -198,8 +214,16 @@ int run(int argc, char** argv)
     }
     for (auto& [device, buf] : tx) {
       fill(buf, seed_of[device] + static_cast<std::uint64_t>(window) * 7919ULL);
-      if (gpu_ring_devices.count(device) != 0) {
-        proc->copy_to_gpu_ring(buf);
+      if (auto it = rings.find(device); it != rings.end()) {
+        auto& ring = it->second;
+        const auto start = ring.next_sequence();
+        ring.discard_before(start);
+        if (!ring.push(buf)) throw std::runtime_error("fingerprint TX ring overflow");
+        if (gpu_ring_devices.count(device)) {
+          for (const auto block : ring.stored(start, buf.size())) {
+            if (!block.empty()) proc->copy_to_gpu_ring(block);
+          }
+        }
       }
     }
     for (const auto& node : res.nodes) {
@@ -213,11 +237,14 @@ int run(int argc, char** argv)
         continue;
       }
       const std::size_t count = resolve_batch_samples(cfg.runtime, node.sample_rate_hz);
+      const bool need_samples = !proc->indexes_tx_rings(node.id) || channel_state.folding();
       std::vector<SuperpositionInput> in(incoming.size());
       for (std::size_t k = 0; k != incoming.size(); ++k) {
         in[k].link_key = incoming[k]->key;
         in[k].model = find_model(cfg, incoming[k]->model_id);
-        in[k].samples = std::span<const IqSample>(tx.at(incoming[k]->src_device).data(), count);
+        if (need_samples) {
+          in[k].samples = std::span<const IqSample>(tx.at(incoming[k]->src_device).data(), count);
+        }
         in[k].rx_port = incoming[k]->rx_port;
         in[k].tx_port = incoming[k]->tx_port;
       }

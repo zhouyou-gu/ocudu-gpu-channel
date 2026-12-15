@@ -29,6 +29,7 @@
 #include "ocudu_gpu_channel/delay.h"
 #include "ocudu_gpu_channel/iq.h"
 #include "ocudu_gpu_channel/mutable_params.h"
+#include <cstddef>
 #include <cstdint>
 
 namespace ocg {
@@ -253,15 +254,22 @@ void launch_mix_fading_grid_kernel(
     void* stream,
     const int* active_groups = nullptr);
 
-// Where this slot's raw IQ of each source lives, handed to the channel kernels
-// by value (a __grid_constant__ parameter, so indexing it is a constant-bank
-// load, not a per-thread copy). Flat layout: source s at base + s * count, the
-// packed staging buffer. Direct layout (Z8): ptr[s] is the caller's own buffer
-// for source s, read in place on a device with pageable memory access, which
-// removes the host-side packing copy. A node with more sources than fit here
-// keeps the flat layout.
+// One fixed entry per original TX port. The repeated prefix after capacity
+// makes [start, start + count) contiguous even when it wraps.
+struct DeviceTxRing {
+  const IqSample* data;
+  std::size_t capacity;
+};
+
+// Both kernels receive this table by value. Bound inputs use rings and
+// start. For explicit windows, ptr[s] gives a direct address or the packed
+// buffer holds source s at base + s * count.
 constexpr int kDeviceMaxDirectSources = 128;
 struct DeviceSourceTable {
+  // Broker: use the original source index even when pruning compacts edges.
+  const DeviceTxRing* rings = nullptr;
+  std::uint64_t start = 0;
+  // Clients supplying a window directly, or explicitly packed inputs.
   const IqSample* base = nullptr;
   int direct = 0;
   const IqSample* ptr[kDeviceMaxDirectSources] = {};

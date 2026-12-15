@@ -191,9 +191,16 @@ __global__ void mix_fading_grid_kernel(
   }
 }
 
-// This edge's source samples for the slot, from either table layout.
-__device__ inline const IqSample* source_samples(const DeviceSourceTable& sources, int src_index, int count)
+// Both filtering and delay history read the same window. Only the edge list
+// is compacted for bound rings. Their source indices never change.
+__device__ inline const IqSample* source_samples(const DeviceSourceTable& sources,
+                                                int source, const int* active_sources, int edge, int count)
 {
+  if (sources.rings != nullptr) {
+    const DeviceTxRing ring = sources.rings[source];
+    return ring.data + (sources.start % ring.capacity);
+  }
+  const int src_index = active_sources != nullptr ? active_sources[edge] : source;
   return sources.direct != 0 ? sources.ptr[src_index] : sources.base + static_cast<std::size_t>(src_index) * count;
 }
 
@@ -223,10 +230,8 @@ __global__ void apply_channel_kernel(
   }
   const int k = active_edges != nullptr ? active_edges[a] : a;
   const DeviceLinkState* s = &states[k];
-  // D4: every read goes to the edge's source by src_index. Multiple edges
-  // sharing a source read the same samples -- the host deduped them.
-  const int src_index = active_src_index != nullptr ? active_src_index[a] : s->src_index;
-  const IqSample* __restrict__ source_iq = source_samples(sources, src_index, count);
+  const IqSample* __restrict__ source_iq =
+      source_samples(sources, s->src_index, active_src_index, a, count);
 
   // Non-tdl link: pass-through (the kernel still runs on these for uniformity;
   // the cost is one global-memory read + write per sample, negligible).
@@ -427,8 +432,8 @@ __global__ void update_delay_line_kernel(
   // D4: read this edge's source slot. Multiple edges sharing a source all
   // roll their own delay_line from the same source_iq slot — that's correct;
   // each link's delay_line is per-link state, but the input bytes are shared.
-  const int src_index = active_src_index != nullptr ? active_src_index[a] : s->src_index;
-  const IqSample* __restrict__ source_iq = source_samples(sources, src_index, count);
+  const IqSample* __restrict__ source_iq =
+      source_samples(sources, s->src_index, active_src_index, a, count);
 
   if (count >= dl_size) {
     // Last dl_size samples of input become the new ring.

@@ -61,10 +61,8 @@ struct ProcessorTimings {
   std::size_t device_state_refreshes = 0;
 };
 
-// One incoming lane of a superposition: the lane's channel model and the
-// source port's current TX batch. `samples` is borrowed for the call only.
-// A lane that the window does not need (ChannelWindow, WindowLane::needed)
-// carries no samples; every needed lane carries the window's sample count.
+// One incoming lane of a superposition. When present, the borrowed samples
+// cover exactly the window selected by the channel state manager.
 //
 // A lane is the (rx_port, tx_port) pair of one physical link. For a scalar
 // 1x1 link there is exactly one lane and both indices are 0, which is the
@@ -73,6 +71,8 @@ struct ProcessorTimings {
 struct SuperpositionInput {
   std::string link_key;
   const ModelConfig* model = nullptr;
+  // Empty for active edges when the GPU reads by sequence number. CPU
+  // filtering and noise folding still receive their selected samples.
   std::span<const IqSample> samples;
   // Which output row this lane accumulates into: the destination radio's
   // RX-port index. Every lane with the same rx_port sums into the same row.
@@ -80,6 +80,13 @@ struct SuperpositionInput {
   // The source radio's TX-port index. Lanes sharing a tx_port read identical
   // input bytes, which is what the CUDA backend's source-dedup path keys on.
   int tx_port = 0;
+};
+
+// Fixed TX storage for a broker run. The logical capacity excludes the
+// repeated prefix that makes a window crossing the end contiguous.
+struct TxRingBinding {
+  std::span<const IqSample> storage;
+  std::size_t capacity;
 };
 
 class ChannelProcessor {
@@ -99,28 +106,13 @@ public:
   // in the broker).
   virtual void prepare(const TopologyConfig& config) = 0;
 
-  // Processes every incoming lane of destination node `dst_key` through its
-  // own channel model and accumulates it into the output row named by that
-  // lane's `rx_port`, then applies the node's optional receiver model
-  // `rx_model` (a thermal-noise floor) once per row -- writing the node's
-  // received signal (desired + interference + crosstalk + noise) into
-  // `outputs`. `rx_model` may be null. On the CUDA backend the per-lane
-  // shaping, the summation, and the receiver model all run on the GPU in a
-  // single fused launch.
+  // Process one window with one output row per RX port. Each input lane
+  // contributes to the row selected by rx_port. All rows have the same
+  // length. A receiver model, when supplied, applies once per row.
   //
-  // Every row in `outputs` must be the same length, and that length is the
-  // per-lane sample count. `outputs.size()` is the destination radio's RX
-  // port count Nr; a scalar destination passes one row and every lane's
-  // rx_port is 0, which is exactly the pre-MIMO behaviour.
-  //
-  // Single-lane processing is just the N=1 case: pass a one-element inputs
-  // list with rx_model = nullptr.
-  //
-  // This is one whole window for a caller that already holds the samples. It
-  // makes the four calls of a window in order: the channel state manager's
-  // begin_window and fold, then process_window, then complete_window. The
-  // broker makes the same four calls itself, because the channel state
-  // manager decides the window's time before the broker reads the samples.
+  // Clients that know the window length use this entry point. The broker
+  // requests a window from the manager's clocks and invokes begin_window,
+  // fold, process_window and complete_window separately.
   void process_superposition(const std::string& dst_key,
                              const std::vector<SuperpositionInput>& inputs,
                              const ModelConfig* rx_model,
@@ -151,20 +143,20 @@ public:
                           std::span<std::span<IqSample>>(rows));
   }
 
-  // GPU rings. A GPU ring holds the samples of `storage` at the same positions
-  // in GPU memory. reads_gpu_ring() is true for a node whose windows read each
-  // input window from the GPU ring of the storage its samples lie in; such a
-  // window copies no input samples to the GPU, and input samples outside every
-  // GPU ring are an error. It is known after prepare() and does not change.
-  // The caller copies samples to the GPU ring with copy_to_gpu_ring() before a
-  // window reads them; the call returns when they are in GPU memory.
-  // register_gpu_ring() and release_gpu_rings() are called while no window
-  // runs; copy_to_gpu_ring() may run from one thread per GPU ring alongside
-  // windows. `storage` must stay in place until release_gpu_rings(), and two
-  // storages must not overlap. A backend without GPU memory has no GPU ring:
-  // no node reads one, it refuses to register or copy, and has nothing to
-  // release.
+  // True when the node reads a separate GPU copy of each TX ring.
+  // Register non-overlapping storage before streaming. Each puller copies
+  // new samples with copy_to_gpu_ring() before advancing the arrival clock.
+  // Clients supplying explicit spans use ranges within registered storage.
   virtual bool reads_gpu_ring(const std::string& /*dst_key*/) const { return false; }
+
+  // True for both separate GPU rings and directly mapped TX storage.
+  // Bind once in incoming edge order after registration. Keep the storage
+  // in place until release_gpu_rings() after all workers stop.
+  virtual bool indexes_tx_rings(const std::string& /*dst_key*/) const { return false; }
+  virtual void bind_tx_rings(const std::string& /*dst_key*/, std::span<const TxRingBinding> /*rings*/)
+  {
+    throw std::runtime_error("this backend does not index TX rings");
+  }
   virtual void register_gpu_ring(std::span<const IqSample> /*storage*/)
   {
     throw std::runtime_error(std::string("the ") + backend_name() + " backend has no GPU ring");

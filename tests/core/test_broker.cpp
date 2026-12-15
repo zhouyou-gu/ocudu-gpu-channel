@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <cstdio>
 #include <fstream>
@@ -867,10 +868,9 @@ void scenario_gpu_ring_relay_bit_identical()
     processor->release_gpu_rings();
   }
 
-  // A node on the GPU channel path names every source window in the source
-  // pointer table, which holds 128. With copied host memory a node with more
-  // source ports is refused at start. Mapped host memory packs such a node's
-  // sources and takes it.
+  // The direct pointer table for explicit inputs holds 128 sources.
+  // Copied input enforces that limit at startup. Mapped input supports
+  // larger nodes with a packed buffer.
   {
     const auto fan_in = [](std::size_t sources, ocg::CudaHostMemory memory) {
       ocg::TopologyConfig config;
@@ -1331,6 +1331,93 @@ ocg::TopologyConfig make_two_cell_config(unsigned base_port, bool prune, bool fo
   return config;
 }
 
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+// Compare the GPU's ring indexing with an independent source of contiguous
+// windows. Pruning the first source gives the active source compact index 0
+// and original index 1. Its delay history and SNR measurement use source 1.
+void scenario_gpu_indexed_windows()
+{
+  auto config = make_two_cell_config(25860, true, false);
+  config.runtime.backend = ocg::Backend::Cuda;
+  config.runtime.cuda_host_memory = ocg::CudaHostMemory::Copy;
+  config.runtime.batch_samples = 17;
+  std::swap(config.links[1], config.links[7]); // ueB precedes ueA into gnbA
+  auto& clean = config.models.at("clean").chain;
+  clean.front().taps.front().delay_samples = 3.0;
+  clean.push_back({.type = ocg::ModelStepType::Awgn, .params = {{"snr_db", 20.0}}});
+  const auto capture = [&](bool indexed) {
+    constexpr std::size_t capacity[] = {23, 31};
+    const auto sample = [&](std::size_t k, std::uint64_t t) {
+      const float value = static_cast<float>(1 + k * 100 + t % capacity[k]);
+      return ocg::IqSample{value, -0.5F * value};
+    };
+    ocg::IqBuffer storage[2];
+    ocg::TxRingBinding rings[2];
+    ocg::ChannelStateManager state;
+    state.configure_updates({.logger = [](std::string_view) {}});
+    auto proc = ocg::create_channel_processor(config, state);
+    require(proc->indexes_tx_rings("gnbA"), "expected GPU indexing for gnbA");
+    std::vector<ocg::SuperpositionInput> inputs = {
+        {.link_key = "ueB>gnbA:far", .model = &config.models.at("far")},
+        {.link_key = "ueA>gnbA:clean", .model = &config.models.at("clean")}};
+    for (std::size_t k = 0; k < inputs.size(); ++k) {
+      auto& buf = storage[k];
+      buf.resize(indexed ? capacity[k] + config.runtime.batch_samples : config.runtime.batch_samples);
+      proc->register_gpu_ring(buf);
+      if (indexed) {
+        for (std::size_t j = 0; j < buf.size(); ++j) buf[j] = sample(k, j);
+        proc->copy_to_gpu_ring(buf);
+        rings[k] = {buf, capacity[k]};
+      }
+    }
+    if (indexed) {
+      auto short_rings = std::vector<ocg::TxRingBinding>{rings[0], rings[1]};
+      short_rings[0].storage = short_rings[0].storage.first(capacity[0]);
+      bool refused = false;
+      try {
+        proc->bind_tx_rings("gnbA", short_rings);
+      } catch (const std::runtime_error&) {
+        refused = true;
+      }
+      require(refused, "TX storage without a wrap extension was accepted");
+      proc->bind_tx_rings("gnbA", rings);
+    }
+    ocg::IqBuffer output;
+    std::size_t step = 0;
+    for (const std::size_t count : {13, 17, 4, 16, 11, 17, 3}) {
+      if (step == 3) {
+        const auto reply = state.handle_update(R"({"link_id":"ueB>gnbA:far","param":"path_loss_db","value":0})");
+        require(reply.find("\"ok\":true") != std::string::npos, "reactivation update rejected");
+      }
+      auto& w = state.begin_window("gnbA", inputs, 1, count);
+      // Start beyond 32 bits without sending billions of samples.
+      if (step == 0) w.start = (std::uint64_t{1} << 32) + 24;
+      require(w.lanes[0].active == (step >= 3) && w.lanes[1].active, "unexpected active edges");
+      if (!indexed) {
+        for (std::size_t k = 0; k < inputs.size(); ++k) {
+          for (std::size_t j = 0; j < count; ++j) storage[k][j] = sample(k, w.start + j);
+          inputs[k].samples = std::span<const ocg::IqSample>(storage[k].data(), count);
+          proc->copy_to_gpu_ring(inputs[k].samples);
+        }
+      }
+      output.resize(output.size() + count);
+      std::span<ocg::IqSample> rows[] = {std::span<ocg::IqSample>(output).last(count)};
+      state.fold(w, inputs);
+      proc->process_window("gnbA", w, inputs, nullptr, 23040000, rows);
+      state.complete_window(w);
+      ++step;
+    }
+    proc->release_gpu_rings();
+    return output;
+  };
+  const auto expected = capture(false);
+  const auto actual = capture(true);
+  require(expected.size() == actual.size() &&
+              std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(ocg::IqSample)) == 0,
+          "GPU indexing changed the samples across wrap, pruning or reactivation");
+}
+#endif
+
 struct HoldResult {
   std::uint64_t advance = 0; // samples UE A received while cell B was held
   std::int64_t skew = 0;     // samples UE A had received more than UE B at the end of the hold
@@ -1381,12 +1468,23 @@ void scenario_pruned_links_are_still_waited_for()
     unsigned base_port;
     bool prune;
     bool fold;
+    ocg::Backend backend = ocg::Backend::Cpu;
   };
   const Mode modes[] = {{"two cells, pruned", 25800, true, false},
                         {"two cells, pruned and folded", 25810, true, true},
-                        {"two cells, pruning off", 25820, false, false}};
+                        {"two cells, pruning off", 25820, false, false},
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+                        {"two cells, GPU rings and noise folding", 25870, true, true, ocg::Backend::Cuda},
+#endif
+  };
   for (const Mode& mode : modes) {
-    const auto result = hold_cell_b(make_two_cell_config(mode.base_port, mode.prune, mode.fold));
+    auto config = make_two_cell_config(mode.base_port, mode.prune, mode.fold);
+    config.runtime.backend = mode.backend;
+    config.runtime.cuda_host_memory = ocg::CudaHostMemory::Copy;
+    const auto result = hold_cell_b(config);
+    if (mode.backend == ocg::Backend::Cuda) {
+      require(result.stats.gpu_ring_copies > 0, "noise folding relay did not use GPU rings");
+    }
     print_relay_stats(mode.name, result.stats);
     std::cout << " advance=" << result.advance << " skew=" << result.skew << "\n";
     require_stream_intact(result.stats);
@@ -1584,6 +1682,7 @@ int main(int argc, char** argv)
       scenario_nominal_timing_crosses_arbitrary_fragment_boundaries);
   run("relay_knobs_bit_identical", scenario_relay_knobs_bit_identical);
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
+  run("gpu_indexed_windows", scenario_gpu_indexed_windows);
   run("gpu_ring_relay_bit_identical", scenario_gpu_ring_relay_bit_identical);
 #endif
   run("pacer_recovers_without_unbounded_bursts", scenario_pacer_recovers_without_unbounded_bursts);

@@ -32,13 +32,10 @@
 // Concurrent per-direction relay broker, modelled on srsRAN's GNU Radio
 // Companion ZMQ broker (ZMQ REQ source -> Throttle -> channel -> ZMQ REP sink).
 //
-// Two levels of state. A PortRuntime is one transport port: a ZMQ endpoint
-// pair plus the TX ring its puller thread drains (ZMQ REQ, bounded only by
-// ring room, exactly as srsRAN's RX channel drains a peer TX). A
-// RadioNodeRuntime owns one or more ports and what runs once per node -- the
-// single channel call, the throttle, and the output. Every Device lowers to an
-// implicit singleton node until the `radio_nodes` schema arrives in M1, so a
-// node is currently its port.
+// PortRuntime holds a port's ZMQ endpoints and TX and RX rings.
+// RadioNodeRuntime groups the ports that share a processing window,
+// sample rate and output schedule. A device without a radio_nodes
+// declaration forms a single-port node.
 //
 // The broker moves IQ samples and decides nothing about a window. It keeps two
 // sample clocks per port: the arrival clock of the port's TX stream and the
@@ -49,9 +46,8 @@
 // Three thread roles, nodes + 2 x ports in total. A puller per port drains the
 // peer TX into that port's ring and raises the port's arrival clock. A
 // producer per node asks the channel state manager for the node's next window,
-// reads every needed lane at the window's time, calls the channel exactly
-// once, throttles to the node sample rate, and pushes each output row into its
-// RX port's ring. A REP worker per port owns only the socket state machine:
+// passes it to the backend, paces to the node sample rate, and pushes each
+// output row into its RX ring. A REP worker per port owns the socket:
 // receive a request, pop a row, reply. It raises the port's delivery clock.
 //
 // Splitting the window choice away from the request-driven thread is the point:
@@ -576,6 +572,7 @@ struct RadioNodeRuntime {
   // and the startup log has to say which, because a port's canonical matrix
   // index means something different in each case.
   bool implicit = true;
+  bool indexed_tx_rings = false;
   // Indices into `links` of every lane terminating on this node.
   std::vector<std::size_t> incoming;
 };
@@ -793,15 +790,16 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
   // just would not be the y = Hx the topology described.
   const ResolvedTopology resolved = resolve_topology(config_);
 
-  // A TX port gets a GPU ring when a node that reads GPU rings has a lane from
-  // it. Every window of such a port is read in place, also one that wraps,
-  // because a GPU ring holds samples only at the positions of its TX ring. The
-  // wrap extension of its TX ring is therefore the longest window any node
-  // takes.
+  // Both GPU rings and directly mapped TX rings need a contiguous window
+  // at every starting position. Only separate GPU memory needs a copy.
   std::unordered_set<std::string> gpu_ring_ports;
+  std::unordered_set<std::string> indexed_ports;
   for (const auto& lane : resolved.lanes) {
     if (processor_->reads_gpu_ring(lane.dst_node)) {
       gpu_ring_ports.insert(lane.src_device);
+    }
+    if (knobs.fewer_copies && processor_->indexes_tx_rings(lane.dst_node)) {
+      indexed_ports.insert(lane.src_device);
     }
   }
   const bool gpu_ring = !gpu_ring_ports.empty();
@@ -809,7 +807,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     throw std::runtime_error("GPU rings read windows in place; OCG_BROKER_FEWER_COPIES=0 does not");
   }
   std::size_t wrap_extension = 0;
-  if (gpu_ring) {
+  if (!indexed_ports.empty()) {
     for (const auto& device : config_.devices) {
       wrap_extension = std::max(wrap_extension, resolve_batch_samples(config_.runtime, device.sample_rate_hz));
     }
@@ -828,7 +826,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         processor->release_gpu_rings();
       }
     }
-  } gpu_ring_release{gpu_ring ? processor_.get() : nullptr};
+  } gpu_ring_release{!indexed_ports.empty() ? processor_.get() : nullptr};
   for (const auto& device : config_.devices) {
     auto port = std::make_unique<PortRuntime>();
     port->config = &device;
@@ -836,7 +834,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     port->queue_samples =
         device.tx_queue_samples != 0 ? device.tx_queue_samples : config_.runtime.queue_samples;
     port->gpu_ring = gpu_ring_ports.count(device.id) != 0;
-    port->tx_ring.reset(port->queue_samples, port->gpu_ring ? wrap_extension : 0);
+    port->tx_ring.reset(port->queue_samples, indexed_ports.count(device.id) ? wrap_extension : 0);
     if (!capture_.directory.empty() && capture_.samples_per_port > 0) {
       port->capture_limit = capture_.samples_per_port;
       port->capture_skip = capture_.skip_samples;
@@ -1020,6 +1018,19 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     }
     std::cout << "event=gpu_ring ports=" << gpu_ring_ports.size() << " wrap_extension_samples=" << wrap_extension
               << "\n";
+  }
+  // Bind the original source order before any puller writes a sample.
+  // Pruning changes the active edges, never the TX ring of an edge.
+  for (auto& node : nodes) {
+    if (!knobs.fewer_copies || !processor_->indexes_tx_rings(node.id)) continue;
+    std::vector<TxRingBinding> rings;
+    rings.reserve(node.incoming.size());
+    for (const std::size_t k : node.incoming) {
+      const auto& ring = ports[links[k].src_index]->tx_ring;
+      rings.push_back({ring.storage(), ring.capacity()});
+    }
+    processor_->bind_tx_rings(node.id, rings);
+    node.indexed_tx_rings = true;
   }
 
   // Resolve each destination node to the unique physical-link controls that
@@ -1267,17 +1278,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     diag.state.store("stopped");
   };
 
-  // RadioNode producer thread: the single owner of this node's channel call
-  // and throttle.
-  //
-  // This is the structural change M0 exists for. In the pre-MIMO broker the
-  // per-destination server thread selected its own serve window at its own
-  // instant, so two threads owning the rows of one radio could pick different
-  // counts and drift apart permanently. Here there is exactly one thread per
-  // node. It takes one window from the channel state manager, reads every
-  // lane at that window's time, and calls the channel once. A state where
-  // sibling RX ports consumed different windows is not reachable, because the
-  // node has one clock and one thread that moves it.
+  // One producer submits a common window for every RX port of a node.
+  // The ports share one node clock even when their requests arrive apart.
   const auto run_producer = [&](std::size_t n) {
     WorkerDiag& diag = producer_diag[n];
     HopTrace& trace = producer_trace[n];
@@ -1286,16 +1288,16 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       RadioNodeRuntime& node = nodes[n];
       const std::vector<std::size_t>& incoming = node.incoming;
 
-      std::vector<IqBuffer> inputs(incoming.size(), IqBuffer(node.batch));
+      const bool indexed = node.indexed_tx_rings;
+      std::vector<IqBuffer> inputs;
+      if (!indexed) inputs.resize(incoming.size(), IqBuffer(node.batch));
       // One output row per RX port. M0 always has exactly one.
       std::vector<IqBuffer> row_storage(node.rx_ports.size(), IqBuffer(node.batch));
       std::vector<std::span<IqSample>> rows(node.rx_ports.size());
       std::vector<char> row_in_ring(node.rx_ports.size(), 0);
 
-      // Fixed description of this node's incoming lanes; the `samples` span is
-      // repointed at the freshly read ring data each window. The processor
-      // shapes every active lane through its model and accumulates it into the
-      // row its rx_port names = the node's RX signal.
+      // GPU filtering uses the TX rings bound at startup. Only work that
+      // consumes CPU samples needs a window span here.
       std::vector<SuperpositionInput> superposition(incoming.size());
       for (std::size_t k = 0; k != incoming.size(); ++k) {
         superposition[k].link_key = links[incoming[k]].key;
@@ -1425,16 +1427,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         const double align_us =
             std::chrono::duration<double, std::micro>(t_read_start - t_align_start).count();
 
-        // (D) Read the window from every needed lane, at the window's time.
-        // The node clock does not move here, and the pullers free nothing at
-        // or after it, so the samples stay in place until the window is
-        // completed. A lane that is not needed (a pruned lane whose power
-        // does not go into the noise) is not read and carries no samples.
-        //
-        // Every source must still hold the window's first sample. A window
-        // that starts before a ring's earliest sample is a sequence gap: the
-        // run stops on it, because a lane read at another time than its node
-        // is no longer aligned with the other lanes.
+        // (D) Check every source, including pruned ones, for a sequence gap.
+        // The pullers retain the window until complete_window advances the
+        // node clock. GPU kernels use the same start on every source ring.
         for (const std::size_t p : node_sources[n]) {
           PortRuntime& src = *ports[p];
           std::lock_guard<std::mutex> lk(src.ring_mutex);
@@ -1445,33 +1440,32 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                                      " starts before the samples kept for it: " + src.config->id);
           }
         }
-        for (std::size_t k = 0; k != incoming.size(); ++k) {
-          if (!channel_window.lanes[k].needed) {
-            superposition[k].samples = {};
-            continue;
-          }
-          auto& link = links[incoming[k]];
-          PortRuntime& src = *ports[link.src_index];
-          const std::span<IqSample> window(inputs[k].data(), count);
-          std::span<const IqSample> in_place;
-          {
+        // For indexed inputs only noise folding needs CPU spans. Clear
+        // the old span when a pruned lane becomes active again.
+        if (!indexed || channel_state.folding()) {
+          for (std::size_t k = 0; k != incoming.size(); ++k) {
+            const auto& lane = channel_window.lanes[k];
+            auto& samples = superposition[k].samples;
+            samples = {};
+            if (!lane.needed || (indexed && lane.active)) continue;
+
+            const auto& link = links[incoming[k]];
+            PortRuntime& src = *ports[link.src_index];
             std::lock_guard<std::mutex> lk(src.ring_mutex);
-            // FEWER_COPIES: read the window where the puller put it. The
-            // puller frees nothing at or after the node clock, so the storage
-            // is stable until the window is completed.
             if (knobs.fewer_copies) {
-              in_place = src.tx_ring.view(channel_window.start, count);
+              samples = src.tx_ring.view(channel_window.start, count);
             }
-            // A window copied out of the ring has no place in the GPU ring.
-            if (in_place.empty() && src.gpu_ring) {
-              throw std::runtime_error("broker serve window is not one block of its ring: " + link.key);
-            }
-            if (in_place.empty() && !src.tx_ring.read(channel_window.start, window)) {
-              throw std::runtime_error("broker serve window vanished from ring: " + link.key);
+            if (samples.empty()) {
+              if (indexed || src.gpu_ring) {
+                throw std::runtime_error("broker serve window is not one block of its ring: " + link.key);
+              }
+              const std::span<IqSample> window(inputs[k].data(), count);
+              if (!src.tx_ring.read(channel_window.start, window)) {
+                throw std::runtime_error("broker serve window vanished from ring: " + link.key);
+              }
+              samples = window;
             }
           }
-          superposition[k].samples =
-              in_place.empty() ? std::span<const IqSample>(window.data(), window.size()) : in_place;
         }
         // Pruned lanes are not shaped. With noise folding on, their power in
         // this window goes into the noise of the RX port they end at.
