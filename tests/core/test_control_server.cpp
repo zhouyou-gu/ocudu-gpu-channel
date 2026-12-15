@@ -585,6 +585,7 @@ int main()
       s.profile_active    = true;
       s.active            = false;
       s.gain_db           = -70.5;
+      s.total_lanes       = 1;
       s.warmup_event_seq = 3;
       s.warmup_profile_seqno = 11;
       s.warmup_begin_slot = 198;
@@ -661,7 +662,8 @@ int main()
                 "v3.0: telemetry frame names link-B");
         require(frame.find("\"profile_active\":true") != std::string::npos,
                 "v3.0: telemetry frame reports profile_active=true for link-B");
-        require(frame.find("\"pruning\":{\"active\":false,\"gain_db\":-70.5}") !=
+        require(frame.find("\"pruning\":{\"active\":false,\"gain_db\":-70.5,"
+                           "\"active_lanes\":0,\"total_lanes\":1}") !=
                     std::string::npos,
                 "telemetry reports that the link is pruned, and its gain");
         require(frame.find("\"warmup_event_seq\":3") != std::string::npos,

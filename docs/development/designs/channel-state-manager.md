@@ -18,7 +18,7 @@ The **channel state manager** (`include/ocudu_gpu_channel/channel_state.h`, `src
 
 - every radio node's clock and every physical link's clock, the values in effect, the pending channel update and the control block that holds it;
 - every edge's values, which are the link's values except where a fixed matrix gives the edge its own tap 0;
-- the pruning configuration and, for every link, whether it is active;
+- the pruning configuration and, for every edge, whether it is active;
 - for every radio node, the result of its last window.
 
 A backend keeps only what its own signal path needs: delay lines, the phase of `cfo` steps, noise counters, and on CUDA the device copies of taps and mixing matrices.
@@ -33,7 +33,7 @@ An accepted change is applied by `update_link()` (`include/ocudu_gpu_channel/run
 
 1. applies the change to the link's pending state;
 2. refuses a change that can never take effect, so the sender gets an error instead of a stored value with no effect;
-3. computes the power gain of the pending state;
+3. computes each edge’s power gain for the pending state;
 4. sets the window in which the update takes effect and raises the link's sequence number once.
 
 The pending state is complete. It describes the whole link as it is once the update takes effect, so nothing is predicted elsewhere, and a batch on one link is one change.
@@ -44,7 +44,7 @@ The node's producer thread makes four calls for each window.
 
 | Order | Call | What it does |
 |----|----|----|
-| 1 | `ChannelStateManager::begin_window` | Decides the window's time from the node's sample clocks ([Window time](window-time.md)). While they leave no samples it changes nothing and the broker calls again. Then, for each incoming link, compares one atomic sequence number; if it has moved, takes the mutex and copies the due pending state. Decides which links are active. Marks the needed edges. |
+| 1 | `ChannelStateManager::begin_window` | Decides the window's time from the node's sample clocks ([Window time](window-time.md)). While they leave no samples it changes nothing and the broker calls again. Then, for each incoming link, compares one atomic sequence number; if it has moved, takes the mutex and copies the due pending state. Decides which edges are active. Marks the needed edges. |
 | | broker | Reads the needed edges at the window's time. |
 | 2 | `ChannelStateManager::fold` | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
 | 3 | `ChannelProcessor::process_window` | The backend calculates the active edges, sums them per RX port and applies the receiver model. It changes no channel state. |
@@ -56,18 +56,18 @@ The node's producer thread makes four calls for each window.
 
 ### The pruning decision
 
-A link's gain is computed when its edges are registered and again by every channel update. `begin_window` compares the gain in effect with `runtime.prune_threshold_db` in the link's first window and in every window in which an update takes effect. `runtime.prune_hysteresis_db` applies when a pruned link returns.
+The manager computes each edge's gain at registration and during update preparation. In the first window and after each update, `begin_window` compares that edge's gain in dB to `runtime.prune_threshold_db`. A pruned edge returns at the threshold plus `runtime.prune_hysteresis_db`. Equal gains in the hysteresis band preserve the previous decision for each edge.
 
-`begin_window` returns, for each link, what the update changed (`LinkSnapOutcome`) and whether the link returns from pruning. A backend acts on these and decides nothing itself:
+`begin_window` reports changes to shared settings through `LinkSnapOutcome`. Each `WindowLane` records activity and reactivation for one edge.
 
 | Flag | What a backend does |
 |----|----|
 | `taps_changed` | Rebuilds its copy of the edge's taps. Path loss, SNR, CFO and correlation are not part of it. |
 | `history_reset_required` | Clears the edge's delay lines. |
 | `correlation_changed` | Uploads the link's mixing matrix. |
-| `reactivated` | Clears the delay lines of the link's edges and rebuilds the device copy of taps and clock from the state in effect. |
+| `reactivated` | Clears the returning edge's delay history and restores its device taps and clock. Other edges retain their histories. |
 
-For a pruned edge a backend runs no calculation. It advances the phase of the edge's `cfo` steps by the window's sample count, so the frequency offset of a returning link is the one it would have had without pruning.
+A pruned edge skips IQ processing. Its frequency offset phase continues to advance. If any edge of a correlated group remains active, mixing still needs every independent fading grid in the group. The CUDA index list places these additional grids after the active edges. Only the grid generator reads this suffix.
 
 ## Ownership
 
@@ -83,7 +83,7 @@ The first version of the alignment waited only for the needed edges. It was meas
 
 With pruned edges not waited for, nothing keeps two cells in step when the only links between them are pruned. In a live two-cell run the faster cell ran ahead until a buffer was full: one 60 s run stopped with 8 ring-full events and a lead of 2442240 samples, and a second run passed with a lead of 783360 samples.
 
-The decision (user, 2026-12-08) is that a node waits for every incoming edge, pruned or not, and reads only the needed ones. Pruning therefore saves the calculation of a pruned edge, and on CUDA its staging and copy to the device. It does not shorten the wait: a source that stops sending still stops the nodes it reaches.
+A node waits for every incoming edge and reads only the needed ones (user decision, 2026-12-08). A source that stops sending still stops the nodes it reaches. The broker continues to transfer input samples for GPU rings.
 
 ## Limits
 

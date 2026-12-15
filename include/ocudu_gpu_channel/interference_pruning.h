@@ -81,7 +81,7 @@ inline const ProfileShadow* lane_profile(LinkTaps taps, const ProfileShadow& pro
 // profile the first tap's gain is the link value `tap0_gain_db`, except on a
 // lane that owns its first tap.
 //
-// This is the one function behind the decision to prune a physical link and
+// This is the one function behind the decision to prune an edge and
 // behind the noise a pruned lane adds, on both backends.
 inline double lane_power_gain(const LaneGainModel& lane, const MutableParams& values,
                               const ProfileShadow* profile)
@@ -121,7 +121,7 @@ inline double lane_power_gain(const LaneGainModel& lane, const MutableParams& va
   return gain;
 }
 
-// Power gain of a physical link in dB: the gain of its strongest RX port,
+// Link telemetry only: the gain in dB of the strongest RX port,
 // which is the sum of the gains of the lanes that end at that port.
 inline double link_gain_db(const std::vector<LaneGainModel>& lanes,
                            const std::vector<double>& lane_gain)
@@ -144,18 +144,18 @@ inline double link_gain_db(const std::vector<LaneGainModel>& lanes,
   return power_to_db(max_row_gain);
 }
 
-// Evaluates whether a physical link stays active given its current effective
+// Evaluates whether an edge stays active given its current effective
 // power gain in dB, threshold, and hysteresis margin.
 inline bool evaluate_pruning_active(bool currently_active,
                                     bool initialized,
-                                    double link_gain_db,
+                                    double edge_gain_db,
                                     double threshold_db,
                                     double hysteresis_db)
 {
   if (!initialized || currently_active) {
-    return link_gain_db >= threshold_db;
+    return edge_gain_db >= threshold_db;
   }
-  return link_gain_db >= (threshold_db + hysteresis_db);
+  return edge_gain_db >= (threshold_db + hysteresis_db);
 }
 
 // Deterministic uniform-stride power estimate for `prune_fold_to_awgn`.

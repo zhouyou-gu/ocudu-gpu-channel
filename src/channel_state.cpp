@@ -205,6 +205,8 @@ void ChannelStateManager::open_window(ChannelWindow& window,
       link.runtime = lane.link;
       link.id = &lane_it->first;
       link.outcome = snap_physical_link(*lane.link, *link.id);
+      lane.link->active_lanes = 0;
+      lane.link->total_lanes = 0;
       window.links.push_back(link);
     }
     window.lanes.push_back(WindowLane{.state = &lane,
@@ -227,28 +229,26 @@ void ChannelStateManager::open_window(ChannelWindow& window,
     lane.state->live = values;
   }
 
-  if (pruning()) {
-    // The gain was computed when the lanes were registered or by the update
-    // that just took effect. Here it is only compared with the threshold.
-    for (auto& link : window.links) {
-      PhysicalLinkRuntime& runtime = *link.runtime;
-      if (!runtime.prune_initialized || link.outcome.values_changed) {
-        const bool was_active = runtime.prune_active;
-        const bool now_active = evaluate_pruning_active(
-            was_active, runtime.prune_initialized, runtime.gain_db, *prune_threshold_db_,
-            prune_hysteresis_db_);
-        link.reactivated = runtime.prune_initialized && !was_active && now_active;
-        link.active_changed = !runtime.prune_initialized || was_active != now_active;
-        runtime.prune_initialized = true;
-        runtime.prune_active = now_active;
-      }
-      link.active = runtime.prune_active;
-    }
-  }
   for (auto& lane : window.lanes) {
-    lane.active = window.links[lane.link].active;
+    auto& link = window.links[lane.link];
+    auto& state = *lane.state;
+    ++link.runtime->total_lanes;
+    if (pruning()) {
+      if (!state.prune_initialized || link.outcome.values_changed) {
+        const auto index = static_cast<std::size_t>(state.lane_index);
+        const bool was_active = state.prune_active;
+        state.prune_active = evaluate_pruning_active(
+            was_active, state.prune_initialized, power_to_db(link.runtime->lane_gain[index]),
+            *prune_threshold_db_, prune_hysteresis_db_);
+        lane.reactivated = state.prune_initialized && !was_active && state.prune_active;
+        link.active_changed |= !state.prune_initialized || was_active != state.prune_active;
+        state.prune_initialized = true;
+      }
+      lane.active = state.prune_active;
+    }
     lane.needed = lane.active || folding();
     if (lane.active) {
+      ++link.runtime->active_lanes;
       ++window.active_lanes;
     }
   }

@@ -78,6 +78,19 @@ struct Fixture {
       config.models.emplace(bypass.id, bypass);
       config.links.push_back({.from="tx", .to="rx", .model=bypass.id});
     }
+    prepare();
+    matrix.nt = nt;
+    matrix.nr = nr;
+    matrix.lane_count = nt * nr;
+    for (int k = 0; k < matrix.lane_count; ++k) {
+      matrix.lanes[k].n_taps = 1;
+      matrix.lanes[k].taps[0].delay_samples = 5.0;
+    }
+  }
+
+  void prepare()
+  {
+    lanes.clear();
     processor = ocgtest::create_processor(config);
     for (const auto& lane : ocg::resolve_topology(config).lanes) {
       if (lane.dst_node != "rx") continue;
@@ -88,13 +101,6 @@ struct Fixture {
                        .tx_port = lane.tx_port});
     }
     control = processor->channel_state().control_links().at("tx>rx:dynamic");
-    matrix.nt = nt;
-    matrix.nr = nr;
-    matrix.lane_count = nt * nr;
-    for (int k = 0; k < matrix.lane_count; ++k) {
-      matrix.lanes[k].n_taps = 1;
-      matrix.lanes[k].taps[0].delay_samples = 5.0;
-    }
   }
 
   void apply()
@@ -125,6 +131,126 @@ struct Fixture {
 
   ocg::TelemetrySnapshot telemetry() { return ocg::read_telemetry_snapshot(*control); }
 };
+
+void check_edge_pruning(ocg::Backend backend)
+{
+  Fixture f(2, 2, backend);
+  f.config.runtime.prune_threshold_db = -10.0;
+  f.config.runtime.prune_hysteresis_db = 3.0;
+  f.prepare();
+  auto& state = f.processor->channel_state();
+  auto gains = [&](double a, double b, double c, double d) {
+    int k = 0;
+    for (double db : {a, b, c, d}) f.matrix.lanes[k++].taps[0].gain_db = db;
+    f.apply();
+    return f.run();
+  };
+  // Each RX row has one strong and one weak edge. Both TX ports are needed.
+  f.inputs[0][7] = {1, 0};
+  f.inputs[1][7] = {0, 1};
+  gains(0, -11, -11, 0);
+  require(state.window("rx").active_lanes == 2, "prune each weak edge within its RX row");
+  const auto first = f.telemetry();
+  require(first.active && first.active_lanes == 2 && first.total_lanes == 4,
+          "telemetry distinguishes partial pruning from a fully active matrix");
+  f.clear_inputs();
+  const auto separate = gains(-8, -8, -8, -8);
+  const float scale = std::pow(10.0F, -8.0F / 20.0F);
+  require(state.window("rx").active_lanes == 2 &&
+          std::abs(separate[0][4].i - scale) < 1e-5 && std::abs(separate[0][4].q) < 1e-5 &&
+          std::abs(separate[1][4].q - scale) < 1e-5 && std::abs(separate[1][4].i) < 1e-5,
+          "equal gains within the hysteresis band preserve independent edge decisions");
+
+  // Switch one edge off and another on without changing the active count.
+  f.inputs[0][7] = {1, 0};
+  f.inputs[1][7] = {0, 1};
+  gains(0, -7, -11, -12);
+  require(state.window("rx").active_lanes == 2, "reactivate at the upper threshold");
+  f.clear_inputs();
+  const auto swapped = gains(0, -11, -7, -12);
+  require(state.window("rx").active_lanes == 2 &&
+          std::abs(swapped[0][4].i - 1) < 1e-5 && std::abs(swapped[0][4].q) < 1e-5 &&
+          ocg::power(swapped[1][4]) < 1e-10,
+          "only a returning edge clears its history, and the active list follows the swap");
+  require(f.telemetry().slot == 3 && state.link("tx>rx:dynamic").clock.slot_start_samples == 32,
+          "the four edges advance the shared clocks once per window");
+  f.inputs[0][0] = {1, 0};
+  const auto resumed = f.run();
+  require(std::abs(resumed[1][5].i - std::pow(10.0, -7.0 / 20.0)) < 1e-5,
+          "the returning edge contributes at the reactivation threshold");
+  f.clear_inputs();
+  const auto returned = gains(0, -7, -12, -12);
+  require(ocg::power(returned[0][4]) < 1e-10,
+          "old samples from the second TX port do not return after a gap");
+  // Both edges of the first row are below threshold even though their
+  // combined gain exceeds it.
+  gains(-11, -11, -12, -12);
+  require(!f.telemetry().active && state.window("rx").active_lanes == 0,
+          "a row sum above threshold does not keep weak edges active");
+}
+
+void check_edge_folding(ocg::Backend backend)
+{
+  Fixture f(2, 2, backend);
+  f.config.runtime.prune_threshold_db = -10;
+  f.config.runtime.prune_fold_to_awgn = true;
+  ocg::ModelConfig noise;
+  noise.id = "noise";
+  noise.chain.push_back({.type = ocg::ModelStepType::Awgn, .params = {{"noise_power", 0.001}}});
+  f.config.models.emplace(noise.id, noise);
+  for (auto& device : f.config.devices) device.rx_model = noise.id;
+  require(ocg::validate_config(f.config).empty(), "folding fixture must validate");
+  f.prepare();
+  for (auto& sample : f.inputs[0]) sample = {2, 0};
+  for (auto& sample : f.inputs[1]) sample = {0, 3};
+  f.matrix.lanes[1].taps[0].gain_db = -20;
+  f.matrix.lanes[2].taps[0].gain_db = -30;
+  f.apply();
+  f.run();
+  const auto& window = f.processor->channel_state().window("rx");
+  require(window.active_lanes == 2 && std::abs(window.extra_noise_by_row[0] - 0.09) < 1e-8 &&
+          std::abs(window.extra_noise_by_row[1] - 0.004) < 1e-8,
+          "only the omitted edge contributes noise at each RX port");
+}
+
+void check_correlated_edge_pruning(ocg::Backend backend)
+{
+  // The second TX port's fading depends on the first port's independent
+  // process. With the first TX silent, pruning it must preserve the output.
+  Fixture reference(2, 2, backend), pruned(2, 2, backend);
+  pruned.config.runtime.prune_threshold_db = -10;
+  for (Fixture* f : {&reference, &pruned}) {
+    auto& model = f->config.models.at("dynamic");
+    auto& tdl = model.chain.front();
+    tdl.fading_enabled = true;
+    tdl.fading_f_d_max_hz = 500;
+    tdl.fading_grid_us = 0.5;
+    tdl.fading_spectrum = ocg::FadingSpectrum::Jakes;
+    model.spatial_correlation.declared = true;
+    model.spatial_correlation.kind = ocg::SpatialCorrelationKind::Kronecker;
+    model.spatial_correlation.tx = {{.i = 0, .j = 1, .re = 0.7, .im = 0.1}};
+    require(ocg::validate_config(f->config).empty(), "correlated fixture must validate");
+    f->prepare();
+    for (auto& sample : f->inputs[1]) sample = {1, 0};
+    f->matrix.lanes[0].taps[0].gain_db = -20;
+    f->matrix.lanes[2].taps[0].gain_db = -20;
+    f->apply();
+  }
+  for (int w = 0; w < 8; ++w) {
+    const auto expected = reference.run();
+    const auto actual = pruned.run();
+    require(pruned.processor->channel_state().window("rx").active_lanes == 2,
+            "two correlated edges remain active");
+    for (int row = 0; row < 2; ++row) {
+      require(ocg::power(expected[row][7]) > 1e-9, "the reference signal is present");
+      for (int i = 0; i < 8; ++i) {
+        require(std::abs(actual[row][i].i - expected[row][i].i) < 1e-6 &&
+                std::abs(actual[row][i].q - expected[row][i].q) < 1e-6,
+                "active edges retain the full correlated fading process");
+      }
+    }
+  }
+}
 
 std::vector<ocg::IqBuffer> delayed_output(int nt, int nr, double delay, ocg::Backend backend, bool scalar = false)
 {
@@ -401,6 +527,14 @@ void check_settings()
 int main()
 {
   try {
+    check_edge_pruning(ocg::Backend::Cpu);
+    check_edge_folding(ocg::Backend::Cpu);
+    check_correlated_edge_pruning(ocg::Backend::Cpu);
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+    check_edge_pruning(ocg::Backend::Cuda);
+    check_edge_folding(ocg::Backend::Cuda);
+    check_correlated_edge_pruning(ocg::Backend::Cuda);
+#endif
     for (const auto& [nt, nr] : {std::pair{1, 1}, {2, 1}, {1, 2}, {4, 1}, {1, 4}}) {
       check_unrelated_updates(nt, nr, ocg::Backend::Cpu);
       check_echoes(nt, nr, ocg::Backend::Cpu);

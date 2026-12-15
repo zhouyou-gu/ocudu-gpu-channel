@@ -498,20 +498,16 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
                                              LaneIdentity{.physical_link_key = lane.link_key}));
   }
 
-  // What a link's update means for this backend's signal-path state, applied
-  // to EVERY lane of the link in this window. The delay lines are per lane,
-  // but the decision was the link's.
-  for (std::size_t li = 0; li != window.links.size(); ++li) {
-    const WindowLink& link = window.links[li];
+  for (const auto& link : window.links) {
     link.runtime->fading.begin_slot();
-    if (!link.outcome.history_reset_required && !link.reactivated) {
-      continue;
-    }
-    for (std::size_t k = 0; k != inputs.size(); ++k) {
-      if (window.lanes[k].link != li) {
-        continue;
-      }
-      LinkState& state = *lane_states[k];
+  }
+  for (std::size_t k = 0; k != inputs.size(); ++k) {
+    const WindowLane& lane = window.lanes[k];
+    const WindowLink& link = window.links[lane.link];
+    LinkState& state = *lane_states[k];
+    // A structural update changes every delay line. A gap in one edge's
+    // history leaves the other edges' samples intact.
+    if (link.outcome.history_reset_required || lane.reactivated) {
       if (link.outcome.history_reset_required && !state.steps.empty()) {
         const ProfileShadow* profile = nullptr;
         if (link.runtime->live_matrix_profile_active) {
@@ -525,20 +521,14 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
                             state.steps.front().delay_line);
         }
       }
-      // A new tap layout and a link returning from pruning both leave samples
-      // in the delay lines that no longer belong to the lane's input history.
       for (auto& step : state.steps) {
         std::fill(step.delay_line.begin(), step.delay_line.end(), IqSample{});
       }
     }
-  }
-
-  // M3.3 -- generation pass. Every active lane's fading grid for this window
-  // is built here, before any lane is shaped, because the cross-lane step
-  // below needs all of a link's rows at once.
-  for (std::size_t k = 0; k != inputs.size(); ++k) {
-    if (window.lanes[k].active) {
-      refresh_lane_grids(*lane_states[k], *inputs[k].model, count, sample_rate_hz);
+    // Correlation mixes the whole vector of independent fading processes.
+    // Only active edges read IQ samples for channel processing.
+    if (lane.active || (link.runtime->active_lanes && !link.runtime->fading.mixing.empty())) {
+      refresh_lane_grids(state, *inputs[k].model, count, sample_rate_hz);
     }
   }
 
@@ -547,7 +537,7 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
   // covariance the topology declared. An iid link returns immediately and its
   // grids are not even read.
   for (const auto& link : window.links) {
-    if (link.active) {
+    if (link.runtime->active_lanes != 0) {
       link.runtime->fading.apply_mixing();
     }
   }

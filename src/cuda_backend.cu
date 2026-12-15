@@ -431,6 +431,8 @@ struct CudaSuperposeState {
   std::vector<int> host_step_meta;
   // Interference pruning compaction tables (allocated only when
   // runtime.prune_threshold_db is set).
+  // Active edges first, by RX row. Only grid generation reads the suffix
+  // containing the remaining members of partially active correlation groups.
   std::vector<int> host_active_edges;
   std::vector<int> host_active_src_index;
   std::vector<int> host_active_source_first_edge;
@@ -1362,9 +1364,7 @@ public:
       }
     }
 
-    // `window` holds what the channel state manager decided before this call:
-    // each link is active or pruned for all of its lanes, so pruned sources
-    // are never copied.
+    // A source is needed for channel processing if any of its edges is active.
     if (pruning) {
       for (const auto& link : window.links) {
         if (link.active_changed) {
@@ -1397,8 +1397,17 @@ public:
         }
         sp.host_active_row_begin[sp.rows] = static_cast<int>(sp.host_active_edges.size());
         for (std::size_t g = 0; g != sp.correlation_group_owner.size(); ++g) {
-          if (sp.correlation_group_owner[g]->prune_active) {
-            sp.host_active_group_indices.push_back(static_cast<int>(g));
+          if (sp.correlation_group_owner[g]->active_lanes == 0) {
+            continue;
+          }
+          sp.host_active_group_indices.push_back(static_cast<int>(g));
+          // Mixing requires a fresh independent grid for every member.
+          const auto& group = sp.host_correlation_groups[g];
+          for (int i = 0; i < group.n_lanes; ++i) {
+            const int k = group.edge_index[i];
+            if (!window.lanes[k].active) {
+              sp.host_active_edges.push_back(k);
+            }
           }
         }
         check(cudaMemcpyAsync(sp.device_active_row_begin, sp.host_active_row_begin.data(),
@@ -1434,12 +1443,13 @@ public:
       const WindowLink& window_link = window.links[window.lanes[k].link];
       PhysicalLinkRuntime& link = *window_link.runtime;
       const LinkSnapOutcome& outcome = window_link.outcome;
-      const bool reactivated = window_link.reactivated;
+      const bool reactivated = window.lanes[k].reactivated;
 
       // The device copy of a lane's taps is rebuilt when the taps changed and
-      // when the link returns from pruning. A pruned lane is left alone: its
-      // return rebuilds the copy from the state then in effect.
-      if ((outcome.taps_changed || reactivated) && window.lanes[k].active &&
+      // when this edge returns. Correlation also needs the current tap
+      // layout on pruned edges for the independent grids.
+      const bool needs_taps = window.lanes[k].active || link.control.correlation_declared;
+      if ((outcome.taps_changed || reactivated) && needs_taps &&
           sp.use_device_channel && sp.host_link_states[k].has_tdl) {
         ++device_state_refreshes;
         DeviceLinkState* d_state = sp.device_link_states + k;
@@ -1524,7 +1534,8 @@ public:
       }
     }
 
-    const int active_count = pruning ? static_cast<int>(sp.host_active_edges.size()) : link_count;
+    const int active_count = static_cast<int>(window.active_lanes);
+    const int grid_count = pruning ? static_cast<int>(sp.host_active_edges.size()) : link_count;
     const std::size_t active_num_sources =
         pruning ? sp.host_active_source_first_edge.size() : sp.num_sources;
     const int active_group_count = pruning ? static_cast<int>(sp.host_active_group_indices.size())
@@ -1676,6 +1687,13 @@ public:
       total_steps += nsteps;
     }
 
+    // A pruned edge has no delay-line update on the GPU. Its independent
+    // fading grid still follows the shared clock if a sibling uses it.
+    for (int a = active_count; a < grid_count; ++a) {
+      const auto& lane = window.lanes[sp.host_active_edges[a]];
+      sp.host_next_slot_start[a] = lane.state->link->clock.slot_start_samples + count;
+    }
+
     // A pruned lane's steps are not built. Its frequency offset is an
     // oscillator that keeps running, so the lane returns at the phase it would
     // have had: the same advance build_steps() makes for an active lane.
@@ -1748,7 +1766,7 @@ public:
       // The source samples are in their GPU rings already.
       if (active_count > 0) {
         check(cudaMemcpyAsync(sp.device_next_slot_start, sp.host_next_slot_start,
-                              static_cast<std::size_t>(active_count) * sizeof(unsigned long long),
+                              static_cast<std::size_t>(grid_count) * sizeof(unsigned long long),
                               cudaMemcpyHostToDevice, sp.stream),
               "cudaMemcpyAsync superpose next_slot_start H2D");
       }
@@ -1802,7 +1820,8 @@ public:
     if (sp.use_device_channel && active_count > 0) {
       launch_generate_fading_grid_kernel(sp.device_link_states,
                                          sp.device_fading_grid,
-                                         active_count,
+                                         sp.device_next_slot_start,
+                                         grid_count,
                                          static_cast<int>(count),
                                          static_cast<float>(sample_rate_hz),
                                          sp.stream,

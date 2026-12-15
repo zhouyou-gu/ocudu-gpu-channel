@@ -93,7 +93,7 @@ class ChannelProcessor {
 public:
   // `channel_state` is the channel state manager this processor reads its
   // channel state from: every physical link's values, pending channel
-  // updates, and the decision which links are active. See channel_state.h.
+  // updates, and the decision which edges are active. See channel_state.h.
   // The application owns it, and it must outlive the processor. A manager
   // serves one processor.
   explicit ChannelProcessor(ChannelStateManager& channel_state) : channel_state_(channel_state) {}

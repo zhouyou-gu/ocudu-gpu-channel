@@ -197,7 +197,8 @@ void ControlServer::run_telemetry_loop()
       } else {
         f << "null";
       }
-      f << "},"
+      f << ",\"active_lanes\":" << ts.active_lanes
+        << ",\"total_lanes\":" << ts.total_lanes << "},"
         << "\"warmup_until_slot\":" << ts.warmup_until_slot << ","
         << "\"warmup_event_seq\":" << ts.warmup_event_seq << ","
         << "\"warmup_profile_seqno\":" << ts.warmup_profile_seqno << ","

@@ -229,10 +229,13 @@ void refresh_all_taps_from_live(DeviceLinkState& s,
 // view -- correlation (M3.4) is a map ACROSS the lanes of a link, so the grid
 // has to exist as data between the two steps.
 //
+// next_slot_start holds the end of the window for each grid in launch
+// order, including pruned edges needed only for spatial correlation.
 // Launch: dim3(n_links), dim3(kDeviceMaxTaps) -- one thread per tap.
 void launch_generate_fading_grid_kernel(
     const DeviceLinkState* states,
     float* grid,
+    const unsigned long long* next_slot_start,
     int n_links,
     int count,
     float sample_rate_hz,

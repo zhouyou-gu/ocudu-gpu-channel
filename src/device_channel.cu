@@ -65,6 +65,7 @@ __device__ inline void fading_grid_shape(const DeviceLinkState* s, int count,
 __global__ void generate_fading_grid_kernel(
     const DeviceLinkState* __restrict__ states,
     float2* __restrict__ grid,
+    const unsigned long long* __restrict__ next_slot_start,
     int n_links,
     int count,
     float sample_rate_hz,
@@ -90,7 +91,7 @@ __global__ void generate_fading_grid_kernel(
   const float inv_sqrt_M = rsqrtf((float)kDeviceMaxFadingSubrays);
   // slot_start_t stays in double for the angle0 product; the float version is
   // only used for step_angle (small, no drift across grid points).
-  const double slot_start_t_d = (double)s->slot_start_samples / (double)sample_rate_hz;
+  const double slot_start_t_d = (double)(next_slot_start[a] - count) / (double)sample_rate_hz;
   const float grid_dt = (float)grid_stride / sample_rate_hz;
   constexpr double kTwoPiD = 6.28318530717958647692;
 
@@ -644,6 +645,7 @@ void refresh_all_taps_from_live(DeviceLinkState& s, int n_taps, const TapSpec* t
 void launch_generate_fading_grid_kernel(
     const DeviceLinkState* states,
     float* grid,
+    const unsigned long long* next_slot_start,
     int n_links,
     int count,
     float sample_rate_hz,
@@ -655,7 +657,7 @@ void launch_generate_fading_grid_kernel(
   }
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   generate_fading_grid_kernel<<<n_links, kDeviceMaxTaps, 0, s>>>(
-      states, reinterpret_cast<float2*>(grid), n_links, count, sample_rate_hz, active_edges);
+      states, reinterpret_cast<float2*>(grid), next_slot_start, n_links, count, sample_rate_hz, active_edges);
 }
 
 void launch_mix_fading_grid_kernel(

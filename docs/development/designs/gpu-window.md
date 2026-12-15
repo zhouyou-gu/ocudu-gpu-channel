@@ -22,7 +22,7 @@ uses its own sequence number with the same rings.
 2. The puller writes the TX ring. With separate GPU memory it finishes
    copying the new blocks, including the repeated prefix, before publishing
    the arrival clock. With direct mapped access the GPU reads TX storage.
-3. The manager uses all arrival clocks, including those of pruned links,
+3. The manager uses all arrival clocks, including those of pruned edges,
    the batch limit and RX space to select a window. The broker checks for
    sequence gaps. It leaves active samples in their rings.
 4. The filtering and delay history kernels use the original source index

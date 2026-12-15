@@ -29,6 +29,8 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 
 ## Architecture and Timing
 
+- Decide pruning and hysteresis independently for each TX/RX port pair. Preserve the shared channel update boundary and clock. Verify mixed active and pruned edges in the same receiving port and preserve active histories during reactivation.
+
 - Use the full terms “discrete GPU architecture” and “unified memory architecture” consistently in slide text, chart labels and notes. Keep CPU and GPU model names alongside platform comparisons.
 
 - Verify external OCUDU/ZMQ behavior against source, documentation or runtime evidence, and record the source for durable claims. Distinguish facts from project intent and inference.

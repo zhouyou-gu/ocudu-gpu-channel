@@ -10,7 +10,7 @@
 //     many samples it has,
 //   - which values each lane's model chain reads in this window,
 //   - whether a pending channel update takes effect in this window,
-//   - which physical links are active and which are pruned,
+//   - which edges are active and which are pruned,
 //   - the noise power that pruned lanes add to each RX port.
 //
 // A backend keeps only what its own signal path needs: delay lines, phase and
@@ -27,7 +27,7 @@
 // last two:
 //
 //   begin_window     decides the window's time from sample clocks, then takes
-//                    due channel updates, decides active links and marks the
+//                    due channel updates, decides active edges and marks the
 //                    needed lanes. It needs no samples. While the clocks
 //                    leave no time for a window it changes nothing, and the
 //                    broker calls it again once a clock has moved. The broker
@@ -144,6 +144,9 @@ struct LaneChannelState {
   PhysicalLinkRuntime* link = nullptr;
   int lane_index = 0;
   int lane_count = 1;
+  // Hysteresis belongs to this TX/RX port pair, even for a shared update.
+  bool prune_initialized = false;
+  bool prune_active = true;
 };
 
 // One input lane of a window, at the same index as the caller's input.
@@ -152,6 +155,7 @@ struct WindowLane {
   std::size_t link = 0; // index into ChannelWindow::links
   int rx_port = 0;
   bool active = true; // false: the lane is pruned in this window
+  bool reactivated = false; // clear only this lane's stale delay history
   // The window reads this lane's samples: the lane is active, or it is pruned
   // and its power goes into the noise. A caller reads the needed lanes only;
   // a lane that is not needed carries no samples. The broker still waits for
@@ -166,11 +170,7 @@ struct WindowLink {
   // log lines.
   const std::string* id = nullptr;
   LinkSnapOutcome outcome;
-  bool active = true;
-  // The link was pruned in the previous window and is active in this one. Its
-  // lanes' delay lines hold samples from before the gap and must be cleared.
-  bool reactivated = false;
-  // First decision for the link, or a change of its active flag.
+  // Any edge changed state, including swaps that leave the count unchanged.
   bool active_changed = false;
 };
 
@@ -290,7 +290,7 @@ public:
   // Then, for a window with samples, it takes due channel updates for every
   // physical link among `inputs`, once per link, copies changed link values
   // to that link's lanes (a lane that owns its tap 0 keeps it), and decides
-  // which links are active by comparing each link's stored gain with the
+  // which edges are active by comparing each edge's stored gain with the
   // threshold. Marks the lanes whose samples the window reads. Reads the
   // lanes' keys and RX ports, not their samples. `rows` is the node's RX port
   // count.

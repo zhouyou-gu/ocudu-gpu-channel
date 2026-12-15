@@ -5,7 +5,7 @@
 //   2. Static 1x1 multi-cell pruning accuracy, active_lanes accounting, and
 //      negative control (over-pruning a strong interferer changes output).
 //   3. All-edges-pruned zero output and receiver-model preservation.
-//   4. 2x2 MIMO physical-link pruning with CPU/CUDA parity across both RX rows.
+//   4. 2x2 MIMO edge pruning with CPU/CUDA parity across both RX rows.
 //   5. Dynamic path_loss_db and profile_swap transitions with hysteresis,
 //      re-activation delay-line reset, and CPU/CUDA parity.
 //   6. Residual AWGN folding (`prune_fold_to_awgn`) analytic variance check
@@ -792,7 +792,7 @@ void test_update_keeps_fixed_matrix_tap_weights()
     cfg.runtime.batch_samples_auto = false;
     cfg.runtime.batch_samples = kCount;
     cfg.runtime.queue_samples = kCount * 4;
-    cfg.runtime.prune_threshold_db = -60.0; // on, so the link's gain is in use
+    cfg.runtime.prune_threshold_db = -60.0; // all four edges stay active
     cfg.devices = {
         {.id = "g_p0", .sample_rate_hz = 23040000, .tx_endpoint = "t0", .rx_endpoint = "r0"},
         {.id = "g_p1", .sample_rate_hz = 23040000, .tx_endpoint = "t1", .rx_endpoint = "r1"},

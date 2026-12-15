@@ -1310,7 +1310,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       const ModelConfig* rx_model = node.rx_model;
 
       // The channel state manager decides each window of this node: its time,
-      // which update is in effect and which links are active. It needs no
+      // which update is in effect and which edges are active. It needs no
       // samples for that, only the node's clocks.
       ChannelStateManager& channel_state = channel_state_;
 

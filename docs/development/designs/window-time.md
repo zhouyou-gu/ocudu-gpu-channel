@@ -50,11 +50,11 @@ The node clock is the read position of every incoming edge of the node. An edge 
 
 When that leaves no samples, the call returns a window of length zero, says which kind of clock holds it, and changes nothing. The producer waits for one of its ring notifications and calls again.
 
-Otherwise the manager goes on as before: it takes the due channel updates, decides which links are active and marks the needed edges. The window it returns carries its start and its length.
+Otherwise the manager goes on as before: it takes the due channel updates, decides which edges are active and marks the needed edges. The window it returns carries its start and its length.
 
 | Order | Call | What it does |
 |----|----|----|
-| 1 | `ChannelStateManager::begin_window` | Decides the window's time from the node's clocks. Then takes due channel updates, decides active links and marks the needed edges. |
+| 1 | `ChannelStateManager::begin_window` | Decides the window's time from the node's clocks. Then takes due channel updates, decides active edges and marks the needed edges. |
 | | broker | Checks that every source still holds the first sample. Supplies sample ranges for CPU work. The [GPU locates active inputs](gpu-window.md) from the node clock and each TX ring’s capacity. |
 | 2 | `ChannelStateManager::fold` | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
 | 3 | `ChannelProcessor::process_window` | The backend calculates the active edges, sums them per RX port and applies the receiver model. |

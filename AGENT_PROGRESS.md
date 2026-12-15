@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- The CPU and CUDA backends on `main` prune each TX/RX port pair independently. The [manager design](docs/development/designs/channel-state-manager.md#the-pruning-decision) describes per-edge hysteresis and the shared clocks.
+
 - Commit `ffd517b` on `main` moves active input indexing to the GPU for broker windows. The [design](docs/development/designs/gpu-window.md) covers ownership, wraparound, and CPU power measurements.
 
 - Branch `feat/window-time` (from `f39bd8f`), merged into `main` and pushed on the user's word (2026-12-14), moves the window decision into the channel state manager, which times each window from sample clocks (user instruction, 2026-12-14). Output is bit-identical to `f39bd8f` on RTX 5090 and Spark.
@@ -104,6 +106,15 @@ The latest row covers `ffd517b` on RTX 5090. Synthetic broker checks do not esta
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### Per-edge pruning — 2026-12-15
+
+- The manager applies the threshold and hysteresis per TX/RX port pair. Shared updates and clocks remain per physical link.
+- CPU and CUDA preserve active histories and correlated fading under partial pruning. The 2×2 regression failed against the original implementation and passed after the change, including swaps, reactivation and noise folding.
+- Telemetry reports active and total edge counts per physical link. The gain summary retains the strongest RX row for compatibility.
+- The RTX 5090 passed all 17 CPU, CUDA and ThreadSanitizer tests and all nine GPU stages with zero receive starvations. Compute Sanitizer reported zero errors or leaks in the matrix test.
+- Of 162 fingerprints, 138 matched `bbd112e` and 24 changed across four multi-port pruning cases. All 27 CUDA comparisons matched between mapped and copied memory.
+- The strict documentation build and site checks passed. See `validation/edge-pruning-20261215/logs/` for local evidence.
 
 ### GPU window indexing — 2026-12-15
 
@@ -682,6 +693,8 @@ Historical ledgers:
 - [Sionna contributor at 066a702](archive/progress/AGENT_PROGRESS-ehs0-066a702.md).
 
 ## Next Resume Point
+
+- Per-edge pruning passed RTX 5090 validation. Two DGX Spark SSH attempts timed out, and live radio testing remains outstanding.
 
 - GPU window indexing is on `main` in `ffd517b`. Default RTX 5090 checks passed. Forced mapped memory missed two-cell timing, DGX Spark SSH timed out, and live radios remain untested.
 

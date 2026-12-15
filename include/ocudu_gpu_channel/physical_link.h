@@ -183,10 +183,9 @@ struct PhysicalLinkRuntime {
   std::vector<double> lane_gain;
   double gain_db = 0.0;
 
-  // Interference pruning: whether the link is active. Decided in the link's
-  // first window and again in every window in which an update takes effect.
-  bool prune_initialized = false;
-  bool prune_active = true;
+  // Summaries for telemetry and spatial correlation. Decisions live on lanes.
+  std::size_t active_lanes = 0;
+  std::size_t total_lanes = 0;
 };
 
 // What changed for a link at the start of a window, for the caller to apply to
@@ -354,7 +353,9 @@ inline void complete_physical_link(PhysicalLinkRuntime& link, const std::string&
     ts.matrix_profile_active = link.live_matrix_profile_active;
     ts.nt = link.control.nt_hint;
     ts.nr = link.control.nr_hint;
-    ts.active = link.prune_active;
+    ts.active = link.active_lanes != 0;
+    ts.active_lanes = link.active_lanes;
+    ts.total_lanes = link.total_lanes;
     ts.gain_db = link.gain_db;
     ts.warmup_until_slot = link.warmup_until_slot;
     if (warmup_begin_unix_ns != 0) {
