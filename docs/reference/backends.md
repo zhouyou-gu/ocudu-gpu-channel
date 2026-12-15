@@ -6,7 +6,7 @@
 
 ## The staged buffer — packing N edges for one H2D
 
-"Staged" is the word for what the broker hands to the GPU each serve. By the time the broker reaches this stage, [Signal alignment and time discipline](../concepts/timing.md#alignment) has already guaranteed that the `N` per-edge sample arrays are **time-aligned** — every edge's sample at index `idx` represents the same source-time instant, and every array has the same length `serve`. (If a per-edge leading `tdl` step applies, either `apply_channel_kernel` on device or `stage_link()` on host has already run that step's multi-tap convolution + optional Jakes fading using the per-edge `delay_line` ring for cross-slot history — see [The channel — applied per edge (device kernel by default, host fallback)](device-pipeline.md#kernels) for which path runs when.) **Staging is purely a packing step** — it takes those `N` aligned, delay-applied arrays and concatenates them back-to-back into one pinned buffer (`host_staged`) so a **single** `cudaMemcpyAsync` ships the whole block. The kernel then addresses any edge's any sample with one formula: `staged[k·count + idx]` = edge `k`'s sample `idx`.
+The staged buffer holds one row of channel output per active edge before superposition. On the GPU path, each edge reads its TX port’s [ring](#gpu-ring) at the receiving node’s [sample clock](../concepts/timing.md#alignment). The filter writes directly into the staged buffer on the GPU. The packing and transfer below apply to channels that use host staging.
 
 ```{raw} html
 <div class="legacy-diagram"><div class="stage-fig">
@@ -94,8 +94,8 @@ The pruning result is per node and per link. `ChannelStateManager::window(node)`
 With copied host memory (`cuda_host_memory: copy`, the default on a discrete GPU), the input samples of every node on the device kernel path reach the GPU through GPU rings. A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. The broker registers one for every TX port that such a node has an edge from (`ChannelProcessor::reads_gpu_ring`, `register_gpu_ring`). There is no switch and no second path: such a node has no other input.
 
 - **Puller.** After a message is in the TX ring, the port's puller copies it to the GPU ring on the GPU ring's own CUDA stream and waits for the copy (`copy_to_gpu_ring`). Only then do the producers count the samples as available.
-- **Producer.** A node's window is read at the node clock, on every source ring. It is read in place: the TX ring has a wrap extension, storage past its end that repeats its first samples, so a window that wraps is still one block, in the TX ring and in the GPU ring. The extension is as long as the longest window.
-- **Backend.** The call fills the source pointer table of the device kernels with pointers into the GPU rings. It packs nothing and copies no input samples. Step tables, the per-source power for `snr_db` noise, and the output copy stay in the call.
+- **Producer.** The producer checks that every source still holds the window selected by the channel state manager. It supplies samples for noise folding and leaves active GPU inputs in their rings.
+- **Backend.** At startup the backend records each TX ring’s address and capacity. The [GPU kernels](../development/designs/gpu-window.md) use the window’s starting sequence number to index each ring. A repeated prefix makes the samples contiguous when a window crosses the ring boundary. SNR-based noise still uses a CPU power measurement.
 
 A TX port that feeds several receiving nodes is copied once per message, not once per node and window. Pruning does not save the copy of a pruned source, because the puller copies before any node decides.
 
@@ -109,7 +109,7 @@ What is refused, by name:
 
 - A node on the device kernel path with more than 128 source ports under copied host memory, at start. 128 is the size of the source pointer table.
 - `OCG_BROKER_FEWER_COPIES=0` when the broker has a GPU ring, at start. That knob copies windows out of the TX rings, and a GPU ring holds samples only at the positions of its TX ring.
-- A window whose input samples lie in no GPU ring, in the call. A caller that drives a processor without the broker registers its input buffers and copies them first. The tests do this through `ocgtest::run_window` (`tests/core/test_processors.h`); the bench and the fingerprint tool keep one buffer per TX port.
+- A direct client’s input span outside all registered GPU rings. Clients supplying spans register and copy their buffers first. The broker and fingerprint tool instead bind the ring storage at startup.
 
 The broker prints `event=gpu_ring ports=<n>` at start and `event=gpu_ring_copy_summary` per TX port at shutdown: the count and the percentiles of the time one message took to copy.
 

@@ -4,6 +4,8 @@
 
 ## Repository State
 
+- Commit `ffd517b` on `main` moves active input indexing to the GPU for broker windows. The [design](docs/development/designs/gpu-window.md) covers ownership, wraparound, and CPU power measurements.
+
 - Branch `feat/window-time` (from `f39bd8f`), merged into `main` and pushed on the user's word (2026-12-14), moves the window decision into the channel state manager, which times each window from sample clocks (user instruction, 2026-12-14). Output is bit-identical to `f39bd8f` on RTX 5090 and Spark.
 
 - Branch `feat/gpu-ring-default` (from `d90fc59`), merged into `main` and pushed on the user's word (2026-12-11), makes GPU rings the only input of copied host memory on the device kernel path and removes `runtime.cuda_gpu_ring` (user instruction, 2026-12-11). Fingerprints are identical to `d90fc59`.
@@ -72,10 +74,11 @@
 
 ## Validation Record
 
-The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are historical. Synthetic broker checks do not establish live-radio or hardware qualification.
+The latest row covers `ffd517b` on RTX 5090. Synthetic broker checks do not establish live-radio or hardware qualification.
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| GPU window indexing, 2026-12-15 | RTX 5090 passed 17/17 each for CPU, ThreadSanitizer and CUDA, 9/9 functional stages with both memory settings, and 162/162 fingerprints against `c7c3ed7`. | Forced mapped memory missed two-cell timing. Spark SSH timed out. |
 | Window time decided by the channel state manager, 2026-12-14, `feat/window-time` | RTX 5090: CPU CTest 17/17, ThreadSanitizer 17/17, CUDA CTest 17/17, GPU sequence passed with GPU rings required and with mapped host memory, 162 fingerprints and the relay stream hash equal `f39bd8f`. Spark: CTest 16/17 in the CUDA and CPU builds against 15/16 at the base, fingerprints identical, relay stream hash equal, GPU sequence passed mapped and copied. | `cpu_parallel` fails in every Spark build, at the base too (#13). No live radio run. Evidence in ignored `validation/window-time-20261214/`. |
 | GPU ring as the single copy-mode input, 2026-12-11, `feat/gpu-ring-default` | RTX 5090: CPU CTest 16/16, ThreadSanitizer 16/16, CUDA CTest 16/16, GPU sequence 9/9 with GPU rings required, 135 fingerprints equal `d90fc59`, 27/27 mapped cases equal. Spark, final tree: CTest 16/16 in the CUDA builds and 15/16 in the CPU builds, for base and new alike; fingerprints identical; 27/27 copied cases equal; GPU sequence passed mapped and copied. | `cpu_parallel` fails in the Spark CPU builds (#13). No live radio run. |
 | GPU ring per TX port, 2026-12-11, `proto/gpu-ring` | RTX 5090: CPU/CUDA CTest 16/16 each, ThreadSanitizer 16/16, GPU sequence passed with the option off and on, 135 default fingerprints equal `cacb1b9`, 27/27 GPU ring fingerprints equal default CUDA. Spark: CTest 15/16 each, same fingerprint results, GPU sequence passed off and on | ThreadSanitizer does not reach the CUDA-only path; no live radio run; Spark `cpu_parallel` fails as on `cacb1b9`; the option is slower than mapped memory on the Spark; [report](docs/reports/performance/2026-12-11-gpu-ring/README.md) |
@@ -101,6 +104,15 @@ The latest row covers combined-tree checks on RTX 5090 and Spark; other rows are
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### GPU window indexing — 2026-12-15
+
+- The broker binds each receiving node’s source rings before starting workers. Producers check retention and supply samples for CPU work. Active GPU inputs use no per-edge CPU sample ranges or scratch buffers.
+- The filter and delay history kernels use the manager’s 64-bit window start and each source ring’s capacity. Pruning preserves the original source index. The backend reads host samples for SNR-based power estimates.
+- The fingerprint tool now exercises wraparound. The broker tests cover unequal capacities, pruning, reactivation, SNR, noise folding and a stalled cell. The regression caught deliberately truncated indices and a missing storage check in separate builds.
+- NVIDIA Compute Sanitizer found no errors or leaks in `gpu_indexed_windows`. The strict documentation build passed. Evidence is in `validation/gpu-window-20261215/logs/`.
+- The [two-cell timing check](docs/development/designs/gpu-window.md#two-cell-timing-check) recorded zero receive starvations with default GPU memory. Forced mapped memory missed strict timing on both `c7c3ed7` and `ffd517b`.
+- Removed stale generated HTML and caches, corrected comments on ring access, and verified that executable code matched the tested version. The site checker found no errors across 144 pages and 25,671 links.
 
 ### Window time decided by the channel state manager — 2026-12-14
 
@@ -670,6 +682,8 @@ Historical ledgers:
 - [Sionna contributor at 066a702](archive/progress/AGENT_PROGRESS-ehs0-066a702.md).
 
 ## Next Resume Point
+
+- GPU window indexing is on `main` in `ffd517b`. Default RTX 5090 checks passed. Forced mapped memory missed two-cell timing, DGX Spark SSH timed out, and live radios remain untested.
 
 Window time: branch `feat/window-time` is merged into `main` and pushed on the user's word (2026-12-14), with every check passed on RTX 5090 and Spark. No live radio run has used it.
 

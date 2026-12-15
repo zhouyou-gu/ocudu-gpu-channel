@@ -55,7 +55,7 @@ Otherwise the manager goes on as before: it takes the due channel updates, decid
 | Order | Call | What it does |
 |----|----|----|
 | 1 | `ChannelStateManager::begin_window` | Decides the window's time from the node's clocks. Then takes due channel updates, decides active links and marks the needed edges. |
-| | broker | Reads the needed edges at the window's start, for the window's length. |
+| | broker | Checks that every source still holds the first sample. Supplies sample ranges for CPU work. The [GPU locates active inputs](gpu-window.md) from the node clock and each TX ring’s capacity. |
 | 2 | `ChannelStateManager::fold` | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
 | 3 | `ChannelProcessor::process_window` | The backend calculates the active edges, sums them per RX port and applies the receiver model. |
 | 4 | `ChannelStateManager::complete_window` | Raises every link's clock and the node clock by the window's length. Sizes warmup and publishes telemetry. |

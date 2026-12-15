@@ -57,7 +57,7 @@ A matrix channel is a statement about simultaneity: every coefficient of `H` rel
 The per-slot data path splits into three thread roles, `nodes + 2 × ports` in total:
 
 - **A puller per port** drains its peer's TX into that port's ring. Unchanged from Parts III–IV.
-- **A producer per radio node** takes the serve window **once** from the channel state manager, which decides it from the node's sample clocks, reads every incoming lane at that window's time, calls the channel exactly once, paces to the node sample rate, and pushes each output row into its RX port's ring.
+- **A producer per radio node** submits the common window selected by the channel state manager. The [GPU](../development/designs/gpu-window.md) indexes all active inputs at that window’s start. The producer paces the output and publishes each row to its RX port’s ring.
 - **A REP worker per port** owns only the socket state machine: receive a request, pop one window, reply. It selects nothing.
 
 The window choice moving out of the request-driven thread is the whole point. In the single-antenna design each destination's server thread picked its own window at its own instant; with two such threads owning the two rows of one radio, they could pick different counts and drift apart permanently. With one node clock and one producer per node there is no second thread that *could* take a different window, so sibling ports consuming different sample ranges is not a state the design can reach.

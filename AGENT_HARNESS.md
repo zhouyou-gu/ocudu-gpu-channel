@@ -36,6 +36,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Prefer configurable topologies and per-edge models. Assume a single link only when the task requires it.
 - Follow the srsRAN GRC broker: independent per-direction REQ pullers and REP servers with symmetric throttling. Hold requests until processed IQ exists; never zero-fill replies.
 - The broker moves IQ samples and decides nothing about a window. The channel state manager decides each window from sample clocks, and the broker passes it no sample count (user decision, 2026-12-14).
+- Bind TX rings once for GPU filtering. Index each source on the GPU from the receiving node’s window start and the ring’s logical capacity. Keep CPU sample access for power measurements and paths that process IQ on the host.
 - End a window where the samples end. A fixed window dead-locks lock-step radios whose lead is shorter than the window.
 - Keep one time per radio node: read every incoming edge at the node clock, and stop the run on a sequence gap instead of moving one edge.
 - Bound immediate catch-up credit to one publication unit; limit sustained recovery separately from the retained clock delay, and account at actual publication after late wakes.

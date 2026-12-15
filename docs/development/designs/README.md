@@ -7,6 +7,7 @@ Proposals are not shipping contracts. Buffered Sionna CIR and the original in-pr
 
 channel-state-manager
 window-time
+gpu-window
 gpu-ring
 sionna-live-channel
 cmx500-x310-srsue-feasibility

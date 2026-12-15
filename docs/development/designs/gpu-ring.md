@@ -21,21 +21,22 @@ A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's rin
 | `reads_gpu_ring(node)` | broker start | True for a node on the device kernel path under copied host memory. The broker gives a GPU ring to every TX port that such a node has an edge from. |
 | `register_gpu_ring(storage)` | broker start | Pins the TX ring's storage, allocates GPU memory of the same size and creates one CUDA stream for the copies. |
 | `copy_to_gpu_ring(samples)` | puller | Copies one block of the TX ring's storage to the same position of the GPU ring and waits for the copy. |
-| `gpu_sequence` of a port | puller writes, producers read | The sequence number up to which the port's samples are in the GPU ring. A producer takes it as the end of the samples it may use. |
-| `process_window` | producer | Fills the source pointer table of the device kernels with pointers into the GPU rings. It packs nothing and copies no input samples. |
+| Arrival clock | puller writes, manager reads | Counts samples available in the TX ring and its GPU copy. |
+| `bind_tx_rings(node, lanes)` | broker start | Records the address and logical capacity of each source ring once per receiving node. |
+| `process_window` | producer | Gives the GPU the node’s starting sequence number and the ring table. The filtering and delay history kernels locate each source window. |
 | `release_gpu_rings()` | broker end | Frees the GPU rings before the TX rings are freed. |
 
 ### Order in the puller
 
 1. The message is pushed into the TX ring under the ring's mutex. `IqRing::stored()` names the blocks of storage the message now occupies, with their repeats in the wrap extension.
 2. Each block is copied to the GPU ring. The call returns when the samples are in GPU memory.
-3. `gpu_sequence` is set to the ring's frontier, and the consuming producers are notified.
+3. The puller advances the arrival clock to the end of the message and notifies the producers.
 
 A producer therefore never opens a window on samples that are not yet in the GPU ring. Only the puller frees storage of its TX ring, so the blocks it copies stay in place.
 
 ### The window of a node
 
-A node's window starts at the node clock on each source ring and has the node's own sample count ([Window time](window-time.md)). The backend finds the GPU ring by the address of the window's samples and adds the same offset to the GPU ring's start. Two nodes that read one TX port read two ranges of one GPU ring.
+The [channel state manager](window-time.md) selects the starting sequence number and length for each receiving node. The [GPU](gpu-window.md) locates the first sample at `start % capacity` in each source ring. Receivers sharing a TX port use the same ring with their own start and length.
 
 ### What stays on the CPU
 
@@ -43,13 +44,13 @@ The TX ring stays the reference copy. Noise folding, the per-source power for `s
 
 ### Nodes without GPU ring input
 
-- With mapped host memory (`cuda_host_memory: zero_copy`, or `auto` on an integrated GPU) the kernels read the TX ring in place. No node reads a GPU ring, and the backend refuses to register one.
-- A node on host staging shapes its input on the CPU and reads the TX ring. A TX port that feeds only such nodes has no GPU ring. A TX port that feeds both kinds of node has one, and every node that reads the port takes `gpu_sequence` as the end of its samples.
+- With mapped host memory the kernels index the TX ring directly where the device supports direct access. Otherwise the backend packs windows in mapped memory. Neither path allocates a separate GPU ring.
+- A node on host staging reads the TX ring on the CPU. When a TX port also feeds a GPU ring, all its readers wait for the arrival clock to advance after the copy.
 - The CPU backend has no GPU memory and no GPU ring.
 
 ### Callers without a broker
 
-A node that reads GPU rings refuses a window whose input samples lie in no GPU ring. A caller that drives a processor directly therefore registers its input buffers and copies them before each window. The tests use `ocgtest::run_window`; the bench and the fingerprint tool keep one buffer per TX port, as the broker keeps one TX ring.
+A direct client that supplies sample ranges registers its TX buffers and copies them before processing. The backend rejects ranges outside the registered buffers. The fingerprint tool uses the same ring bindings as the broker and chooses a capacity of one batch plus one sample to exercise wraparound.
 
 ## Limits
 
@@ -63,6 +64,7 @@ A node that reads GPU rings refuses a window whose input samples lie in no GPU r
 ## Checks
 
 - `tests/core/test_ring.cpp`: random pushes, views and discards on rings with a wrap extension, against a second buffer that is updated only through `stored()`.
-- `tests/core/test_broker.cpp`, `gpu_ring_relay_bit_identical` (CUDA build): the relayed stream with copied host memory and GPU rings equals the stream with mapped host memory, over windows that wrap in the TX rings, for a topology with every node on the device kernel path and for one with a node on host staging. The same scenario checks which nodes read GPU rings, that a window with input outside every GPU ring is refused, and that `OCG_BROKER_FEWER_COPIES=0` is refused.
+- In `tests/core/test_broker.cpp`, `gpu_indexed_windows` compares indexed reads with independently generated windows across ring boundaries, pruning and reactivation. It uses unequal capacities and a 64-bit starting index.
+- `gpu_ring_relay_bit_identical` compares the relayed IQ with copied and mapped host memory for two 2×2 nodes and a topology with host staging. The broker also checks source retention during noise folding in `pruned_links_are_still_waited_for`.
 - `scripts/remote/fingerprint.sh`: on a discrete GPU every CUDA case reads its input from GPU rings. `FINGERPRINT_HOST_MEMORY=zero_copy` adds the same cases with mapped host memory, and on an integrated GPU `FINGERPRINT_HOST_MEMORY=copy` adds them with GPU rings.
 - `scripts/remote/gpu-test-sequence.sh` with `GPU_SEQUENCE_GPU_RING=1`: every relay stage but the AWGN stage must set GPU rings up and copy messages to them.

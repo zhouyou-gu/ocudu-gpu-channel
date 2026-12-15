@@ -26,6 +26,8 @@ Format: one entry per line, `Word: short description.`
 - slot: an interval that a radio uses to organize when it sends and receives signals.
 - buffer: memory that holds data until it is needed.
 - ring: a buffer that reuses its space by returning to the beginning after reaching the end.
+- ring capacity: the number of distinct samples a ring holds before it reuses its first position.
+- wrap extension: storage after a ring that repeats its first samples so a group crossing the end stays together in memory.
 - sequence number: a sample's increasing write count, independent of where the sample sits in a ring.
 - cursor: the sequence number of the next sample to read from a ring.
 - window: consecutive samples selected by their starting position and count.
@@ -52,6 +54,7 @@ Format: one entry per line, `Word: short description.`
 - TX port: a port through which a radio sends its IQ stream.
 - RX port: a port through which a radio receives its IQ stream.
 - GPU ring: a ring in GPU memory that holds the samples of a TX port's ring at the same positions.
+- TX ring binding: the address and capacity recorded for a TX port’s ring before the GPU reads samples from it.
 - radio node: a radio's group of ports sharing a sample rate and sample epoch.
 - gNB: a radio node serving as a base station in a mobile network.
 - UE: a radio node using the mobile network, such as a phone.
@@ -82,7 +85,7 @@ Format: one entry per line, `Word: short description.`
 - channel matrix: complex weights arranged by RX-port row and TX-port column for a stated tap and time.
 - broker: the program that exchanges IQ streams with radio nodes and applies channel models.
 - puller: a broker thread that requests IQ samples from a TX port and writes them to a ring.
-- producer: a broker thread that reads each window the channel state manager decides for a radio node and produces the IQ streams for the node's RX ports.
+- producer: a broker thread that submits the window selected by the channel state manager to the backend and publishes the resulting IQ samples to the node’s RX ports.
 - REP worker: a broker thread that answers an RX port's requests using samples already written to its ring.
 - pacing: control of sample release times to match the sample rate.
 - look-ahead margin: the maximum processed IQ samples held ready for RX-port requests, measured as represented signal time.
