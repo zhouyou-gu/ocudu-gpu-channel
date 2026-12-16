@@ -1002,6 +1002,117 @@ int main()
       }
     }
 
+    // (g2) Manager-promoted 4x4 correlated MIMO parity + runtime correlation_swap
+    // (iid -> complex Kronecker -> rank-1 singular rho=1 -> iid) across all 4 RX rows.
+    {
+      ocg::ModelConfig m;
+      m.id = "tdl_cuda_corr_4x4";
+      ocg::ModelStep step;
+      step.type = ocg::ModelStepType::Tdl;
+      step.taps = {ocg::TapSpec{.delay_samples = 0.0, .gain_db = 0.0, .phase_rad = 0.0},
+                   ocg::TapSpec{.delay_samples = 1.5, .gain_db = -3.0, .phase_rad = 0.25},
+                   ocg::TapSpec{.delay_samples = 3.0, .gain_db = -6.0, .phase_rad = -0.4}};
+      step.taps_declared = true;
+      step.fading_enabled = true;
+      step.fading_f_d_max_hz = 80.0;
+      step.fading_grid_us = 0.5;
+      step.fading_spectrum = ocg::FadingSpectrum::Jakes;
+      m.chain.push_back(step);
+      m.spatial_correlation.declared = true;
+      m.spatial_correlation.kind = ocg::SpatialCorrelationKind::Iid;
+
+      constexpr std::size_t batch = 64;
+      constexpr std::uint64_t rate = 23040000;
+      ocg::TopologyConfig cfg;
+      cfg.runtime.backend = ocg::Backend::Cuda;
+      cfg.runtime.batch_samples_auto = false;
+      cfg.runtime.batch_samples = batch;
+      cfg.runtime.queue_samples = batch * 8;
+      int port = 8560;
+      ocg::RadioNodeConfig gnb{.id = "gnb"};
+      ocg::RadioNodeConfig ue{.id = "ue"};
+      for (int p = 0; p != 4; ++p) {
+        const std::string g_id = "gnb4_p" + std::to_string(p);
+        const std::string u_id = "ue4_p" + std::to_string(p);
+        cfg.devices.push_back({.id = g_id, .sample_rate_hz = rate,
+                               .tx_endpoint = "tcp://127.0.0.1:" + std::to_string(port++),
+                               .rx_endpoint = "tcp://127.0.0.1:" + std::to_string(port++)});
+        cfg.devices.push_back({.id = u_id, .sample_rate_hz = rate,
+                               .tx_endpoint = "tcp://127.0.0.1:" + std::to_string(port++),
+                               .rx_endpoint = "tcp://127.0.0.1:" + std::to_string(port++)});
+        gnb.tx_ports.push_back(g_id);
+        gnb.rx_ports.push_back(g_id);
+        ue.tx_ports.push_back(u_id);
+        ue.rx_ports.push_back(u_id);
+      }
+      cfg.radio_nodes = {gnb, ue};
+      cfg.links = {{.from = "gnb", .to = "ue", .model = m.id},
+                   {.from = "ue", .to = "gnb", .model = m.id}};
+      cfg.models.emplace(m.id, m);
+      require(ocg::validate_config(cfg).empty(), "4x4 manager-promoted correlation topology validates");
+      const auto resolved = ocg::resolve_topology(cfg);
+
+      std::vector<ocg::IqBuffer> per_tx(4, ocg::IqBuffer(batch));
+      for (std::size_t p = 0; p != 4; ++p) {
+        for (std::size_t n = 0; n != batch; ++n) {
+          per_tx[p][n] = {static_cast<float>(std::cos((0.05 + 0.03 * p) * n)),
+                          static_cast<float>(std::sin((0.04 + 0.02 * p) * n))};
+        }
+      }
+      std::vector<ocg::SuperpositionInput> lanes;
+      for (const auto& lane : resolved.lanes) {
+        if (lane.dst_node != "ue") continue;
+        lanes.push_back({.link_key = lane.key,
+                         .model = ocg::find_model(cfg, lane.model_id),
+                         .samples = std::span<const ocg::IqSample>(
+                             per_tx[static_cast<std::size_t>(lane.tx_port)]),
+                         .rx_port = lane.rx_port,
+                         .tx_port = lane.tx_port});
+      }
+
+      ocgtest::CpuProcessor cpu;
+      cpu.prepare(cfg);
+      auto cuda = ocgtest::create_processor(cfg);
+      const std::string link_id = ocg::link_key({.from = "gnb", .to = "ue", .model = m.id});
+
+      const auto apply_swap = [&](const std::string& json) {
+        const auto r_cpu = cpu.channel_state().handle_update(json);
+        const auto r_gpu = cuda->channel_state().handle_update(json);
+        require(r_cpu.find("\"ok\":true") != std::string::npos, "CPU 4x4 correlation_swap accepted");
+        require(r_gpu.find("\"ok\":true") != std::string::npos, "CUDA 4x4 correlation_swap accepted");
+      };
+      const auto check_slot = [&](const char* label) {
+        std::vector<ocg::IqBuffer> cpu_bufs(4, ocg::IqBuffer(batch));
+        std::vector<ocg::IqBuffer> gpu_bufs(4, ocg::IqBuffer(batch));
+        std::span<ocg::IqSample> cpu_rows[4] = {cpu_bufs[0], cpu_bufs[1], cpu_bufs[2], cpu_bufs[3]};
+        std::span<ocg::IqSample> gpu_rows[4] = {gpu_bufs[0], gpu_bufs[1], gpu_bufs[2], gpu_bufs[3]};
+        ocgtest::run_window(cpu, "ue", lanes, nullptr, rate,
+                            std::span<std::span<ocg::IqSample>>(cpu_rows));
+        ocgtest::run_window(*cuda, "ue", lanes, nullptr, rate,
+                            std::span<std::span<ocg::IqSample>>(gpu_rows));
+        for (int r = 0; r != 4; ++r) {
+          require_near_buffer(cpu_bufs[static_cast<std::size_t>(r)],
+                              gpu_bufs[static_cast<std::size_t>(r)], label);
+        }
+      };
+
+      // Phase 0: initial iid fast path
+      check_slot("4x4 correlated parity: initial iid");
+      // Phase 1: complex Kronecker (both RX and TX correlated)
+      apply_swap(R"({"type":"correlation_swap","link_id":")" + link_id +
+                 R"(","kind":"kronecker","rx":[{"i":0,"j":1,"re":0.5,"im":0.2},{"i":1,"j":2,"re":0.4,"im":-0.1},{"i":2,"j":3,"re":0.3,"im":0.15}],"tx":[{"i":0,"j":1,"re":0.6,"im":-0.1},{"i":2,"j":3,"re":0.5,"im":0.0}]})");
+      check_slot("4x4 correlated parity: complex Kronecker swap");
+      require(cuda->last_timings().device_state_refreshes == 0,
+              "4x4 correlation_swap must not rebuild device tap state");
+      // Phase 2: rank-deficient singular correlation (rho = 1 on RX pair 0-1)
+      apply_swap(R"({"type":"correlation_swap","link_id":")" + link_id +
+                 R"(","kind":"kronecker","rx":[{"i":0,"j":1,"re":1.0,"im":0.0}]})");
+      check_slot("4x4 correlated parity: singular rho=1 Kronecker swap");
+      // Phase 3: return to iid
+      apply_swap(R"({"type":"correlation_swap","link_id":")" + link_id + R"(","kind":"iid"})");
+      check_slot("4x4 correlated parity: return to iid");
+    }
+
     // (f) M2.4 -- fading parity with lanes. Test (e) has one lane, so it says
     // nothing about whether the two backends agree on which realisation each
     // lane of a link gets, and that is exactly what M2.2 moved: both now

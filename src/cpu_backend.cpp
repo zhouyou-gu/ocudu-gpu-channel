@@ -219,25 +219,8 @@ void CpuChannelProcessor::prepare(const TopologyConfig& config)
     if (model == nullptr) {
       continue;
     }
-    auto& fading = channel_state_.link(group.physical_link_key).fading;
-    fading.lanes = group.nt * group.nr;
-    fading.mixing.clear();
-    if (!model->spatial_correlation.declared ||
-        model->spatial_correlation.kind == SpatialCorrelationKind::Iid) {
-      continue; // iid links skip the mixing entirely
-    }
-    std::vector<CplxD> mixing;
-    std::string error;
-    if (!lane_mixing_matrix(model->spatial_correlation, group.nt, group.nr, mixing, error)) {
-      // validate_config runs the same factorisation, so reaching here means a
-      // programmatic config that never went through it.
-      throw std::runtime_error("link " + group.physical_link_key + ": " + error);
-    }
-    fading.mixing.assign(mixing.size(), std::complex<float>{0.0F, 0.0F});
-    for (std::size_t k = 0; k != mixing.size(); ++k) {
-      fading.mixing[k] = std::complex<float>(static_cast<float>(mixing[k].real()),
-                                             static_cast<float>(mixing[k].imag()));
-    }
+    channel_state_.load_correlation(group.physical_link_key, model->spatial_correlation,
+                                    group.nt, group.nr);
   }
 
   // Receiver-model state, one entry per output ROW. Sibling rows must not share

@@ -149,6 +149,10 @@ struct LaneChannelState {
   // Cache the last decision to detect a change in the active edge set.
   bool prune_initialized = false;
   bool prune_active = true;
+  // Manager-derived lower-triangular spatial correlation weight row for this
+  // edge (count == 0 for iid links). Updated at prepare via load_correlation()
+  // and at runtime whenever a correlation_swap takes effect on the link.
+  EdgeCorrelationWeights corr_weights;
 };
 
 // One input lane of a window, at the same index as the caller's input.
@@ -250,6 +254,13 @@ public:
   // the first window finds no update.
   static void load_lane(LaneChannelState& lane, const MutableParams& configured,
                         const ModelConfig& model, int rx_port, bool fixed_matrix);
+
+  // Validates and factorizes a link's configured spatial correlation (LDL^H
+  // Kronecker factor L = M_rx (x) M_tx) inside the manager and derives each
+  // registered lane's lower-triangular weight row {L_{l,0}, ..., L_{l,l}}.
+  // For iid links, clears the mixing matrix so edges stay on the iid fast path.
+  void load_correlation(const std::string& physical_link_key,
+                        const SpatialCorrelationConfig& correlation, int nt, int nr);
 
   // Returns the physical link, creating it on first use.
   PhysicalLinkRuntime& link(const std::string& physical_link_key);
