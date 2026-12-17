@@ -1,0 +1,199 @@
+#include "ocudu_gpu_channel/backend.h"
+#include "ocudu_gpu_channel/channel_state.h"
+#include "ocudu_gpu_channel/config.h"
+#include "ocudu_gpu_channel/processing.h"
+#include "ocudu_gpu_channel/ring.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using namespace ocg;
+
+void require(bool condition, const char* message)
+{
+  if (!condition) throw std::runtime_error(message);
+}
+
+// Feed two TX rings independently. The stream backend uses the CPU-selected
+// length as a reference for both the common sample range and the actual IQ.
+std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = false)
+{
+  constexpr std::size_t batch = 769;
+  constexpr std::size_t limit = 257;
+  auto cfg = load_config_file(path);
+  cfg.runtime.batch_samples_auto = false;
+  cfg.runtime.batch_samples = batch;
+  cfg.runtime.cuda_host_memory = CudaHostMemory::Copy;
+  cfg.runtime.prune_threshold_db = -10;
+  cfg.runtime.cuda_launcher = device_launch ? CudaLauncher::Gpu : CudaLauncher::Cpu;
+  if (graph) cfg.runtime.cuda_graph_window_samples = limit;
+  // The fractional delay reads across internal graph boundaries.
+  cfg.models.at("flat").chain.front().taps.front().delay_samples = 0.5;
+
+  IqRing rings[2];
+  SampleClock arrival[2]{}, delivery[2]{};
+  ChannelStateManager state;
+  state.configure_updates({.logger = [](std::string_view) {}});
+  auto proc = create_channel_processor(cfg, state);
+  require(proc->reads_gpu_ring("a") && proc->selects_gpu_window("a") == graph,
+          "unexpected GPU window selection");
+  const auto history = proc->tx_history_samples();
+  for (auto& ring : rings) {
+    ring.reset(history + batch * 2 + 17, batch);
+    proc->register_gpu_ring(ring.storage());
+  }
+  std::vector<SuperpositionInput> inputs;
+  std::vector<TxRingBinding> bindings;
+  for (const auto& lane : resolve_topology(cfg).lanes) {
+    if (lane.dst_node != "a") continue;
+    SuperpositionInput input;
+    input.link_key = lane.key;
+    input.model = find_model(cfg, lane.model_id);
+    input.rx_port = lane.rx_port;
+    input.tx_port = lane.tx_port;
+    inputs.push_back(input);
+    auto& ring = rings[lane.tx_port];
+    bindings.push_back({ring.storage(), ring.capacity()});
+  }
+  require(inputs.size() == 4, "expected two inputs for each of two RX ports");
+  proc->bind_tx_rings("a", bindings);
+  state.set_node_clocks("a", {.longest_window = batch,
+                              .arrival = {&arrival[0], &arrival[1]},
+                              .delivery = {{&delivery[0], batch}, {&delivery[1], batch}},
+                              .gpu_selection = graph});
+  const auto* noise = find_model(cfg, "noise_floor");
+  std::vector<IqSample> result;
+  std::uint64_t start = 0;
+  const auto supply = [&](int port, std::uint64_t end) {
+    auto& ring = rings[port];
+    ring.discard_before(start > history ? start - history : 0);
+    const auto first = ring.next_sequence();
+    require(end >= first, "invalid arrival schedule");
+    std::vector<IqSample> samples;
+    for (auto i = first; i < end; ++i) {
+      samples.push_back({float((i + 3 * port) % 29) / 29, float((i + 2 * port) % 17) / 17});
+    }
+    if (!samples.empty()) {
+      require(ring.push(samples), "TX ring overflow");
+      for (auto span : ring.stored(first, samples.size())) {
+        if (!span.empty()) proc->copy_to_gpu_ring(span);
+      }
+    }
+    arrival[port].store(end);
+  };
+
+  std::size_t windows = 0, changed = 0;
+  std::size_t last_length = batch;
+  bool last_pruned = false;
+  for (unsigned pass = 0; pass < 6; ++pass) {
+    const bool prune = pass % 2;
+    const auto reply = state.handle_update(prune
+        ? R"({"link_id":"b>a:flat","param":"path_loss_db","value":12})"
+        : R"({"link_id":"b>a:flat","param":"path_loss_db","value":6})");
+    require(reply.find("\"ok\":true") != std::string::npos, "channel update rejected");
+    // Exercise stable windows, same-grid length changes, grid changes,
+    // and pruning or reactivation without a length change.
+    for (std::size_t length : {769, 769, 1, 257, 258, 550, 769, 769}) {
+      if (pass == 0 && windows == 1) {
+        // A gain change alters IQ data but keeps all four edges active.
+        const auto gain = state.handle_update(R"({"link_id":"b>a:flat","param":"path_loss_db","value":8})");
+        require(gain.find("\"ok\":true") != std::string::npos, "gain update rejected");
+      }
+      // The preceding full batch has used all the room on the second port.
+      if (start == delivery[1].load() + batch) {
+        auto& blocked = state.begin_window("a", inputs, 2);
+        require(!blocked.length && blocked.waits_for_delivery, "full RX port did not block");
+      }
+      delivery[0].store(start);
+      const bool limited = length == 550 && start >= batch;
+      delivery[1].store(limited ? start - batch + length : start);
+      const int first = pass % 2;
+      supply(first, start + length + 1);
+      if (arrival[1 - first].load() == start) {
+        auto& blocked = state.begin_window("a", inputs, 2);
+        require(!blocked.length && !blocked.waits_for_delivery && state.node_clock("a").load() == start,
+                "an absent input advanced the window");
+      }
+      supply(1 - first, start + length + (limited ? 1 : 0));
+      auto& w = state.begin_window("a", inputs, 2);
+      require(w.start == start && w.length == (graph && !limited ? batch : length),
+              "wrong output reservation");
+      require(w.active_lanes == (prune ? 0 : 4), "wrong active edge set");
+      require(w.available.size() == (graph ? 2 : 0), "expected one count per TX port");
+      if (graph) {
+        require(w.available[first] == length + 1 && w.available[1 - first] == length + limited,
+                "wrong TX availability snapshot");
+      }
+      state.fold(w, inputs);
+      const IqSample guard{1234, -1234};
+      std::vector<IqSample> output[2];
+      for (auto& row : output) row.assign(w.length, guard);
+      std::span<IqSample> rows[] = {output[0], output[1]};
+      const auto before = proc->launcher_stats("a");
+      proc->process_window("a", w, inputs, noise, 23040000, rows);
+      ++windows;
+      if (last_length != length || last_pruned != prune) ++changed;
+      if (device_launch) {
+        const auto after = proc->launcher_stats("a");
+        require(after.updated_windows == changed, "unexpected launch update on a stable window");
+        if (last_length == 257 && length == 258) {
+          // Same grid. Only the sample count changes on enabled kernels.
+          require(after.kernel_edits - before.kernel_edits == (prune ? 3 : 5),
+                  "a count change rewrote unrelated kernel parameters");
+        }
+      }
+      last_length = length;
+      last_pruned = prune;
+      require(w.length == length, "wrong common sample count");
+      const auto expected = graph ? (length + limit - 1) / limit : 0;
+      require(w.gpu_iterations == expected && proc->last_timings().cuda_graph_iterations == expected,
+              "unexpected number of graph iterations");
+      for (const auto& row : output) {
+        for (std::size_t i = length; i < row.size(); ++i) {
+          require(row[i].i == guard.i && row[i].q == guard.q, "wrote beyond completed samples");
+        }
+        result.insert(result.end(), row.begin(), row.begin() + length);
+      }
+      state.complete_window(w);
+      start += length;
+      require(state.node_clock("a").load() == start, "wrong sample clock after publication");
+    }
+  }
+  require(start > rings[0].capacity(), "test did not wrap the TX rings");
+  const auto stats = proc->launcher_stats("a");
+  require(stats.host_starts == (device_launch ? 1 : 0) &&
+          stats.completed_windows == (device_launch ? windows : 0), "unexpected per-receiver launcher progress");
+  proc->release_gpu_rings();
+  return result;
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+  if (argc != 2 && (argc != 3 || std::string(argv[2]) != "launcher")) return 1;
+  const auto gpu = ocg::probe_cuda_hardware(0);
+  if (!gpu.ok || gpu.runtime_version < (argc == 3 ? 12080 : 12040)) return 77;
+  try {
+    const auto reference = relay(argv[1], false);
+    const bool device_launch = argc == 3 && std::string(argv[2]) == "launcher";
+    const auto graph = relay(argv[1], !device_launch, device_launch);
+    require(reference.size() == graph.size() && !graph.empty(), "output lengths differ");
+    for (std::size_t i = 0; i < graph.size(); ++i) {
+      if (!std::isfinite(graph[i].i) || !std::isfinite(graph[i].q) ||
+          std::memcmp(&reference[i], &graph[i], sizeof(ocg::IqSample))) {
+        std::cerr << "IQ mismatch at sample " << i << '\n';
+        return 1;
+      }
+    }
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

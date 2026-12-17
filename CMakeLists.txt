@@ -48,6 +48,8 @@ add_library(ocudu_gpu_channel_lib
 # has CUDA. The CPU backend (src/cpu_backend.cpp) is always built as the
 # reference/fallback.
 if(OCUDU_GPU_CHANNEL_HAS_CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  target_link_libraries(ocudu_gpu_channel_lib PRIVATE CUDA::cuda_driver)
   target_sources(ocudu_gpu_channel_lib PRIVATE
     src/cuda_backend.cu
     src/device_channel.cu
@@ -133,6 +135,31 @@ endif()
 
 if(OCUDU_GPU_CHANNEL_BUILD_TESTS)
   enable_testing()
+
+  if(OCUDU_GPU_CHANNEL_HAS_CUDA)
+    add_executable(test_device_edge_output tests/core/test_device_edge_output.cu)
+    target_include_directories(test_device_edge_output PRIVATE src)
+    target_link_libraries(test_device_edge_output PRIVATE ocudu_gpu_channel_lib)
+    set_target_properties(test_device_edge_output PROPERTIES
+      CUDA_ARCHITECTURES "${OCUDU_GPU_CHANNEL_CUDA_ARCHITECTURES}")
+    add_test(NAME device_edge_output COMMAND test_device_edge_output)
+    set_tests_properties(device_edge_output PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test_cuda_window_graph tests/core/test_cuda_window_graph.cpp)
+    target_link_libraries(test_cuda_window_graph PRIVATE ocudu_gpu_channel_lib)
+    add_test(NAME cuda_window_graph COMMAND test_cuda_window_graph
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/fingerprint/topology.matrix-2x2.yaml)
+    add_test(NAME cuda_device_launcher COMMAND test_cuda_window_graph
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/fingerprint/topology.matrix-2x2.yaml launcher)
+    set_tests_properties(cuda_device_launcher PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    set_tests_properties(cuda_window_graph PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test_cuda_global_graph tests/core/test_cuda_global_graph.cpp)
+    target_link_libraries(test_cuda_global_graph PRIVATE ocudu_gpu_channel_lib)
+    add_test(NAME cuda_global_graph COMMAND test_cuda_global_graph
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/fingerprint/topology.matrix-2x2.yaml)
+    set_tests_properties(cuda_global_graph PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 
   add_executable(test_config tests/core/test_config.cpp)
   target_link_libraries(test_config PRIVATE ocudu_gpu_channel_lib)

@@ -1674,11 +1674,11 @@ models:
   // second is the slack that lets a full batch land while the REP worker is
   // still draining the previous one.
   const char* rx_ring_path = "test_rx_ring_batches_topology.yaml";
-  const auto write_rx_ring_config = [&](const char* rx_ring_line) {
+  const auto write_rx_ring_config = [&](const char* rx_ring_line, const char* backend = "cpu") {
     std::ofstream f(rx_ring_path);
     f << R"yaml(
 runtime:
-  backend: cpu
+  backend: )yaml" << backend << R"yaml(
   batch_samples: 1024
   queue_samples: 8192
 )yaml";
@@ -1723,6 +1723,55 @@ models:
   const auto rx_ring_explicit = ocg::load_config_file(rx_ring_path);
   require(rx_ring_explicit.runtime.rx_ring_batches == 4,
           "runtime.rx_ring_batches parses an explicit value");
+
+  require(rx_ring_default.runtime.cuda_launcher == ocg::CudaLauncher::Auto, "automatic broker launcher");
+  write_rx_ring_config("  cuda_launcher: gpu", "cuda");
+  require(ocg::load_config_file(rx_ring_path).runtime.gpu_launcher(), "enable GPU launches");
+  write_rx_ring_config("  cuda_launcher: cpu", "cuda");
+  require(ocg::load_config_file(rx_ring_path).runtime.cuda_launcher == ocg::CudaLauncher::Cpu,
+          "select CPU launches");
+  for (const char* line : {"  cuda_launcher: gpu", "  cuda_launcher: invalid",
+                           "  cuda_launcher: gpu\n  cuda_graph_global: true",
+                           "  cuda_launcher: gpu\n  cuda_graph_window_samples: auto"}) {
+    write_rx_ring_config(line, std::string(line) == "  cuda_launcher: gpu" ? "cpu" : "cuda");
+    rejected = false;
+    try {
+      (void)ocg::load_config_file(rx_ring_path);
+    } catch (const std::runtime_error& e) {
+      rejected = std::string(e.what()).find("cuda_launcher") != std::string::npos;
+    }
+    require(rejected, "invalid CUDA launcher combination accepted");
+  }
+  require(!rx_ring_default.runtime.cuda_graph_window_samples, "CUDA graphs are off by default");
+  require(!rx_ring_default.runtime.cuda_graph_global, "global CUDA graph is disabled by default");
+  write_rx_ring_config("  cuda_graph_global: true", "cuda");
+  require(ocg::load_config_file(rx_ring_path).runtime.cuda_graph_global,
+          "global graph accepts a node-specific batch limit");
+  write_rx_ring_config("  cuda_graph_global: true");
+  rejected = false;
+  try {
+    (void)ocg::load_config_file(rx_ring_path);
+  } catch (const std::runtime_error& e) {
+    rejected = std::string(e.what()).find("cuda_graph_global") != std::string::npos;
+  }
+  require(rejected, "CPU backend rejects a global CUDA graph");
+  write_rx_ring_config("  cuda_graph_window_samples: auto", "cuda");
+  require(ocg::load_config_file(rx_ring_path).runtime.cuda_graph_window_samples == 0,
+          "auto uses the receiving node's batch size");
+  write_rx_ring_config("  cuda_graph_window_samples: 257", "cuda");
+  require(ocg::load_config_file(rx_ring_path).runtime.cuda_graph_window_samples == 257,
+          "a graph iteration can be shorter than a batch");
+  for (const char* limit : {"0", "1025", "auto"}) {
+    const std::string line = std::string("  cuda_graph_window_samples: ") + limit;
+    write_rx_ring_config(line.c_str(), std::string(limit) == "auto" ? "cpu" : "cuda");
+    rejected = false;
+    try {
+      (void)ocg::load_config_file(rx_ring_path);
+    } catch (const std::runtime_error& e) {
+      rejected = std::string(e.what()).find("cuda_graph_window_samples") != std::string::npos;
+    }
+    require(rejected, "graph limit rejects zero, oversize or CPU execution");
+  }
 
   // runtime.cuda_host_memory selects how the CUDA backend moves per-slot IQ.
   require(rx_ring_default.runtime.cuda_host_memory == ocg::CudaHostMemory::Auto,

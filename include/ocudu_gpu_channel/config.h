@@ -14,6 +14,10 @@ enum class Backend {
   Cuda
 };
 
+// A CUDA broker resolves Auto at startup. Direct processor comparisons
+// retain ordinary CPU launches unless the caller selects Gpu.
+enum class CudaLauncher { Auto, Cpu, Gpu };
+
 // How the CUDA backend moves per-slot IQ between host and GPU.
 //   Copy:     pinned host buffers + explicit H2D/D2H cudaMemcpyAsync. Right for
 //             a discrete GPU, where device memory sits across PCIe.
@@ -101,6 +105,16 @@ struct RuntimeConfig {
   // input packing (`host_source_iq`), per-source power scans, host-fallback
   // staging, and large output copies. One preserves the serial CUDA path.
   std::size_t cuda_prep_threads = 1;
+  // Absent selects ordinary stream launches. In a CUDA graph, zero (auto)
+  // uses the node's batch capacity. A positive limit bounds one iteration.
+  std::optional<std::size_t> cuda_graph_window_samples;
+  // Share K1 and K2 across ready receiving nodes. With no explicit limit,
+  // each node uses its own batch size.
+  bool cuda_graph_global = false;
+  // Keep CPU window selection and the stream kernel sequence per receiver.
+  // The GPU launcher repeats that sequence on the device.
+  CudaLauncher cuda_launcher = CudaLauncher::Auto;
+  bool gpu_launcher() const { return cuda_launcher == CudaLauncher::Gpu; }
   int gpu_device = 0;
   bool batch_samples_auto = true;
   std::size_t batch_samples = 0;

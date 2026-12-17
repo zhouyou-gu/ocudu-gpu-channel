@@ -21,7 +21,7 @@ The **channel state manager** (`include/ocudu_gpu_channel/channel_state.h`, `src
 - the pruning configuration and, for every edge, whether it is active;
 - for every radio node, the result of its last window.
 
-The backend keeps phase and noise counters. The GPU reads earlier IQ samples from each TX port and holds the edge parameters and mixing matrices on the device.
+The backend keeps phase and noise counters. The GPU reads earlier IQ samples from each TX port. It stores the edge parameters, shared fading sources and per-edge correlation weights.
 
 ### A channel update
 
@@ -40,12 +40,12 @@ The pending state is complete. It describes the whole link as it is once the upd
 
 ### One window of one node
 
-The node's producer thread makes four calls for each window.
+For each receiving node, `ChannelStateManager::serve_receiver` coordinates the broker and the backend.
 
 | Order | Call | What it does |
 |----|----|----|
-| 1 | `ChannelStateManager::begin_window` | Decides the window's time from the node's sample clocks ([Window time](window-time.md)). While they leave no samples it changes nothing and the broker calls again. Then, for each incoming link, compares one atomic sequence number; if it has moved, takes the mutex and copies the due pending state. Decides which edges are active. Marks the needed edges. |
-| | broker | Reads the needed edges at the window's time. |
+| 1 | `ChannelStateManager::begin_window` | Selects a nonempty window from the [sample clocks](window-time.md), applies the updates due at its start and identifies the active edges. If the window is empty, the broker waits for buffer progress. |
+| | broker | Reserves output space and supplies host samples for CPU processing or noise folding. The GPU reads indexed input directly from the TX rings. |
 | 2 | `ChannelStateManager::fold` | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
 | 3 | `ChannelProcessor::process_window` | The backend calculates the active edges, sums them per RX port and applies the receiver model. It changes no channel state. |
 | 4 | `ChannelStateManager::complete_window` | Raises each link's clock and the node clock by the window's sample count, sizes warmup and publishes telemetry. |
@@ -64,10 +64,10 @@ The manager computes each edge's gain at registration and during update preparat
 |----|----|
 | `taps_changed` | Rebuilds its copy of the edge's taps. Path loss, SNR, CFO and correlation are not part of it. |
 | `history_reset_required` | Advances the first valid sample index on the GPU. Host convolution clears the affected delay lines. |
-| `correlation_changed` | Uploads the link's mixing matrix. |
+| `correlation_changed` | Uploads the new weights for active edges. Pruned edges receive their latest weights on reactivation. |
 | `reactivated` | Refreshes the edge parameters. The GPU reads the TX port history at the current channel time. |
 
-A pruned edge contributes no waveform. Its frequency offset phase continues to advance. For explicit windows the GPU backend retains one input suffix per source port of the receiving node. The CPU retains the samples that enter each delay line, including the output of preceding steps in a CPU chain. If any edge of a correlated group remains active, mixing still needs every independent fading grid in the group. The CUDA index list places these additional grids after the active edges. Only the grid generator reads this suffix.
+A pruned edge contributes no waveform. Its frequency offset phase continues to advance. For explicit windows the GPU backend retains one input suffix per source port of the receiving node. The CPU retains the samples that enter each delay line, including the output of preceding steps in a CPU chain. For spatial correlation, the manager assigns each edge a row of weights. The GPU computes each active edge’s fading grid from these weights and the shared source tables. Pruned edges require no grid computation.
 
 ## Ownership
 

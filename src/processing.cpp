@@ -31,10 +31,8 @@ void ChannelProcessor::process_superposition(const std::string& dst_key,
 
 namespace {
 
-// Per-sample steps the GPU runs unconditionally, anywhere in a chain. The
-// leading-propagation step (`tdl`) lives outside this set -- it ran host-side
-// during staging and is emitted as a no-op pass-through GpuStep on the device
-// side.
+// Per-sample operations that follow propagation. The leading TDL has
+// separate validation because it reads the transmitting port's history.
 bool cuda_step_supported(ModelStepType type)
 {
   return type == ModelStepType::PathLoss || type == ModelStepType::Phase ||
@@ -72,6 +70,15 @@ std::vector<std::string> validate_cpu_support(const TopologyConfig& config)
   // any well-formed topology -- it stays defensive against a future step type
   // that lands on CUDA before the CPU reference catches up.
   std::vector<std::string> errors;
+  if (config.runtime.gpu_launcher()) {
+    errors.emplace_back("runtime.cuda_launcher: gpu requires the CUDA backend");
+  }
+  if (config.runtime.cuda_graph_global) {
+    errors.emplace_back("runtime.cuda_graph_global requires the CUDA backend");
+  }
+  if (config.runtime.cuda_graph_window_samples) {
+    errors.emplace_back("runtime.cuda_graph_window_samples requires the CUDA backend");
+  }
   for (const auto& link : config.links) {
     const auto* model = find_model(config, link.model);
     if (model == nullptr) {

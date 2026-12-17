@@ -45,6 +45,11 @@ Format: one entry per line, `Word: short description.`
 - real-time CPU budget: the CPU time Linux allows threads under FIFO scheduling to use during a stated interval.
 - kernel: a set of program instructions run on the GPU.
 - CUDA stream: a queue that orders GPU calculations and data transfers.
+- CUDA graph: a reusable set of GPU operations and the order in which they depend on one another.
+- GPU launcher: a GPU kernel that starts the processing kernels for each window selected by the CPU channel state manager.
+- GPU window: consecutive samples processed together for one receiving node in one iteration.
+- Global CUDA graph: one executable graph that processes the ready receiving nodes together. Each node retains its own sample position.
+- Round: one GPU window from each participating node that still has samples in the current submission.
 - backend: the part of the program that performs the same calculations on the CPU or GPU.
 - pinned memory: computer memory kept at fixed physical locations for GPU transfers or access.
 - socket: a program's connection for sending and receiving messages.

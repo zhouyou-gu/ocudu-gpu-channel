@@ -22,24 +22,11 @@
 // gain of that state. The request format and the checks are in
 // channel_update.cpp.
 //
-// One window of one radio node goes through three calls, in this order and on
-// the node's producer thread, with the backend's processing call between the
-// last two:
-//
-//   begin_window     decides the window's time from sample clocks, then takes
-//                    due channel updates, decides active edges and marks the
-//                    needed lanes. It needs no samples. While the clocks
-//                    leave no time for a window it changes nothing, and the
-//                    broker calls it again once a clock has moved. The broker
-//                    then provides CPU inputs where needed. GPU filtering
-//                    reads bound TX rings at the window's start.
-//   fold             adds the power of pruned lanes to their RX ports' noise
-//   (ChannelProcessor::process_window shapes and sums the active lanes)
-//   complete_window  sizes warmup, publishes telemetry, raises the node clock
-//                    and the link clocks by the window's sample count
-//
-// The broker decides nothing about a window and reports no sample count. It
-// keeps one sample clock per port, and the manager reads them: see NodeClocks.
+// serve_receiver owns the receiver loop. The broker supplies ring access,
+// waits for port progress and publishes completed IQ. The manager opens a
+// common window, requests any necessary CPU spans, folds pruned power and
+// passes the window to the backend. Only after all output rows are complete
+// does the manager advance the clocks and release input history.
 //
 // ChannelProcessor::process_superposition makes the four calls in one, for a
 // caller that already holds the samples.
@@ -67,6 +54,7 @@
 
 namespace ocg {
 
+class ChannelProcessor;
 struct ChannelUpdateState;
 struct ModelConfig;
 struct SuperpositionInput;
@@ -129,6 +117,9 @@ struct NodeClocks {
     std::uint64_t lead = 0;
   };
   std::vector<Delivery> delivery;
+  // For indexed CUDA graphs the producer only needs to know that each input
+  // has arrived. The graph selects the common end inside the RX reservation.
+  bool gpu_selection = false;
 };
 
 // The channel state of one lane: the values its model chain reads, and its
@@ -188,7 +179,13 @@ struct ChannelWindow {
   std::uint64_t start = 0;
   // Zero means that the node's clocks leave no time for a window yet. Such a
   // window is not open: nothing else in it is valid and nothing was decided.
+  // During GPU selection this is initially the output reservation. The
+  // processor replaces it with the completed count before complete_window.
   std::size_t length = 0;
+  // One immutable availability snapshot per distinct TX port, including
+  // ports with only pruned edges. Empty for a host-selected window.
+  std::vector<std::size_t> available;
+  std::size_t gpu_iterations = 0;
   // With a length of zero, what the node waits for: true, a radio to take
   // samples from the node's RX ports; false, samples to arrive from a source.
   bool waits_for_delivery = false;
@@ -211,6 +208,20 @@ struct ChannelWindow {
     return extra_noise_by_row.empty() ? 0.0
                                       : sum / static_cast<double>(extra_noise_by_row.size());
   }
+};
+
+// A broker supplies these operations once per receiver. The wait function
+// takes a notification ticket before polling to avoid missing a clock change.
+// It returns false on shutdown. Ring views stay valid through processing.
+struct ReceiverIo {
+  enum class Status { WaitForOutput, WaitForInput, Ready };
+  using Poll = std::function<Status()>;
+  std::function<bool(const Poll&)> wait;
+  std::function<void(std::uint64_t, std::size_t)> reserve;
+  std::function<std::span<const IqSample>(std::size_t, std::uint64_t, std::size_t)> read;
+  std::function<void()> processing;
+  std::function<void()> processed;
+  std::function<void(const ChannelWindow&)> publish;
 };
 
 class ChannelStateManager {
@@ -286,6 +297,11 @@ public:
   // lives. Throws std::out_of_range for an unknown node.
   const SampleClock& node_clock(const std::string& node_key) const;
 
+  void serve_receiver(ChannelProcessor& processor, const std::string& node,
+                      std::vector<SuperpositionInput>& inputs, const ModelConfig* rx_model,
+                      std::uint64_t rate, std::span<std::span<IqSample>> outputs,
+                      bool indexed, const ReceiverIo& io);
+
   // Opens the node's next window.
   //
   // First it decides the window's time from the node's clocks. The window
@@ -297,6 +313,8 @@ public:
   // which kind of clock holds it. Nothing was changed: call again after a
   // clock has moved. An arrival clock behind the node clock is an error.
   //
+  // With gpu_selection, readiness still includes all ports. The manager
+  // reserves output room and passes each input's available count separately.
   // Then, for a window with samples, it takes due channel updates for every
   // physical link among `inputs`, once per link, copies changed link values
   // to that link's lanes (a lane that owns its tap 0 keeps it), and decides

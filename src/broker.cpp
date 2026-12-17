@@ -1,3 +1,4 @@
+#include "ocudu_gpu_channel/backend.h"
 #include "ocudu_gpu_channel/broker.h"
 #include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/timing_metrics.h"
@@ -45,9 +46,9 @@
 //
 // Three thread roles, nodes + 2 x ports in total. A puller per port drains the
 // peer TX into that port's ring and raises the port's arrival clock. A
-// producer per node asks the channel state manager for the node's next window,
-// passes it to the backend, paces to the node sample rate, and pushes each
-// output row into its RX ring. A REP worker per port owns the socket:
+// manager worker per node supplies windows to the backend. The broker
+// publishes completed rows at the node sample rate. A REP worker owns each
+// RX socket:
 // receive a request, pop a row, reply. It raises the port's delivery clock.
 //
 // Splitting the window choice away from the request-driven thread is the point:
@@ -362,14 +363,15 @@ struct HopTrace {
       records.reserve(1u << 20);
     }
   }
-  void add(HopEvent event, std::size_t samples)
+  HopRecord* add(HopEvent event, std::size_t samples)
   {
     if (!enabled || records.size() == records.capacity()) {
-      return;
+      return nullptr;
     }
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     records.push_back({std::chrono::duration_cast<std::chrono::nanoseconds>(now).count(),
                        static_cast<std::uint32_t>(event), static_cast<std::uint32_t>(samples)});
+    return &records.back();
   }
 };
 
@@ -756,6 +758,12 @@ inline double load_us(const std::atomic<std::uint64_t>& slot)
 Broker::Broker(TopologyConfig config, ChannelStateManager& channel_state)
     : config_(std::move(config)), channel_state_(channel_state)
 {
+  auto& runtime = config_.runtime;
+  if (runtime.backend == Backend::Cuda && runtime.cuda_launcher == CudaLauncher::Auto &&
+      !runtime.cuda_graph_global && !runtime.cuda_graph_window_samples) {
+    const auto device = probe_cuda_hardware(runtime.gpu_device);
+    runtime.cuda_launcher = device.runtime_version >= 12080 ? CudaLauncher::Gpu : CudaLauncher::Cpu;
+  }
   auto errors = validate_config(config_);
   if (!errors.empty()) {
     throw std::runtime_error("invalid topology: " + errors.front());
@@ -1000,6 +1008,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
   for (std::size_t n = 0; n != nodes.size(); ++n) {
     NodeClocks clocks;
     clocks.longest_window = nodes[n].batch;
+    clocks.gpu_selection = knobs.fewer_copies && processor_->selects_gpu_window(nodes[n].id);
     for (const std::size_t p : node_sources[n]) {
       clocks.arrival.push_back(&ports[p]->arrival);
     }
@@ -1068,6 +1077,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
       trace.reserve(!knobs.trace_dir.empty());
     }
   }
+  // Each producer writes only its node's counters. Read after all joins.
+  std::vector<std::uint64_t> graph_iterations(nodes.size());
   std::vector<ReceiverTimingAccumulator> slot_timing;
   slot_timing.reserve(nodes.size());
   for (const auto& node : nodes) {
@@ -1280,8 +1291,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     diag.state.store("stopped");
   };
 
-  // One producer submits a common window for every RX port of a node.
-  // The ports share one node clock even when their requests arrive apart.
+  // The manager owns this receiver's processing loop. Its I/O callbacks
+  // retain the port buffers and publish the completed samples together.
   const auto run_producer = [&](std::size_t n) {
     WorkerDiag& diag = producer_diag[n];
     HopTrace& trace = producer_trace[n];
@@ -1308,14 +1319,6 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         superposition[k].tx_port = links[incoming[k]].tx_port;
       }
 
-      // Optional receiver model (thermal-noise floor) applied once per row.
-      const ModelConfig* rx_model = node.rx_model;
-
-      // The channel state manager decides each window of this node: its time,
-      // which update is in effect and which edges are active. It needs no
-      // samples for that, only the node's clocks.
-      ChannelStateManager& channel_state = channel_state_;
-
       const std::uint64_t rate = std::max<std::uint64_t>(1, node.sample_rate_hz);
       const auto batch_duration = std::chrono::nanoseconds(
           (node.batch * 1000000000ULL) /
@@ -1328,25 +1331,11 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                        " recovery_ppm=" + std::to_string(config_.runtime.pacing_recovery_ppm) +
                        " burst_budget_ns=" + std::to_string(batch_duration.count()) + "\n";
 
-      while (!stop_requested.load()) {
-        // (A) The window. The channel state manager decides it from the
-        // node's clocks alone: it starts at the node clock and ends at the
-        // earliest of one batch later, the arrival clock of every source, and
-        // the delivery clock of every RX port plus its run-ahead bound. This
-        // thread decides nothing. While the clocks leave no samples it waits
-        // for one of them to move and asks again.
-        //
-        // The window ends where the samples end, not at a fixed batch. A
-        // fixed-batch serve strands the partial final chunk every lock-step
-        // radio leaves on its ring; in a multi-device fan-in/fan-out topology
-        // no radio can advance to refill it, so the whole relay dead-locks.
-        // The same holds on the output side, so one sample of room is enough.
-        //
-        // The arrival clock of a pruned lane's source limits the window like
-        // any other, although the lane's samples are not read. That keeps
-        // every node in step with every one of its sources. Without it, two
-        // cells joined only by pruned links drift apart until the rings
-        // between them are full, as measured on the live two-cell gate.
+      ReceiverIo io;
+      HopRecord* ready_record = nullptr;
+      std::chrono::steady_clock::time_point t_read_start, t_process_start, t_commit_start;
+      double room_us = 0, data_us = 0, align_us = 0;
+      io.wait = [&](const ReceiverIo::Poll& poll) {
         diag.state.store("wait_room");
         const auto t_room_start = std::chrono::steady_clock::now();
         // The wait is for output room until the manager first reports
@@ -1359,13 +1348,12 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         bool starvation_counted = false;
         bool data_stall_reported = false;
         auto next_data_report = t_room_start + kStallReportInterval;
-        ChannelWindow* opened = nullptr;
+        bool ready = false;
         while (!stop_requested.load()) {
           const auto ticket = node_progress[n].ticket();
           const auto t_call = std::chrono::steady_clock::now();
-          ChannelWindow& decided =
-              channel_state.begin_window(node.id, superposition, node.rx_ports.size());
-          if (decided.length == 0 && decided.waits_for_delivery && !room_ready) {
+          const auto status = poll();
+          if (status == ReceiverIo::Status::WaitForOutput && !room_ready) {
             diag.blocked_iters.fetch_add(1);
             if (t_call >= next_room_report) {
               report_node_stall(node, "output_room", t_call - t_room_start);
@@ -1395,8 +1383,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
             diag.starvations.fetch_add(1, std::memory_order_relaxed);
             starvation_counted = true;
           }
-          if (decided.length > 0) {
-            opened = &decided;
+          if (status == ReceiverIo::Status::Ready) {
+            ready = true;
             t_align_start = t_call;
             break;
           }
@@ -1411,24 +1399,20 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         }
         // Only a genuine resume clears; a stop request is a shutdown, not
         // recovery, and must not be logged as one.
-        if (data_stall_reported && opened != nullptr) {
+        if (data_stall_reported && ready) {
           report_node_stall_cleared(node, "input_data",
                                     std::chrono::steady_clock::now() - t_data_start);
         }
-        if (opened == nullptr) {
-          break; // stop requested while waiting for a window
-        }
-        ChannelWindow& channel_window = *opened;
-        const std::size_t count = channel_window.length;
-        trace.add(HopEvent::ProduceDataReady, count);
-        const auto t_read_start = std::chrono::steady_clock::now();
-        const double room_us =
-            std::chrono::duration<double, std::micro>(t_data_start - t_room_start).count();
-        const double data_us =
-            std::chrono::duration<double, std::micro>(t_align_start - t_data_start).count();
-        const double align_us =
-            std::chrono::duration<double, std::micro>(t_read_start - t_align_start).count();
+        if (!ready) return false;
+        t_read_start = std::chrono::steady_clock::now();
+        room_us = std::chrono::duration<double, std::micro>(t_data_start - t_room_start).count();
+        data_us = std::chrono::duration<double, std::micro>(t_align_start - t_data_start).count();
+        align_us = std::chrono::duration<double, std::micro>(t_read_start - t_align_start).count();
+        return true;
+      };
 
+      io.reserve = [&](std::uint64_t start, std::size_t count) {
+        ready_record = trace.add(HopEvent::ProduceDataReady, count);
         // (D) Check every source, including pruned ones, for a sequence gap.
         // The pullers retain the window until complete_window advances the
         // node clock. GPU kernels use the same start on every source ring.
@@ -1436,7 +1420,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           PortRuntime& src = *ports[p];
           std::lock_guard<std::mutex> lk(src.ring_mutex);
           const auto history = indexed ? src.tx_history : 0;
-          const auto first = channel_window.start > history ? channel_window.start - history : 0;
+          const auto first = start > history ? start - history : 0;
           if (first < src.tx_ring.earliest_sequence()) {
             stats.tx_sequence_gaps.fetch_add(1);
             diag.sequence_gaps.fetch_add(1, std::memory_order_relaxed);
@@ -1444,49 +1428,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                                      " starts before the samples kept for it: " + src.config->id);
           }
         }
-        // For indexed inputs only noise folding needs CPU spans. Clear
-        // the old span when a pruned lane becomes active again.
-        if (!indexed || channel_state.folding()) {
-          for (std::size_t k = 0; k != incoming.size(); ++k) {
-            const auto& lane = channel_window.lanes[k];
-            auto& samples = superposition[k].samples;
-            samples = {};
-            if (!lane.needed || (indexed && lane.active)) continue;
-
-            const auto& link = links[incoming[k]];
-            PortRuntime& src = *ports[link.src_index];
-            std::lock_guard<std::mutex> lk(src.ring_mutex);
-            if (knobs.fewer_copies) {
-              samples = src.tx_ring.view(channel_window.start, count);
-            }
-            if (samples.empty()) {
-              if (indexed || src.gpu_ring) {
-                throw std::runtime_error("broker serve window is not one block of its ring: " + link.key);
-              }
-              const std::span<IqSample> window(inputs[k].data(), count);
-              if (!src.tx_ring.read(channel_window.start, window)) {
-                throw std::runtime_error("broker serve window vanished from ring: " + link.key);
-              }
-              samples = window;
-            }
-          }
-        }
-        // Pruned lanes are omitted from the sum. With noise folding on, their power in
-        // this window goes into the noise of the RX port they end at.
-        channel_state.fold(channel_window, superposition);
-        if (channel_state.pruning()) {
-          diag.active_lanes.store(channel_window.active_lanes, std::memory_order_relaxed);
-          diag.total_lanes.store(channel_window.lanes.size(), std::memory_order_relaxed);
-          store_us(diag.folded_noise_bits, channel_window.mean_extra_noise());
-        }
-
-        // (E) One channel call per node per slot, producing every row. On the
-        // CUDA backend the per-lane shaping, the summation, and the receiver
-        // model all run on the GPU. No lock needed: prepare() preallocated this
-        // node's processor state, so concurrent calls touch disjoint state.
-        // DIRECT_ROWS: the row is the RX ring's own tail. The window ends
-        // within the port's run-ahead bound and this is the ring's only
-        // writer, so the span is ours until (H) commits it.
+        // Each RX row has one writer until publication.
         for (std::size_t r = 0; r != rows.size(); ++r) {
           std::span<IqSample> tail;
           if (knobs.direct_rows) {
@@ -1497,19 +1439,42 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           row_in_ring[r] = !tail.empty();
           rows[r] = row_in_ring[r] ? tail : std::span<IqSample>(row_storage[r].data(), count);
         }
+      };
+      io.read = [&](std::size_t k, std::uint64_t start, std::size_t count) -> std::span<const IqSample> {
+        const auto& link = links[incoming[k]];
+        PortRuntime& src = *ports[link.src_index];
+        std::lock_guard<std::mutex> lk(src.ring_mutex);
+        if (knobs.fewer_copies) {
+          auto view = src.tx_ring.view(start, count);
+          if (!view.empty()) return view;
+        }
+        if (indexed || src.gpu_ring) {
+          throw std::runtime_error("broker serve window is not one block of its ring: " + link.key);
+        }
+        const std::span<IqSample> window(inputs[k].data(), count);
+        if (!src.tx_ring.read(start, window)) {
+          throw std::runtime_error("broker serve window vanished from ring: " + link.key);
+        }
+        return window;
+      };
+      io.processing = [&] {
         diag.state.store("process");
-        const auto t_process_start = std::chrono::steady_clock::now();
+        t_process_start = std::chrono::steady_clock::now();
+      };
+      io.processed = [&] { t_commit_start = std::chrono::steady_clock::now(); };
+      io.publish = [&](const ChannelWindow& channel_window) {
         const double read_us =
             std::chrono::duration<double, std::micro>(t_process_start - t_read_start).count();
-        processor_->process_window(node.id, channel_window, superposition, rx_model,
-                                   node.sample_rate_hz, std::span<std::span<IqSample>>(rows));
-        const auto t_commit_start = std::chrono::steady_clock::now();
         const double process_us =
             std::chrono::duration<double, std::micro>(t_commit_start - t_process_start).count();
-        // The window is done: the manager raises the node clock and every
-        // link's clock by the window's own length. The pullers may now free
-        // the window's samples.
-        channel_state.complete_window(channel_window);
+        const auto count = channel_window.length;
+        graph_iterations[n] += channel_window.gpu_iterations;
+        if (ready_record) ready_record->samples = static_cast<std::uint32_t>(count);
+        if (channel_state_.pruning()) {
+          diag.active_lanes.store(channel_window.active_lanes, std::memory_order_relaxed);
+          diag.total_lanes.store(channel_window.lanes.size(), std::memory_order_relaxed);
+          store_us(diag.folded_noise_bits, channel_window.mean_extra_noise());
+        }
         for (const auto p : node_sources[n]) {
           ports[p]->tx_room_changed.notify();
         }
@@ -1604,7 +1569,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         store_us(diag.stage_us_bits[kProducerStagePush], push_us);
         diag.last_samples.store(count);
         diag.progress.fetch_add(1);
-      }
+      };
+      channel_state_.serve_receiver(*processor_, node.id, superposition, node.rx_model,
+                                    node.sample_rate_hz, rows, indexed, io);
     } catch (const std::exception& e) {
       report_thread_error("producer", e);
     }
@@ -2027,6 +1994,14 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
               << " p999_us=" << process_percentile_us(diag, 0.999) << '\n';
   }
 
+  if (config_.runtime.cuda_graph_global) {
+    const auto graph = processor_->graph_stats();
+    std::cout << "event=cuda_global_summary launches=" << graph.launches
+              << " shared_launches=" << graph.shared_launches
+              << " receiver_submissions=" << graph.receivers
+              << " max_receivers=" << graph.max_receivers << '\n';
+  }
+
   // Whole-run latency distribution for the producer's process stage, one line
   // per node. Unlike event=cpu_stage_timings -- which reports a single slot
   // sampled once a second -- these percentiles cover EVERY slot the run
@@ -2037,6 +2012,22 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
   for (std::size_t n = 0; n != nodes.size(); ++n) {
     const WorkerDiag& diag = producer_diag[n];
     const std::uint64_t samples = process_sample_count(diag);
+    if (config_.runtime.gpu_launcher()) {
+      const auto stats = processor_->launcher_stats(nodes[n].id);
+      std::cout << "event=cuda_launcher_summary node=" << nodes[n].id
+                << " host_starts=" << stats.host_starts
+                << " completed_windows=" << stats.completed_windows
+                << " updated_windows=" << stats.updated_windows
+                << " kernel_edits=" << stats.kernel_edits
+                << " completed_samples=" << node_clock[n]->load() << '\n';
+    }
+    if (config_.runtime.cuda_graph_global || config_.runtime.cuda_graph_window_samples) {
+      std::cout << "event=cuda_graph_summary node=" << nodes[n].id
+                << (config_.runtime.cuda_graph_global ? " submissions=" : " launches=")
+                << samples << " iterations=" << graph_iterations[n]
+                << " gpu_selection=" << (nodes[n].indexed_tx_rings && processor_->selects_gpu_window(nodes[n].id))
+                << " completed_samples=" << node_clock[n]->load() << '\n';
+    }
     std::cout << "event=process_latency_summary node=" << nodes[n].id
               << " n=" << samples
               << " p50_us=" << process_percentile_us(diag, 0.50)

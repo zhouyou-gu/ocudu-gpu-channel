@@ -126,6 +126,7 @@ void ChannelStateManager::set_node_clocks(const std::string& node_key, NodeClock
     throw std::logic_error("a channel state manager times one run, and node " + node_key +
                            " has already had a window");
   }
+  if (clocks.gpu_selection) node.window.available.reserve(clocks.arrival.size());
   node.limits = std::move(clocks);
   node.has_limits = true;
 }
@@ -140,6 +141,45 @@ void ChannelStateManager::release_node_clocks(const std::string& node_key)
 const SampleClock& ChannelStateManager::node_clock(const std::string& node_key) const
 {
   return nodes_.at(node_key).clock;
+}
+
+void ChannelStateManager::serve_receiver(ChannelProcessor& processor, const std::string& node,
+                                         std::vector<SuperpositionInput>& inputs, const ModelConfig* rx_model,
+                                         std::uint64_t rate, std::span<std::span<IqSample>> outputs,
+                                         bool indexed, const ReceiverIo& io)
+{
+  ChannelWindow* opened = nullptr;
+  const ReceiverIo::Poll poll = [&] {
+    auto& w = begin_window(node, inputs, outputs.size());
+    if (!w.length) {
+      return w.waits_for_delivery ? ReceiverIo::Status::WaitForOutput : ReceiverIo::Status::WaitForInput;
+    }
+    opened = &w;
+    return ReceiverIo::Status::Ready;
+  };
+  while (io.wait(poll)) {
+    if (!opened) throw std::logic_error("receiver resumed without a ready window");
+    auto& w = *opened;
+    io.reserve(w.start, w.length);
+    // Bound TX rings supply the GPU directly. Only noise folding needs a
+    // host view of a pruned edge. Drop that view on reactivation.
+    if (!indexed || folding()) {
+      for (std::size_t k = 0; k < inputs.size(); ++k) {
+        const auto& lane = w.lanes[k];
+        inputs[k].samples = {};
+        if (lane.needed && (!indexed || !lane.active)) {
+          inputs[k].samples = io.read(k, w.start, w.length);
+        }
+      }
+    }
+    fold(w, inputs);
+    io.processing();
+    processor.process_window(node, w, inputs, rx_model, rate, outputs);
+    io.processed();
+    complete_window(w);
+    io.publish(w);
+    opened = nullptr;
+  }
 }
 
 ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
@@ -157,6 +197,8 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
   const std::uint64_t start = node.clock.load();
   window.start = start;
   window.length = 0;
+  window.gpu_iterations = 0;
+  window.available.clear();
   window.waits_for_delivery = false;
   std::uint64_t end = start + node.limits.longest_window;
   for (const NodeClocks::Delivery& delivery : node.limits.delivery) {
@@ -172,7 +214,15 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
       throw std::runtime_error("the clock of node " + node_key +
                                " is past the samples that arrived from a source");
     }
-    end = std::min(end, arrived);
+    if (node.limits.gpu_selection) {
+      if (arrived == start) {
+        window.available.clear();
+        return window;
+      }
+      window.available.push_back(arrived - start);
+    } else {
+      end = std::min(end, arrived);
+    }
   }
   if (end == start) {
     return window;
@@ -194,6 +244,8 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
   window.node_clock = &node.clock;
   window.start = node.clock.load();
   window.length = length;
+  window.gpu_iterations = 0;
+  window.available.clear();
   window.waits_for_delivery = false;
   open_window(window, inputs, rows);
   return window;
@@ -308,6 +360,11 @@ void ChannelStateManager::fold(ChannelWindow& window,
 
 void ChannelStateManager::complete_window(ChannelWindow& window) const
 {
+  if (!window.available.empty() && (!window.gpu_iterations || !window.length ||
+      std::any_of(window.available.begin(), window.available.end(),
+                  [&](std::size_t count) { return count < window.length; }))) {
+    throw std::logic_error("cannot advance a GPU window beyond completed input");
+  }
   for (auto& link : window.links) {
     complete_physical_link(*link.runtime, *link.id, link.outcome, window.length);
   }

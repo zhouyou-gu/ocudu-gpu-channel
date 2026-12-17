@@ -160,14 +160,14 @@ void refresh_all_taps_from_live(DeviceLinkState& s,
 //
 // For each (edge k, output sample idx), computes the multi-tap polyphase
 // convolution
-//     y[k][idx] = sum_{kt=0..n_taps-1} gain_kt · e^{j·phi_kt}
+//     tap_sum = sum_{kt=0..n_taps-1} gain_kt · e^{j·phi_kt}
 //                     · sum_{i=0..7} h_kt[i] · x[idx − tau_int_kt + 3 − i]
 // where `h_kt` is the 8-tap windowed-sinc polyphase coefficient set
 // precomputed host-side. Reads before the window use the same source
 // port as current samples. Invalid history and future samples are zero.
 
-// Non-tdl links (`states[k].has_tdl == 0`) pass-through unchanged
-// (copies source_iq[src_index] → out_buffer[k]).
+// Apply the remaining edge steps to the tap sum and store the complete
+// contribution for this receiving port. Receiver steps follow the port sum.
 //
 // Launch: dim3(ceil(count / 256), n_links), dim3(256, 1, 1).
 //
@@ -180,21 +180,12 @@ void refresh_all_taps_from_live(DeviceLinkState& s,
 // `sample_rate_hz` is required for the fading time math (slot_start_t,
 // grid_dt, LOS step_angle). The static path ignores it but the parameter
 // stays in the unified signature so the caller doesn't need to branch.
-// M3.3: builds every edge's Jakes coarse grid into `grid`, a device buffer of
-// `n_links * kDeviceMaxTaps * kDeviceMaxGridPoints` float2 (passed as float* so
-// this header stays includable without the CUDA toolchain). Edge k, tap kt,
-// point gp lives at (k * kDeviceMaxTaps + kt) * kDeviceMaxGridPoints + gp.
-//
-// It runs before apply_channel_kernel on the same stream. The grid used to be
-// built inside that kernel, once per sample block, and with only one lane in
-// view -- correlation (M3.4) is a map ACROSS the lanes of a link, so the grid
-// has to exist as data between the two steps.
-//
-// next_slot_start holds the end of the window for each active edge in launch
-// order. Each active edge evaluates its own (possibly correlated) fading grid
-// independently using its link's shared source tables and manager-assigned
-// lower-triangular weights {L_{l,c}} -- no cross-edge mixing kernel is needed.
-// Launch: dim3(n_links), dim3(kDeviceMaxTaps) -- one thread per tap.
+// Each active edge computes its Jakes grid before channel processing. The
+// manager supplies per-edge weights for the shared fading sources. The output
+// grid uses the original edge index, including under pruning. Allocate space
+// for all configured edges times kDeviceMaxTaps times kDeviceMaxGridPoints
+// complex values. The launch uses one block per active edge and one thread
+// per tap. next_slot_start is packed in active-edge order.
 void launch_generate_fading_grid_kernel(
     const DeviceLinkState* states,
     const DeviceFadingSource* fading_sources,
@@ -219,10 +210,13 @@ struct DeviceTxRing {
 // buffer holds source s at base + s * count.
 constexpr int kDeviceMaxDirectSources = 128;
 struct DeviceSourceTable {
-  // Broker: use the original source index even when pruning compacts edges.
+  // Indexed inputs retain the original source even when pruning compacts edges.
   const DeviceTxRing* rings = nullptr;
+  // The GPU launcher reads the manager's start through a stable pointer.
+  // Direct launches and independent kernel callers pass it by value.
+  const unsigned long long* window_start = nullptr;
   std::uint64_t start = 0;
-  // Per-edge end of the current window in the same order as the fading grid.
+  // Per-edge end of the current window in active-edge order.
   const unsigned long long* next_slot_start = nullptr;
   // Only explicit windows lack a bound ring. One suffix per original TX port.
   const IqSample* explicit_history = nullptr;
@@ -230,12 +224,24 @@ struct DeviceSourceTable {
   const IqSample* base = nullptr;
   int direct = 0;
   const IqSample* ptr[kDeviceMaxDirectSources] = {};
+  bool operator==(const DeviceSourceTable&) const = default;
+};
+
+struct GpuStep;
+
+// One entry per active edge. The two views of the packed metadata
+// address the offset and length of each edge's steps after its TDL.
+struct DeviceEdgeSteps {
+  const GpuStep* steps;
+  const int* offsets;
+  const int* counts;
 };
 
 void launch_apply_channel_kernel_static(
     const DeviceLinkState* states,
     const DeviceSourceTable& sources,
     const float* fading_grid,
+    DeviceEdgeSteps edge_steps,
     IqSample* out_buffer,
     int n_links,
     int count,

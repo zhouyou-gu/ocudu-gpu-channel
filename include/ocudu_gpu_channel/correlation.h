@@ -30,10 +30,8 @@ namespace ocg {
 
 using CplxD = std::complex<double>;
 
-// Largest lane count a correlated link may have (4x4). The device mixing kernel
-// holds a lane vector in registers, so the bound is real and shared: the
-// validator rejects above it rather than letting a topology reach a kernel that
-// cannot represent it.
+// Maximum number of lanes in a correlated link (4x4). The validator and
+// the fixed-size arrays of correlation weights use the same limit.
 constexpr int kMaxCorrelatedLanes = 16;
 
 // Dense row-major Hermitian matrix built from the sparse upper-triangle

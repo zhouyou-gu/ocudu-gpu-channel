@@ -57,6 +57,9 @@ struct ProcessorTimings {
   bool gpu_ring = false;
   // Number of edge parameter uploads in the most recent CUDA window.
   std::size_t device_state_refreshes = 0;
+  // Completed K1/K2 iterations reported by the device for this submission.
+  // Zero denotes stream execution without a CUDA graph.
+  std::size_t cuda_graph_iterations = 0;
 };
 
 // One incoming lane of a superposition. When present, the borrowed samples
@@ -85,6 +88,31 @@ struct SuperpositionInput {
 struct TxRingBinding {
   std::span<const IqSample> storage;
   std::size_t capacity;
+};
+
+// One already-open receiver window. References remain alive through
+// process_windows(). A batch contains at most one window per receiver.
+struct ReceiverWindow {
+  const std::string& node;
+  ChannelWindow& window;
+  const std::vector<SuperpositionInput>& inputs;
+  const ModelConfig* rx_model;
+  std::uint64_t sample_rate_hz;
+  std::span<std::span<IqSample>> outputs;
+};
+
+struct LauncherStats {
+  std::uint64_t host_starts = 0;
+  std::uint64_t completed_windows = 0;
+  std::uint64_t updated_windows = 0;
+  std::uint64_t kernel_edits = 0;
+};
+
+struct GraphStats {
+  std::uint64_t launches = 0;
+  std::uint64_t shared_launches = 0;
+  std::uint64_t receivers = 0;
+  std::size_t max_receivers = 0;
 };
 
 class ChannelProcessor {
@@ -121,13 +149,25 @@ public:
   // through its model, sums the lanes per RX port, and applies the receiver
   // model with the noise that pruned lanes added. `window` is what the channel
   // state manager's begin_window returned for `inputs`, after fold. The
-  // backend changes no channel state.
+  // backend records the completed length and iteration count for GPU
+  // selection. The manager advances the node clock after processing.
   virtual void process_window(const std::string& dst_key,
                               ChannelWindow& window,
                               const std::vector<SuperpositionInput>& inputs,
                               const ModelConfig* rx_model,
                               std::uint64_t sample_rate_hz,
                               std::span<std::span<IqSample>> outputs) = 0;
+
+  // The global CUDA graph submits all ready nodes together. The other
+  // backends preserve their single-node execution order.
+  virtual void process_windows(std::span<const ReceiverWindow> ready)
+  {
+    for (const auto& r : ready) {
+      process_window(r.node, r.window, r.inputs, r.rx_model, r.sample_rate_hz, r.outputs);
+    }
+  }
+  virtual LauncherStats launcher_stats(const std::string&) const { return {}; }
+  virtual GraphStats graph_stats() const { return {}; }
 
   // Single-row adapter for scalar destinations: the same window with Nr = 1.
   void process_superposition(const std::string& dst_key,
@@ -151,6 +191,9 @@ public:
   // Bind once in incoming edge order after registration. Keep the storage
   // in place until release_gpu_rings() after all workers stop.
   virtual bool indexes_tx_rings(const std::string& /*dst_key*/) const { return false; }
+  // True if a bound GPU ring can be read without first measuring input
+  // power on the CPU. The CUDA graph then decides the common input length.
+  virtual bool selects_gpu_window(const std::string& /*dst_key*/) const { return false; }
   // Additional TX ring slots reserved behind the slowest reader. A bound
   // ring must keep these samples until all readers have passed them by
   // this distance. The wrap extension is separate.

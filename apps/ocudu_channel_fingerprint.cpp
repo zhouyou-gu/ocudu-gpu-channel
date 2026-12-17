@@ -14,6 +14,9 @@
 //     cpu_threads=<n>   runtime.cpu_threads
 //     batch=<samples>   runtime.batch_samples
 //     hostmem=<mode>    runtime.cuda_host_memory
+//     launcher=cpu|gpu  launcher of the per-receiver CUDA kernel sequence
+//     graph_global=1    one CUDA graph for all ready nodes
+//     graph_window=<n>  CUDA graph window limit (0 selects the batch size)
 //     updates=<file>    channel updates, one per line: "<window> <JSON request>".
 //                       Each request is handed to the channel state manager
 //                       before the first call of that window. Lines starting with # are
@@ -95,6 +98,17 @@ int run(int argc, char** argv)
     if (k == "batch") {
       cfg.runtime.batch_samples_auto = false;
       cfg.runtime.batch_samples = static_cast<std::size_t>(std::stoull(v));
+    } else if (k == "launcher") {
+      if (v != "cpu" && v != "gpu") throw std::runtime_error("launcher expects cpu or gpu");
+      cfg.runtime.cuda_launcher = v == "gpu" ? CudaLauncher::Gpu : CudaLauncher::Cpu;
+    } else if (k == "graph_global") {
+      if (v != "0" && v != "1") throw std::runtime_error("graph_global expects 0 or 1");
+      cfg.runtime.cuda_graph_global = v == "1";
+    } else if (k == "graph_window") {
+      if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) {
+        throw std::runtime_error("graph_window expects a nonnegative sample count");
+      }
+      cfg.runtime.cuda_graph_window_samples = std::stoull(v);
     } else if (k == "hostmem") {
       cfg.runtime.cuda_host_memory = parse_cuda_host_memory(v);
     } else if (k == "dump") {
@@ -224,6 +238,14 @@ int run(int argc, char** argv)
         }
       }
     }
+    struct NodeBuffers {
+      std::vector<SuperpositionInput> in;
+      std::vector<std::vector<IqSample>> storage;
+      std::vector<std::span<IqSample>> rows;
+    };
+    std::vector<NodeBuffers> buffers;
+    buffers.reserve(res.nodes.size());
+    std::vector<ReceiverWindow> ready;
     for (const auto& node : res.nodes) {
       std::vector<const LaneConfig*> incoming;
       for (const auto& lane : res.lanes) {
@@ -236,7 +258,8 @@ int run(int argc, char** argv)
       }
       const std::size_t count = resolve_batch_samples(cfg.runtime, node.sample_rate_hz);
       const bool need_samples = !proc->indexes_tx_rings(node.id) || channel_state.folding();
-      std::vector<SuperpositionInput> in(incoming.size());
+      auto& [in, storage, rows] = buffers.emplace_back();
+      in.resize(incoming.size());
       for (std::size_t k = 0; k != incoming.size(); ++k) {
         in[k].link_key = incoming[k]->key;
         in[k].model = find_model(cfg, incoming[k]->model_id);
@@ -247,14 +270,48 @@ int run(int argc, char** argv)
         in[k].tx_port = incoming[k]->tx_port;
       }
       const ModelConfig* rx_model = node.rx_model.empty() ? nullptr : find_model(cfg, node.rx_model);
-      std::vector<std::vector<IqSample>> storage(node.rx_ports.size(), std::vector<IqSample>(count));
-      std::vector<std::span<IqSample>> rows;
+      storage.resize(node.rx_ports.size(), std::vector<IqSample>(count));
       for (auto& s : storage) {
         rows.emplace_back(s);
       }
+      if (cfg.runtime.cuda_graph_global) {
+        auto& w = channel_state.begin_window(node.id, in, rows.size(), count);
+        channel_state.fold(w, in);
+        ready.push_back({node.id, w, in, rx_model, node.sample_rate_hz, rows});
+        continue;
+      }
       proc->process_superposition(node.id, in, rx_model, node.sample_rate_hz,
                                   std::span<std::span<IqSample>>(rows));
-      for (const auto& s : storage) {
+      if (cfg.runtime.gpu_launcher()) {
+        const auto stats = proc->launcher_stats(node.id);
+        if (stats.host_starts != 1 || stats.completed_windows != static_cast<std::uint64_t>(window + 1) ||
+            proc->selects_gpu_window(node.id)) {
+          throw std::runtime_error("unexpected GPU launcher progress for " + node.id);
+        }
+      }
+      if (const auto limit = cfg.runtime.cuda_graph_window_samples) {
+        const auto iterations = *limit ? 1 + (count - 1) / *limit : 1;
+        if (proc->last_timings().cuda_graph_iterations != iterations) {
+          throw std::runtime_error("unexpected CUDA graph iteration count for " + node.id);
+        }
+      }
+    }
+    if (!ready.empty()) {
+      proc->process_windows(ready);
+      const auto stats = proc->graph_stats();
+      if (stats.launches != static_cast<std::uint64_t>(window + 1) ||
+          stats.receivers != stats.launches * ready.size()) {
+        throw std::runtime_error("expected a single global CUDA graph launch per batch");
+      }
+      for (const auto& r : ready) {
+        const auto limit = cfg.runtime.cuda_graph_window_samples.value_or(0);
+        const auto iterations = limit ? 1 + (r.window.length - 1) / limit : 1;
+        if (r.window.gpu_iterations != iterations) throw std::runtime_error("wrong global iteration count");
+        channel_state.complete_window(r.window);
+      }
+    }
+    for (const auto& node : buffers) {
+      for (const auto& s : node.storage) {
         total = fnv(s.data(), s.size() * sizeof(IqSample), total);
         samples += s.size();
         for (const auto& x : s) {

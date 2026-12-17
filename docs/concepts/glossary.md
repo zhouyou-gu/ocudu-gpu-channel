@@ -23,6 +23,16 @@ The diagrams below name buffers, indices, and struct fields directly from `src/c
 | gNB / UE | 5G base station (gNodeB) / user equipment; both are just "nodes" to the emulator |
 | OCUDU | the Split-8 ZMQ SDR runtime that exchanges IQ slots with the broker over `tcp://` |
 
+### CUDA execution
+
+| Term | Meaning |
+|----|----|
+| CUDA graph | A reusable set of GPU operations and their dependencies. The CUDA backend supports independent graphs per receiver and a shared graph. |
+| GPU launcher | A [GPU kernel](../reference/device-pipeline.md#cuda-launcher) that starts the processing kernels for each window selected by the CPU channel state manager. |
+| Global CUDA graph | One [executable graph](../reference/device-pipeline.md#global-cuda-graph) that processes ready receiving nodes together. Each node retains its own sample position. |
+| Round | One GPU window from each participating node with remaining samples. |
+| GPU window | The consecutive sample indices processed by one iteration of edge channel processing and port signal aggregation. All receiving ports of the node use the same indices. |
+
 ### Signals and indices
 
 | Term | Meaning |
@@ -68,9 +78,9 @@ Raising the priority of a receiving thread does not raise the priority of thread
 
 | Name | What it holds |
 |----|----|
-| host_staged · device_staged | **The "staged" array.** Every incoming edge's input batch **packed back-to-back** in one contiguous block: edge `k`'s sample `idx` lives at `staged[k·count + idx]`. The broker writes per-edge batches into pinned `host_staged`, then a single H2D copies the whole concatenation to `device_staged` for the kernel to read. Total size: `N × 23 040` IQ samples. |
+| host_staged · device_staged | One row per active edge. The GPU channel kernel writes complete contributions to `device_staged[k * count + idx]`. With host staging, the CPU prepares `host_staged` and the GPU finishes the edge operations during aggregation. |
 | host_output · device_output | the node's summed RX signal; the kernel writes `device_output`, a single D2H copies to pinned `host_output`, the broker serves it over ZMQ |
-| host_steps · device_steps | flat `GpuStep` array — every edge's chain concatenated head-to-tail |
+| host_steps · device_steps | Flat array of channel steps for the active edges. The GPU channel kernel handles the leading `tdl` separately. |
 | host_step_meta · device_step_meta | `2N × int`: the first `N` entries are each edge's offset into `device_steps`; the next `N` are each edge's chain length |
 | device_rx_steps | optional second chain (the `rx_model`) — consumed by an in-place `apply_steps_kernel` pass after `superpose_kernel` |
 
@@ -80,20 +90,20 @@ An edge has its own channel parameters, phase and noise counters. For indexed in
 
 | Field | Used by | Meaning |
 |----|----|----|
-| step.type | all branches | `Scale` \| `Phase` \| `AddNoise` — selects which branch runs in the per-sample chain (the `tdl` chain step is configured but handled before this kernel runs: by `apply_channel_kernel` on device by default, or by host `stage_link()` on fallback) |
-| step.a | all | scalar: amplitude factor (Scale — used for path_loss and as the no-op pass-through for a chain-leading tdl), base phase (Phase), noise amplitude (AddNoise) |
-| step.b | Phase | phase increment per sample, in radians; `b = 2π·f`<sub>`cfo`</sub>`/f`<sub>`s`</sub> for CFO; `b = 0` for a static phase rotation |
+| step.type | all branches | Selects `Scale`, `Rotate` or `AddNoise` for the current sample. |
+| step.a | all | Amplitude factor (`Scale`), initial phase (`Rotate`) or noise standard deviation per component (`AddNoise`). |
+| step.b | Rotate | Phase increment in radians per sample. The increment is zero for a constant rotation and `2π × cfo_hz / sample_rate_hz` for a carrier frequency offset. |
 | step.seed · step.counter | AddNoise | Philox4_32_10 state — the RNG is keyed on `(seed, counter + idx)`; `counter` advances by `count` every call |
 
 ### Functions, kernels, runtime
 
 | Name | What it is |
 |----|----|
-| apply_chain() | `__device__` function that walks one chain on (i, q) in registers; called inside both kernels |
-| apply_steps_kernel | single-edge kernel; also runs in-place as the `rx_model` pass after `superpose_kernel` |
-| superpose_kernel | multi-edge superposition kernel — one thread per output sample, walks every edge, sums into `dst[idx]` |
+| apply_chain() | Device function that applies the supplied channel or receiver steps to one complex sample in registers. |
+| apply_steps_kernel | Applies the receiver model in place to the summed IQ samples at a receiving port. |
+| superpose_kernel | Sums active edge contributions for each receiving port and sample. Only the host-staged path applies edge steps inside this kernel. |
 | stage_link() | host-side fallback helper that runs the chain-leading `tdl` step (multi-tap convolution via `apply_tdl_step{_fading}` in `delay.h`) before the H2D copy. The production path is `apply_channel_kernel` on device ([The channel — applied per edge (device kernel by default, host fallback)](../reference/device-pipeline.md#kernels) Diagram S); `stage_link()` runs only when the per-node dispatch gate doesn't fire (mixed-edge or non-tdl-leading topologies), and as the CPU-backend reference |
-| apply_channel_kernel | device-side per-edge channel kernel in `src/device_channel.cu` — runs the multi-tap convolution + Jakes Doppler + Rician LOS on the GPU, materialising the per-tap coarse grid in block shared memory at slot start. Production path for all-leading-tdl topologies; landed Phase 2 D3 |
+| apply_channel_kernel | Computes the tap sum and applies the remaining channel steps for each active edge and sample. Writes the complete contribution before [port aggregation](../reference/device-pipeline.md#superposition). |
 | process_window | the backend's part of one window of one node: shapes the active edges, sums them per RX port and applies the receiver model. The broker calls it between the channel state manager's `begin_window`/`fold` and `complete_window` |
 | process_superposition | one whole window for a caller that already holds the samples: it makes the channel state manager's calls and `process_window` in order. Used by the benchmark and the tests, with one edge for the single-edge case (an earlier `process_into` API was unified away — see [Methodology and test matrices](../reports/performance/measured-boundaries.md#perf-method)) |
 | channel state manager | the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state of every physical link, applies channel updates, and decides which edges are omitted from calculation (`include/ocudu_gpu_channel/channel_state.h`) |

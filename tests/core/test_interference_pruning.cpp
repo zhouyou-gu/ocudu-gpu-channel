@@ -21,10 +21,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <numbers>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -334,6 +336,52 @@ ocg::TopologyConfig make_multicell_1x1(ocg::Backend backend, std::size_t count,
     cfg.models.emplace("rx_noise", make_rx_noise_model("rx_noise", rx_noise_power));
   }
   return cfg;
+}
+
+// Compare the same receiver noise samples with folded power and with that
+// power included explicitly in the floor. Both active edges have nonunit gain.
+void test_edge_steps_preserve_receiver_noise()
+{
+  if (!has_cuda_gpu()) return;
+  constexpr std::size_t count = 513;
+  constexpr double floor = 0.01;
+  constexpr double folded = 2.0 * 0.001; // two unit-power inputs at -30 dB
+  const ocg::IqBuffer unit(count, {1.0F, 0.0F});
+  const ocg::IqBuffer zero(count, {0.0F, 0.0F});
+  auto run = [&](bool fold, bool signal) {
+    auto cfg = make_multicell_1x1(ocg::Backend::Cuda, count, -20.0, fold, fold ? floor : floor + folded);
+    cfg.models.at("far_if") = make_tdl_pathloss_model("far_if", 30.0);
+    auto& serving = cfg.models.at("serving");
+    serving = make_tdl_pathloss_model("serving", 6.0);
+    serving.chain.push_back({.type = ocg::ModelStepType::Phase, .params = {{"phase_rad", 0.25}}});
+    serving.chain.push_back({.type = ocg::ModelStepType::Cfo, .params = {{"cfo_hz", 5000.0}}});
+    cfg.models.at("strong_if") = make_tdl_pathloss_model("strong_if", 18.0);
+    auto proc = ocgtest::create_processor(cfg);
+    const auto& active = signal ? unit : zero;
+    const std::vector<ocg::SuperpositionInput> inputs = {
+        {.link_key = "gnb0>ue0:serving", .model = &serving, .samples = active},
+        {.link_key = "gnb1>ue0:strong_if", .model = &cfg.models.at("strong_if"), .samples = active},
+        {.link_key = "gnb2>ue0:far_if", .model = &cfg.models.at("far_if"), .samples = unit},
+        {.link_key = "gnb3>ue0:far_if", .model = &cfg.models.at("far_if"), .samples = unit},
+    };
+    ocg::IqBuffer output(count);
+    ocgtest::run_window(*proc, "ue0", inputs, &cfg.models.at("rx_noise"), 23040000, std::span(output));
+    const auto stats = window_counts(*proc, "ue0");
+    require(stats.used_device_channel && stats.active_lanes == 2, "expected two active GPU edges");
+    require(std::abs(stats.folded_noise_power - (fold ? folded : 0.0)) < 1e-9, "incorrect folded power");
+    return output;
+  };
+
+  const auto received = run(true, true);
+  const auto noise = run(false, false);
+  require(avg_power(noise) > 0.0, "receiver noise is missing");
+  for (std::size_t i = 0; i < count; ++i) {
+    const double phase = 0.25 + 2.0 * std::numbers::pi * 5000.0 * i / 23040000.0;
+    const double re = std::pow(10.0, -6.0 / 20.0) * std::cos(phase) + std::pow(10.0, -18.0 / 20.0);
+    const double im = std::pow(10.0, -6.0 / 20.0) * std::sin(phase);
+    require(std::hypot(received[i].i - noise[i].i - re, received[i].q - noise[i].q - im) < 1e-6,
+            "edge contributions plus receiver noise must match the received samples");
+  }
 }
 
 void test_static_1x1_pruning_and_negative_control()
@@ -1107,8 +1155,9 @@ void test_correlated_mimo_partial_pruning_and_swap()
     std::vector<ocg::IqSample> row0, row1;
     WindowCounts counts;
   };
-  auto run_backend = [&](ocg::Backend backend) {
+  auto run_backend = [&](ocg::Backend backend, ocg::CudaLauncher launcher = ocg::CudaLauncher::Cpu) {
     auto cfg = make_cfg(backend);
+    cfg.runtime.cuda_launcher = launcher;
     auto proc = ocgtest::create_processor(cfg);
     const auto resolved = ocg::resolve_topology(cfg);
     std::vector<ocg::SuperpositionInput> inputs;
@@ -1122,6 +1171,8 @@ void test_correlated_mimo_partial_pruning_and_swap()
                         .rx_port = lane.rx_port,
                         .tx_port = lane.tx_port});
     }
+    // Keep the TX addresses and launcher alive across all five windows.
+    const ocgtest::WindowGpuRings rings(*proc, "ue", inputs);
     auto send = [&](const std::string& req) {
       const auto reply = proc->channel_state().handle_update(req);
       require(reply.find("\"ok\":true") != std::string::npos, "update accepted in correlated pruning test");
@@ -1131,8 +1182,7 @@ void test_correlated_mimo_partial_pruning_and_swap()
       out.row0.resize(kCount);
       out.row1.resize(kCount);
       std::span<ocg::IqSample> rows[2] = {out.row0, out.row1};
-      ocgtest::run_window(*proc, "ue", inputs, nullptr, kRate,
-                          std::span<std::span<ocg::IqSample>>(rows));
+      proc->process_superposition("ue", inputs, nullptr, kRate, rows);
       out.counts = window_counts(*proc, "ue");
       return out;
     };
@@ -1158,6 +1208,7 @@ void test_correlated_mimo_partial_pruning_and_swap()
     }
 
     // Slot 2: runtime correlation_swap while lanes 0 and 2 are pruned.
+    const auto before_swap = proc->launcher_stats("ue");
     send(R"({"type":"correlation_swap","link_id":")" + link_key +
          R"(","kind":"kronecker","rx":[{"i":0,"j":1,"re":0.85,"im":-0.1}],"tx":[{"i":0,"j":1,"re":0.3,"im":0.2}]})");
     seq.push_back(step());
@@ -1165,6 +1216,11 @@ void test_correlated_mimo_partial_pruning_and_swap()
     if (backend == ocg::Backend::Cuda) {
       require(seq.back().counts.device_state_refreshes == 0,
               "correlation_swap while partially pruned must not rebuild tap state");
+    }
+
+    if (launcher == ocg::CudaLauncher::Gpu) {
+      require(proc->launcher_stats("ue").kernel_edits == before_swap.kernel_edits,
+              "changing correlation weights rewrote the launch parameters");
     }
 
     // Slot 3: reactivate lanes 0 and 2 -- they must pick up the correlation_swap
@@ -1179,12 +1235,29 @@ void test_correlated_mimo_partial_pruning_and_swap()
     require(seq.back().counts.active_lanes == 4, "slot 3: all 4 lanes reactivated");
     // Slot 4: steady state with all 4 lanes under the swapped correlation.
     seq.push_back(step());
+    if (launcher == ocg::CudaLauncher::Gpu) {
+      const auto stats = proc->launcher_stats("ue");
+      require(stats.host_starts == 1 && stats.completed_windows == seq.size(),
+              "one GPU launcher should process all correlated windows");
+    }
     return seq;
   };
 
   const auto cpu_seq = run_backend(ocg::Backend::Cpu);
   if (has_cuda_gpu()) {
     const auto gpu_seq = run_backend(ocg::Backend::Cuda);
+#if OCUDU_GPU_CHANNEL_HAS_CUDA
+    if (ocg::probe_cuda_hardware(0).runtime_version >= 12080) {
+      const auto replay = run_backend(ocg::Backend::Cuda, ocg::CudaLauncher::Gpu);
+      require(replay.size() == gpu_seq.size(), "GPU replay lost a correlated window");
+      for (std::size_t s = 0; s != gpu_seq.size(); ++s) {
+        constexpr auto bytes = kCount * sizeof(ocg::IqSample);
+        require(std::memcmp(replay[s].row0.data(), gpu_seq[s].row0.data(), bytes) == 0 &&
+                std::memcmp(replay[s].row1.data(), gpu_seq[s].row1.data(), bytes) == 0,
+                "CUDA launchers disagree on correlated MIMO samples");
+      }
+    }
+#endif
     require(cpu_seq.size() == gpu_seq.size(), "same slot count");
     for (std::size_t s = 0; s != cpu_seq.size(); ++s) {
       const float d0 = max_abs_diff(cpu_seq[s].row0, gpu_seq[s].row0);
@@ -1206,6 +1279,7 @@ int main()
   test_mimo_2x2_pruning_parity();
   test_dynamic_pruning_and_reactivation();
   test_residual_awgn_folding();
+  test_edge_steps_preserve_receiver_noise();
   test_window_reads_needed_lanes_only();
   test_update_keeps_fixed_matrix_tap_weights();
   test_cfo_keeps_running_while_pruned();

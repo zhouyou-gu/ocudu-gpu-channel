@@ -120,6 +120,23 @@ void apply_runtime(RuntimeConfig& runtime, const std::string& key, const std::st
     runtime.backend = parse_backend(value);
   } else if (key == "cpu_threads") {
     runtime.cpu_threads = parse_size(value, key);
+  } else if (key == "cuda_launcher") {
+    if (value != "cpu" && value != "gpu") {
+      throw std::runtime_error("runtime.cuda_launcher expects cpu or gpu");
+    }
+    runtime.cuda_launcher = value == "gpu" ? CudaLauncher::Gpu : CudaLauncher::Cpu;
+  } else if (key == "cuda_graph_global") {
+    runtime.cuda_graph_global = parse_bool(value, key);
+  } else if (key == "cuda_graph_window_samples") {
+    if (value == "auto") {
+      runtime.cuda_graph_window_samples = 0;
+    } else {
+      const auto limit = parse_size(value, key);
+      if (limit == 0) {
+        throw std::runtime_error("runtime.cuda_graph_window_samples must be positive or auto");
+      }
+      runtime.cuda_graph_window_samples = limit;
+    }
   } else if (key == "cuda_prep_threads") {
     runtime.cuda_prep_threads = parse_size(value, key);
   } else if (key == "gpu_device") {
@@ -805,6 +822,20 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
   if (config.runtime.prune_fold_to_awgn && !config.runtime.prune_threshold_db.has_value()) {
     errors.emplace_back("runtime.prune_fold_to_awgn requires runtime.prune_threshold_db");
   }
+  if (config.runtime.gpu_launcher()) {
+    if (config.runtime.backend != Backend::Cuda) {
+      errors.emplace_back("runtime.cuda_launcher: gpu requires the CUDA backend");
+    }
+    if (config.runtime.cuda_graph_global || config.runtime.cuda_graph_window_samples) {
+      errors.emplace_back("runtime.cuda_launcher: gpu requires independent CPU-selected windows");
+    }
+  }
+  if (config.runtime.cuda_graph_global && config.runtime.backend != Backend::Cuda) {
+    errors.emplace_back("runtime.cuda_graph_global requires the CUDA backend");
+  }
+  if (config.runtime.cuda_graph_window_samples && config.runtime.backend != Backend::Cuda) {
+    errors.emplace_back("runtime.cuda_graph_window_samples requires the CUDA backend");
+  }
   if (config.runtime.cuda_prep_threads == 0) {
     errors.emplace_back("runtime.cuda_prep_threads must be greater than zero");
   }
@@ -827,6 +858,10 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
     // queue_samples == batch_samples deadlocks the puller's room check.
     const std::size_t device_queue =
         device.tx_queue_samples != 0 ? device.tx_queue_samples : config.runtime.queue_samples;
+    if (device.sample_rate_hz != 0 && config.runtime.cuda_graph_window_samples.value_or(0) >
+                                          resolve_batch_samples(config.runtime, device.sample_rate_hz)) {
+      errors.emplace_back("runtime.cuda_graph_window_samples exceeds the batch size of " + device.id);
+    }
     if (device.sample_rate_hz != 0 && device_queue != 0) {
       const std::size_t batch = resolve_batch_samples(config.runtime, device.sample_rate_hz);
       if (device_queue < 2 * batch) {

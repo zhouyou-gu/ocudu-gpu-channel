@@ -4,6 +4,14 @@
 
 ## Repository State
 
+- [PR #26](https://github.com/zhouyou-gu/ocudu-gpu-channel/pull/26) and [PR #25](https://github.com/zhouyou-gu/ocudu-gpu-channel/pull/25) merged into `origin/main` at `af454c4` and `555a308`. Integration commit `a88c6d4` fixes warehouse paths and the missing Diagram Z destination.
+
+- The local [GPU launcher](docs/reference/device-pipeline.md#cuda-launcher) is the CUDA broker default on CUDA 12.8 or later. The manager owns the receiver loop while the broker supplies port clocks and moves IQ.
+
+- The [global CUDA graph](docs/reference/device-pipeline.md#global-cuda-graph) and per-node graph with GPU window selection remain separate modes. Direct processor comparisons retain CPU launches by default.
+
+- The local [CUDA pipeline](docs/reference/device-pipeline.md#pipeline) writes complete edge contributions before summing them at each receiving port. Receiver processing still follows aggregation.
+
 - Indexed GPU channels read delayed samples from the [TX port ring](docs/development/designs/gpu-window.md#reactivation). All edges from each transmitting port share its input history on `main`.
 
 - The CPU and CUDA backends share [one threshold](docs/development/designs/channel-state-manager.md#the-pruning-decision) for pruning and reactivation. The manager compares each TX/RX port pair independently and includes equality in the active set.
@@ -78,10 +86,11 @@
 
 ## Validation Record
 
-The latest row covers shared TX history on the RTX 5090 and DGX Spark. Synthetic broker checks do not establish live-radio or hardware qualification.
+The latest row covers the CUDA edge output on the RTX 5090 and DGX Spark. Synthetic broker checks do not establish live-radio or hardware qualification.
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| Complete CUDA edge output, 2026-12-16 | Both matched 189/189 fingerprints from `2902e2f`. RTX passed 17/17 CPU and 18/18 CUDA tests. | Spark passed 16/17 and 17/18 with [#13](docs/issues/0013-spark-cpu-iq-equality.md) on both revisions. Forced RTX zero-copy missed deadlines. |
 | [Shared TX history](docs/development/designs/gpu-window.md#shared-history-validation), 2026-12-15 | Identical fingerprints on RTX 5090 (162) and Spark (189). Both passed relays and GPU memory checks. RTX passed 17/17 CPU, CUDA and TSAN. | Spark passed 16/17 in both builds, with [#13](docs/issues/0013-spark-cpu-iq-equality.md) reproduced on the control. |
 | Single threshold with reactivation history, 2026-12-15 | Spark matched all 189 control fingerprints. Both memory modes met the processing budget over 120,000 timed windows and delivered the paced crossing workloads without starvation. | CPU and CUDA builds passed 16/17 each. The control reproduces [#13](docs/issues/0013-spark-cpu-iq-equality.md). |
 | GPU window indexing, 2026-12-15 | RTX 5090 passed 17/17 each for CPU, ThreadSanitizer and CUDA, 9/9 functional stages with both memory settings, and 162/162 fingerprints against `c7c3ed7`. | Forced mapped memory missed two-cell timing. Spark SSH timed out. |
@@ -110,6 +119,69 @@ The latest row covers shared TX history on the RTX 5090 and DGX Spark. Synthetic
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### Local launcher integration with PR #26 — 2026-12-17
+
+- The local checkout advanced to `a88c6d4`. Both launchers use the manager’s correlation weights and the shared source tables to generate one fading grid per active edge.
+- [RTX checks](validation/launcher-integration-20261217/summary.md) passed 21 CUDA, 17 CPU and 17 ThreadSanitizer tests. All 351 output comparisons matched, including GPU launches and both graph schedules.
+- Both launchers produced identical IQ through partial pruning, a correlation change and reactivation. The update changed weights without editing the graph.
+- Compute Sanitizer reported zero memory errors. Its synchronization checker failed on device-launched fading and on a standalone graph with an unconditional barrier, leaving that diagnostic inconclusive.
+
+### MIMO and warehouse pull requests — 2026-12-17
+
+- Both contributor heads are ancestors of `a88c6d4`. The [RTX validation](validation/pr25-26-20261217/summary.md) passed 17 CPU and 17 CUDA tests, with eight correlated MIMO fingerprints differing from `2902e2f` by at most 1.923 × 10⁻⁶ per IQ sample.
+- The relay checks passed with both memory modes. Forced zero-copy recorded five receive starvations, Spark SSH timed out and the three-machine experiment remains unverified.
+
+### Reusing the receiver graph — 2026-12-17
+
+- The backend configures each receiver’s kernel arguments and grids at initialization. Each window reads the sample position from GPU timing data and direct output addresses from a mapped table.
+- Kernel edits cover only changed arguments, grid dimensions or enabled states. The manager supplies edge indices, gain and receiver noise through existing buffers.
+
+- The [RTX 5090 tests](validation/graph-reuse-20261217/summary.md) recorded 17,600 receiver windows without graph edits. All 189 baseline and 54 launcher fingerprints matched, with 21 CUDA, 17 CPU and 17 ThreadSanitizer tests passing.
+- Graph reuse reduced median time per window pair by 22.5% against the prior GPU launcher. In a separate comparison, CPU launches took 84.27 µs and GPU launches took 92.83 µs.
+- The two-cell relay met its five-second sample target with copied buffers on both launchers. Forced zero-copy missed the target on the discrete GPU with both launchers.
+
+### GPU launches per receiving node — 2026-12-17
+
+- With `runtime.cuda_launcher: gpu`, the CPU starts each receiver’s GPU launcher once. The launcher waits for manager decisions and repeats the processing graph on the device.
+- [RTX traces](validation/device-launch-20261217/summary.md) recorded two CPU graph starts in place of 640 CPU kernel launches. Both paths retained 128 CPU completion waits, and a separate instrumented comparison matched 216 kernel executions.
+- The GPU launcher matched 54 output fingerprints. All 189 baseline fingerprints remained unchanged and the CPU and CUDA builds passed 17 and 21 tests respectively.
+- For two simultaneous 2×2 receivers, the median of four processing medians was 85.69 µs with CPU launches and 117.81 µs with GPU launches. The measurement excludes input transfers.
+- Eight synthetic relay cases passed signal checks in both memory modes. Forced mapped input fell below the target rate, with two starvations in the three-node case and four on repeat.
+- Compute Sanitizer reported no memory or synchronization errors, and all 17 CPU tests passed under ThreadSanitizer. The documentation checks passed for 144 pages.
+
+### Global CUDA graph — 2026-12-17
+
+- Global K1 and K2 share a receiver dimension. Each node retains its own sample position, receiver model and input limits. The broker groups submitted nodes without waiting for missing input.
+- The direct graph orders successive K1 kernels and successive K2 kernels independently. More than 32 rounds use a bounded conditional loop. K1 and K2 use disjoint sample ranges within each edge row.
+- [Nsight traces](validation/global-graph-20261217/summary.md) confirmed 192 of 192 eligible K1 and K2 pairs overlapped on RTX. The median first-K1 to last-K2 interval fell from 44.88 µs with the loop to 17.95 µs with direct dependencies.
+- For two simultaneous 2×2 receivers and four rounds per batch, the two-worker median was 100.64 µs globally and 118.27 µs with independent graphs. Ordinary streams took 84.76 µs per unsplit batch.
+- The RTX comparison matched all 216 global, 54 independent graph and 189 default fingerprints. All 20 CUDA tests and 17 CPU tests passed, including all CPU checks under ThreadSanitizer.
+- Compute Sanitizer found no leaks, memory errors or synchronization errors in the global graph test. The strict documentation build and site checks passed for 144 pages.
+- All eight synthetic relay scenarios passed in both memory modes. The two-cell graph grouped up to four receivers. Forced mapped input missed real-time throughput on the RTX 5090.
+- The downlink delivered 23,339,520 samples before the other transmitter started. Both directions then delivered unit-power signals without starvation, overflow, sequence gaps or transport errors.
+- Source and log hashes matched the [archive](validation/global-graph-20261217/summary.md). The isolated validation directory was removed from the RTX workstation.
+
+### CUDA graphs per receiving node — 2026-12-17
+
+- Each receiving node reuses a CUDA graph with a conditional loop. K1 computes edge contributions and K2 aggregates each port and applies its receiver model before the next GPU window.
+- Indexed rings supply a snapshot of input counts to the GPU. CPU power measurements and host staging use a host-selected range, with one channel decision and one publication per submission in both modes.
+- The [RTX 5090 comparison](validation/graph-window-20261217/summary.md) matched 189 default fingerprints and 108 graph comparisons. Unequal arrivals, output limits, wraparound and reactivation matched stream output sample by sample.
+- All 19 CUDA tests and 17 CPU tests passed, including the 17 CPU checks under ThreadSanitizer. Compute Sanitizer reported zero memory and synchronization errors and zero leaks in the graph test.
+- At 23.04 MS/s with four active edges, median processing time was 60 µs for the stream and 62 µs for one graph iteration on RTX. Splitting the same 23,040 samples into 23 iterations took 247 µs.
+- All eight synthetic broker scenarios passed with copied input at both limits and mapped input at 1,003 samples. Mapped input missed real-time throughput on the RTX 5090 despite zero reported receiver starvations.
+- The [configuration reference](docs/reference/configuration.md) covers the graph limit and the stream default. The strict documentation build and site checks passed for 144 pages.
+- Source and validation log hashes matched the [local archive](validation/graph-window-20261217/summary.md). The isolated RTX workspace was removed.
+
+### Complete edge contributions — 2026-12-16
+
+- The GPU channel kernel applies the configured edge steps to the tap sum before its single output write. Host staging still completes those steps during aggregation.
+- The CUDA edge test detected a tap-only output at sample zero in a separate RTX probe. The receiver test verified the expected signal plus the same noise realization with folded power and an equivalent explicit noise floor.
+- Both GPUs passed the synthetic relay stages in both memory settings. Compute Sanitizer reported zero errors or leaks for the edge and interference pruning tests.
+- In 60,000 timed windows per platform with default memory settings, the updated code missed three deadlines on the RTX 5090 and none on Spark. Both controls met all deadlines in this repeat.
+- With forced RTX zero-copy, 6,108 of 10,000 windows missed deadlines versus 5,806 on the control. The final two-cell relay recorded 17 receiver starvations versus two in each control trial.
+- The updated pipeline reference separates GPU channel processing from host staging. The strict documentation build passed and the site check verified 144 HTML pages and 114 legacy fragments.
+- Source and log hashes matched the local archive in `validation/edge-output-20261216/`. Both temporary validation workspaces and the Spark container were removed.
 
 ### Single pruning threshold — 2026-12-15
 
@@ -719,6 +791,10 @@ Historical ledgers:
 - [Sionna contributor at 066a702](archive/progress/AGENT_PROGRESS-ehs0-066a702.md).
 
 ## Next Resume Point
+
+- The [integrated GPU launcher](validation/launcher-integration-20261217/summary.md) is committed on local `main` above `a88c6d4`. Spark testing and live radio timing remain open.
+
+- The synchronization checker failed on an independent device-launched barrier test. The forced zero-copy two-cell relay reported nine receive starvations on RTX.
 
 - Shared TX history on `main` matched the preceding working tree in all fingerprint comparisons. Spark CPU equality and live radio validation remain open.
 

@@ -37,7 +37,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Keep CUDA as the primary target; label CPU use as reference, baseline, development or unported-model fallback.
 - Prefer configurable topologies and per-edge models. Assume a single link only when the task requires it.
 - Follow the srsRAN GRC broker: independent per-direction REQ pullers and REP servers with symmetric throttling. Hold requests until processed IQ exists; never zero-fill replies.
-- The broker moves IQ samples and decides nothing about a window. The channel state manager decides each window from sample clocks, and the broker passes it no sample count (user decision, 2026-12-14).
+- The broker moves IQ samples and decides nothing about a window. The channel state manager determines the available interval from sample clocks, and the broker passes it no sample count (user decision, 2026-12-14). Keep every GPU iteration within that interval and use the completed sample count for publication and clock advancement.
 - Bind TX rings once for GPU filtering. Retain the maximum supported delay plus interpolation before the slowest reader regardless of pruning. Use the port ring for past and current samples and preserve each edge’s first valid sample index. Index each source on the GPU from the receiving node’s window start and the ring’s logical capacity. Keep CPU sample access for power measurements and paths that process IQ on the host.
 - End a window where the samples end. A fixed window dead-locks lock-step radios whose lead is shorter than the window.
 - Keep one time per radio node: read every incoming edge at the node clock, and stop the run on a sequence gap instead of moving one edge.
@@ -60,6 +60,9 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 
 ## Validation and Evidence
 
+- Keep broker I/O separate from window selection and kernel launch. For GPU replay, verify that advancing the sample clock alone leaves the graph unchanged, and test the first window after each configuration change.
+- To isolate CUDA launch overhead, keep receiver grouping, window selection, kernel order, grid sizes, receiver processing and completion waits fixed. Check host launches and device execution separately.
+- Verify inter-window overlap from GPU kernel timestamps and dependency order. Report the number of shared launches separately from the number of receiver submissions, and distinguish GPU execution time from broker processing time.
 - Pair data-path changes with timing, throughput, buffering and IQ-continuity checks. Strict real-time gates fail on any starvation, queue overflow, sequence gap or ZMQ error.
 - Verify every radio's speed using cumulative IQ samples or slot progress against wall time. Claim UE capacity only when the gNB and every UE meet timing; attachment and comparison-audit passes are separate. Distinguish pacing, achieved rate and OS priority; record shared resources before attributing delays.
 - Observe shared-host activity outside the test container; its process namespace cannot reveal work in other containers.
@@ -77,7 +80,7 @@ Reusable workflow and preferences. File ownership and update rules are defined i
 - Change a link's pending channel state only through `update_link()`, and read it only under that link's mutex. Run `scripts/remote/cpu-ctest.sh --tsan` after any change to state that two threads touch.
 - A node waits for every incoming edge, pruned or not (user decision, 2026-12-08). Without the wait, two cells joined only by pruned edges drift apart until the rings between them are full; the live two-cell gate showed it.
 - Build one revision per remote build directory. After building another revision in a shared directory, clean it before building the working tree again.
-- Pass one test name to `-R` of `scripts/remote/cpu-ctest.sh`: the remote shell splits a pattern at `|`.
+- Pass one test name to `-R` of `scripts/remote/cpu-ctest.sh` because the remote shell splits a pattern at `|`. Schedule broker test suites separately on each host because they bind the same loopback ports.
 - After a mutation probe, give the restored source file a new modification time before the next remote run. The upload keeps file times, so a build can keep the object compiled from the probe.
 - Judge stochastic quantities against an ensemble or the exact realization's analytic prediction; state which the test uses. Check analytic expectations before changing tolerances and record measured spread beside them.
 - Compare defect statistics in passing and failing runs before assuming distinct failure states. Check whether protocol silence, such as DTX, is legitimate before treating absence as a fault.

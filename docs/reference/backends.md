@@ -6,7 +6,7 @@
 
 ## The staged buffer — packing N edges for one H2D
 
-The staged buffer holds one row of channel output per active edge before superposition. On the GPU path, each edge reads its TX port’s [ring](#gpu-ring) at the receiving node’s [sample clock](../concepts/timing.md#alignment). The filter writes directly into the staged buffer on the GPU. The packing and transfer below apply to channels that use host staging.
+The staged buffer holds one row per active edge. On the GPU path, the channel kernel reads the TX port's [ring](#gpu-ring) at the receiving node's [sample clock](../concepts/timing.md#alignment). It writes each edge's complete contribution to the buffer. With host staging, the GPU applies the remaining edge operations during aggregation with either per-receiver launcher. The [CUDA graph](device-pipeline.md#cuda-window-graph) completes these operations in K1 before K2 aggregates the port signal. The packing and transfer below describe host staging.
 
 ```{raw} html
 <div class="legacy-diagram"><div class="stage-fig">

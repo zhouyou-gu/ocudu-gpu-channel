@@ -1,6 +1,7 @@
 // The GPU channel kernel reads current and delayed IQ from the same TX port.
 
 #include "ocudu_gpu_channel/device_channel.h"
+#include "graph_window.cuh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -182,7 +183,8 @@ __device__ inline InputWindow source_window(const DeviceSourceTable& sources,
 {
   if (sources.rings != nullptr) {
     const DeviceTxRing ring = sources.rings[source];
-    const auto position = sources.start % ring.capacity;
+    const auto start = sources.window_start ? *sources.window_start : sources.start;
+    const auto position = start % ring.capacity;
     return {ring.data + position, ring.data, position, ring.capacity};
   }
   // Explicit windows may be compacted. Their history keeps the original
@@ -194,16 +196,20 @@ __device__ inline InputWindow source_window(const DeviceSourceTable& sources,
   return {current, history, kTxHistorySamples, kTxHistorySamples};
 }
 
-__global__ void apply_channel_kernel(
+__device__ __forceinline__ void process_edge(
     const DeviceLinkState* __restrict__ states,
-    const __grid_constant__ DeviceSourceTable sources,
+    const DeviceSourceTable& sources,
     const float2* __restrict__ fading_grid,
+    DeviceEdgeSteps edge_steps,
     IqSample* __restrict__ out_buffer,
     int n_links,
     int count,
     float sample_rate_hz,
     const int* __restrict__ active_edges,
-    const int* __restrict__ active_src_index)
+    const int* __restrict__ active_src_index,
+    int first,
+    int end,
+    int ready)
 {
   // Per-block shared state for the fading path. Sized at compile time so
   // no extern shared memory plumbing at the call site.
@@ -223,12 +229,11 @@ __global__ void apply_channel_kernel(
   const auto input = source_window(sources, s->src_index, active_src_index, a, count);
   const auto* source_iq = input.current;
 
-  // Non-tdl link: pass-through (the kernel still runs on these for uniformity;
-  // the cost is one global-memory read + write per sample, negligible).
+  // With no taps, the source sample enters the edge steps directly.
   if (s->has_tdl == 0) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < count) {
-      out_buffer[static_cast<std::size_t>(a) * count + idx] = source_iq[idx];
+    const int idx = first + blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < end) {
+      out_buffer[static_cast<std::size_t>(a) * count + idx] = apply_edge_steps(source_iq[idx], edge_steps, a, idx);
     }
     return;
   }
@@ -293,8 +298,8 @@ __global__ void apply_channel_kernel(
   }
 
   // -------- Per-sample work.
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= count) {
+  const int idx = first + blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= end) {
     return;
   }
 
@@ -352,7 +357,7 @@ __global__ void apply_channel_kernel(
       const int read_idx = idx - tau_int + 3 - i;
       float si = 0.0f;
       float sq = 0.0f;
-      if (read_idx >= count) {
+      if (read_idx >= ready) {
         // Future read: zero (matches delay.h's apply_tdl_step bound).
       } else if (read_idx >= 0) {
         const IqSample sam = source_iq[read_idx];
@@ -380,13 +385,75 @@ __global__ void apply_channel_kernel(
     acc_q += gain * xq;
   }
 
-  IqSample out;
-  out.i = acc_i;
-  out.q = acc_q;
-  out_buffer[static_cast<std::size_t>(a) * count + idx] = out;
+  // Finish the edge in registers before its only write to the port sum input.
+  out_buffer[static_cast<std::size_t>(a) * count + idx] = apply_edge_steps({acc_i, acc_q}, edge_steps, a, idx);
+}
+
+__global__ void apply_channel_kernel(
+    const DeviceLinkState* __restrict__ states,
+    const __grid_constant__ DeviceSourceTable sources,
+    const float2* __restrict__ fading_grid,
+    DeviceEdgeSteps edge_steps,
+    IqSample* __restrict__ out_buffer,
+    int n_links,
+    int count,
+    float sample_rate_hz,
+    const int* __restrict__ active_edges,
+    const int* __restrict__ active_src_index)
+{
+  process_edge(states, sources, fading_grid, edge_steps, out_buffer, n_links, count,
+               sample_rate_hz, active_edges, active_src_index, 0, count, count);
+}
+
+// K1 uses the same edge calculation and the same time origin as a single
+// launch. Skip whole inactive blocks before any shared-memory barriers.
+__device__ __forceinline__ void graph_edges(const GraphWindow* w, int first, int length)
+{
+  const int a = blockIdx.y;
+  if (a >= w->active || blockIdx.x * blockDim.x >= length) return;
+  if (w->host_staged) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < length) {
+      const auto pos = static_cast<std::size_t>(a) * w->count + first + i;
+      w->staged[pos] = apply_edge_steps(w->host_staged[pos], w->edges, a, first + i);
+    }
+    return;
+  }
+  process_edge(w->states, w->sources, reinterpret_cast<const float2*>(w->fading_grid),
+               w->edges, w->staged, w->active, w->count, w->sample_rate, w->active_edges,
+               w->active_sources, first, first + length, w->progress.ready);
+}
+
+__global__ void graph_channel_kernel(const GraphWindow* w)
+{
+  graph_edges(w, w->progress.offset, w->progress.length);
+}
+
+// One grid for all ready receivers. The z coordinate selects a receiver,
+// y an active edge and x its samples. Every branch here is block-uniform.
+__global__ void global_channel_kernel(const GraphBatch* batch, int ahead)
+{
+  const auto* w = batch->windows[blockIdx.z];
+  const int round = batch->round + ahead;
+  if (!w || round >= w->progress.iterations) return;
+  const int first = round * w->limit;
+  graph_edges(w, first, min(w->limit, w->progress.ready - first));
 }
 
 } // namespace
+
+void* global_channel_entry()
+{
+  return reinterpret_cast<void*>(global_channel_kernel);
+}
+
+void* fading_entry() { return reinterpret_cast<void*>(generate_fading_grid_kernel); }
+void* channel_entry() { return reinterpret_cast<void*>(apply_channel_kernel); }
+
+void* graph_channel_entry()
+{
+  return reinterpret_cast<void*>(graph_channel_kernel);
+}
 
 bool build_device_link_state(
     const ModelStep& step,
@@ -604,6 +671,7 @@ void launch_apply_channel_kernel_static(
     const DeviceLinkState* states,
     const DeviceSourceTable& sources,
     const float* fading_grid,
+    DeviceEdgeSteps edge_steps,
     IqSample* out_buffer,
     int n_links,
     int count,
@@ -621,7 +689,7 @@ void launch_apply_channel_kernel_static(
   const dim3 block(kBlockThreads, 1, 1);
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   apply_channel_kernel<<<grid, block, 0, s>>>(
-      states, sources, reinterpret_cast<const float2*>(fading_grid), out_buffer, n_links, count,
+      states, sources, reinterpret_cast<const float2*>(fading_grid), edge_steps, out_buffer, n_links, count,
       sample_rate_hz, active_edges, active_src_index);
 }
 

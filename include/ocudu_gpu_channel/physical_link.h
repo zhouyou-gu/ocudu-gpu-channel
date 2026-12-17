@@ -65,12 +65,9 @@ struct PhysicalLinkClock {
   std::uint64_t slot_start_samples = 0;
 };
 
-// This slot's Jakes grids for every lane of one physical link (M3.3).
-//
-// Indexed [lane][chain step], lane order l = r*Nt + t. Filled by a pass that
-// runs before any lane of the slot is shaped, so that M3.4 can apply the
-// cross-lane mixing in between -- correlation needs every lane's grid at once,
-// which is impossible while a lane builds its grid inside its own convolution.
+// The CPU builds the Jakes grids in lane order (l = r*Nt + t) and applies
+// the mixing matrix before convolution. The GPU uses one row of weights per
+// active edge to compute its correlated grid from the shared source tables.
 //
 // Written by the one producer thread that owns the link's destination node, so
 // no locking: a physical link has exactly one destination.
@@ -237,8 +234,7 @@ struct LinkSnapOutcome {
   bool profile_activated = false;
   bool matrix_profile_activated = false;
   bool history_reset_required = false;
-  // The link's mixing matrix was replaced, so a backend that keeps a device
-  // copy has to upload it before the window's kernels run.
+  // The GPU needs the updated weights before each edge next contributes.
   bool correlation_changed = false;
 };
 
