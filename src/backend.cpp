@@ -93,6 +93,8 @@ std::uint64_t estimate_cuda_device_footprint_bytes(const TopologyConfig& config)
     total += incoming * std::max<std::uint64_t>(1, max_steps) * 24;  // GpuStep ≈ 24 B
     total += 2 * incoming * sizeof(int);                    // device_step_meta
     total += incoming * sizeof(DeviceLinkState);            // device_link_states
+    total += incoming * sizeof(DeviceFadingSource);         // device_fading_sources
+    total += incoming * sizeof(DeviceEdgeCorrelation);      // device_edge_correlations
     total += static_cast<std::uint64_t>(src_to_index.size())
              * count * iq_bytes;                            // device_source_iq
   }

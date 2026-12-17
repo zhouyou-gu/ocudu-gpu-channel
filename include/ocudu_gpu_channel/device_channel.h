@@ -41,19 +41,36 @@ static_assert(kDeviceMaxFadingSubrays == kTdlFadingSinusoids,
 // clamps (slight interpolation accuracy loss; the host path is unaffected).
 constexpr int kDeviceMaxGridPoints = 32;
 
-// One correlated physical link, as the device sees it (M3.4): which edges of
-// this node are its lanes, in lane order l = r*Nt + t, and the mixing matrix L
-// with L L^H = R. Split into real and imaginary planes so the struct stays POD
-// and cudaMemcpy-able without a complex type on the device.
+// One independent unit-power Jakes diffuse source stream (all taps, all
+// sub-rays). Stored once per source stream in a flat per-node device array so
+// all lanes of a MIMO link share that link's L contiguous entries by
+// `source_base` (O(L*M) parameter memory rather than O(L^2*M)).
 //
-// Only correlated links get one. An iid link is absent from the table, and the
-// mixing kernel then never touches its grids -- which is what keeps an
-// uncorrelated topology bit-identical to its pre-M3 self.
-struct DeviceCorrelationGroup {
-  int n_lanes;
-  int edge_index[kMaxCorrelatedLanes];
-  float mixing_re[kMaxCorrelatedLanes][kMaxCorrelatedLanes];
-  float mixing_im[kMaxCorrelatedLanes][kMaxCorrelatedLanes];
+// Precomputes double-precision Doppler angular frequencies
+// omega_m = 2*pi*f_d_max*cos(alpha_m) alongside initial phases phi_m so the
+// device fading grid kernel avoids per-window FP64 cos() calls while keeping
+// long-run phase parity with host delay.h.
+struct DeviceFadingSource {
+  double tap_omega_d[kDeviceMaxTaps][kDeviceMaxFadingSubrays];
+  float  tap_phi[kDeviceMaxTaps][kDeviceMaxFadingSubrays];
+};
+
+// Per-edge handle into the link's shared source Jakes tables and its
+// manager-derived lower-triangular spatial correlation weight row
+// {L_{l,0}, ..., L_{l,weight_count-1}}.
+//
+// Kept separate from DeviceLinkState so runtime correlation_swap updates only
+// this compact struct and never rebuilds or re-uploads tap state.
+//   weight_count == 0 => iid fast path: uses fading_sources[source_base + lane_index]
+//                        with unit weight (1 + 0j), bit-identical to pre-M3.
+//   weight_count >  0 => combines source streams c in [0, weight_count) using
+//                        weight_re/im[c], skipping zero entries.
+struct DeviceEdgeCorrelation {
+  int   source_base;
+  int   lane_index;
+  int   weight_count;
+  float weight_re[kMaxCorrelatedLanes];
+  float weight_im[kMaxCorrelatedLanes];
 };
 
 // One per incoming edge. The GPU only reads this state.
@@ -90,15 +107,19 @@ struct DeviceLinkState {
   float los_coeff_re;
   float los_coeff_im;
 
-  float tap_alpha[kDeviceMaxTaps][kDeviceMaxFadingSubrays];        // sub-ray angles (uniform [0, 2pi))
-  float tap_phi[kDeviceMaxTaps][kDeviceMaxFadingSubrays];          // sub-ray initial phases
-
   // First valid sample on the channel clock after the last structural
   // update. Other edges sharing this TX port can have different boundaries.
   unsigned long long history_start;
 
   MutableParams live;
 };
+
+// Populate a DeviceFadingSource from the leading TDL step and host-drawn
+// Jakes sub-rays (run once at prepare() time).
+void build_device_fading_source(
+    const ModelStep& step,
+    const TdlFadingState& host_fading,
+    DeviceFadingSource& out);
 
 // Populate a DeviceLinkState from the matching host-side ModelStep + the
 // per-link fading state (alpha/phi/phi_los) that was already drawn host-side
@@ -169,11 +190,15 @@ void refresh_all_taps_from_live(DeviceLinkState& s,
 // view -- correlation (M3.4) is a map ACROSS the lanes of a link, so the grid
 // has to exist as data between the two steps.
 //
-// next_slot_start holds the end of the window for each grid in launch
-// order, including pruned edges needed only for spatial correlation.
+// next_slot_start holds the end of the window for each active edge in launch
+// order. Each active edge evaluates its own (possibly correlated) fading grid
+// independently using its link's shared source tables and manager-assigned
+// lower-triangular weights {L_{l,c}} -- no cross-edge mixing kernel is needed.
 // Launch: dim3(n_links), dim3(kDeviceMaxTaps) -- one thread per tap.
 void launch_generate_fading_grid_kernel(
     const DeviceLinkState* states,
+    const DeviceFadingSource* fading_sources,
+    const DeviceEdgeCorrelation* edge_correlations,
     float* grid,
     const unsigned long long* next_slot_start,
     int n_links,
@@ -181,21 +206,6 @@ void launch_generate_fading_grid_kernel(
     float sample_rate_hz,
     void* stream,
     const int* active_edges = nullptr);
-
-// Replaces each correlated link's independent grids w with g = L w, in place,
-// at every tap and grid point. Runs between the generator and the convolution
-// on the same stream -- the gap M3.3 opened.
-//
-// Launch: dim3(n_groups), dim3(256).
-void launch_mix_fading_grid_kernel(
-    float* grid,
-    const DeviceCorrelationGroup* groups,
-    const DeviceLinkState* states,
-    int n_groups,
-    int count,
-    float sample_rate_hz,
-    void* stream,
-    const int* active_groups = nullptr);
 
 // One fixed entry per original TX port. The repeated prefix after capacity
 // makes [start, start + count) contiguous even when it wraps.

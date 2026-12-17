@@ -1048,6 +1048,155 @@ void test_pruning_counts_are_per_node()
           "the active link's telemetry says active at -6 dB");
 }
 
+// Manager-promoted spatial correlation decouples sibling edges of a MIMO link:
+// pruning lanes of a correlated 2x2 link must keep the active lanes' correlated
+// fading identical to CPU, skip tap refreshes on pruned lanes, and deliver any
+// correlation_swap that arrived while pruned as soon as those lanes reactivate.
+void test_correlated_mimo_partial_pruning_and_swap()
+{
+  constexpr std::size_t kCount = 128;
+  constexpr std::uint64_t kRate = 23040000ULL;
+  const auto tx0 = make_signal(kCount, 0.13F, 0.0F);
+  const auto tx1 = make_signal(kCount, 0.29F, 1.1F);
+
+  auto make_cfg = [&](ocg::Backend backend) {
+    ocg::TopologyConfig cfg;
+    cfg.runtime.backend = backend;
+    cfg.runtime.batch_samples_auto = false;
+    cfg.runtime.batch_samples = kCount;
+    cfg.runtime.queue_samples = kCount * 4;
+    cfg.runtime.prune_threshold_db = -30.0;
+    cfg.devices = {
+        {.id = "g_p0", .sample_rate_hz = kRate, .tx_endpoint = "t0", .rx_endpoint = "r0"},
+        {.id = "g_p1", .sample_rate_hz = kRate, .tx_endpoint = "t1", .rx_endpoint = "r1"},
+        {.id = "u_p0", .sample_rate_hz = kRate, .tx_endpoint = "t2", .rx_endpoint = "r2"},
+        {.id = "u_p1", .sample_rate_hz = kRate, .tx_endpoint = "t3", .rx_endpoint = "r3"},
+    };
+    cfg.radio_nodes = {
+        {.id = "gnb", .tx_ports = {"g_p0", "g_p1"}, .rx_ports = {"g_p0", "g_p1"}},
+        {.id = "ue",  .tx_ports = {"u_p0", "u_p1"}, .rx_ports = {"u_p0", "u_p1"}},
+    };
+    cfg.links = {
+        {.from = "gnb", .to = "ue", .model = "corr_mimo"},
+        {.from = "ue", .to = "gnb", .model = "corr_mimo"},
+    };
+    ocg::ModelConfig m;
+    m.id = "corr_mimo";
+    ocg::ModelStep tdl;
+    tdl.type = ocg::ModelStepType::Tdl;
+    tdl.taps_declared = true;
+    tdl.taps = {
+        {.delay_samples = 0.0, .gain_db = 0.0, .phase_rad = 0.0},
+        {.delay_samples = 2.0, .gain_db = -4.0, .phase_rad = 0.15},
+    };
+    tdl.fading_enabled = true;
+    tdl.fading_f_d_max_hz = 60.0;
+    tdl.fading_grid_us = 1.0;
+    tdl.fading_spectrum = ocg::FadingSpectrum::Jakes;
+    m.chain.push_back(std::move(tdl));
+    m.spatial_correlation.declared = true;
+    m.spatial_correlation.kind = ocg::SpatialCorrelationKind::Kronecker;
+    m.spatial_correlation.rx = {{.i = 0, .j = 1, .re = 0.6, .im = 0.25}};
+    m.spatial_correlation.tx = {{.i = 0, .j = 1, .re = 0.5, .im = -0.15}};
+    cfg.models.emplace(m.id, std::move(m));
+    require(ocg::validate_config(cfg).empty(), "correlated MIMO pruning topology validates");
+    return cfg;
+  };
+
+  struct SlotOut {
+    std::vector<ocg::IqSample> row0, row1;
+    WindowCounts counts;
+  };
+  auto run_backend = [&](ocg::Backend backend) {
+    auto cfg = make_cfg(backend);
+    auto proc = ocgtest::create_processor(cfg);
+    const auto resolved = ocg::resolve_topology(cfg);
+    std::vector<ocg::SuperpositionInput> inputs;
+    std::string link_key;
+    for (const auto& lane : resolved.lanes) {
+      if (lane.dst_node != "ue") continue;
+      link_key = lane.physical_link_key;
+      inputs.push_back({.link_key = lane.key,
+                        .model = &cfg.models.at(lane.model_id),
+                        .samples = lane.tx_port == 0 ? tx0 : tx1,
+                        .rx_port = lane.rx_port,
+                        .tx_port = lane.tx_port});
+    }
+    auto send = [&](const std::string& req) {
+      const auto reply = proc->channel_state().handle_update(req);
+      require(reply.find("\"ok\":true") != std::string::npos, "update accepted in correlated pruning test");
+    };
+    auto step = [&]() {
+      SlotOut out;
+      out.row0.resize(kCount);
+      out.row1.resize(kCount);
+      std::span<ocg::IqSample> rows[2] = {out.row0, out.row1};
+      ocgtest::run_window(*proc, "ue", inputs, nullptr, kRate,
+                          std::span<std::span<ocg::IqSample>>(rows));
+      out.counts = window_counts(*proc, "ue");
+      return out;
+    };
+
+    std::vector<SlotOut> seq;
+    // Slot 0: all 4 lanes active with initial Kronecker correlation.
+    seq.push_back(step());
+    require(seq.back().counts.active_lanes == 4, "slot 0: all 4 correlated lanes active");
+
+    // Slot 1: prune lanes (rx=0,tx=0)=0 and (rx=1,tx=0)=2 via matrix_profile_swap
+    // (-60 dB), keeping lanes 1 and 3 active (0 dB). Lane 3 depends on sources 0..3.
+    send(R"({"type":"matrix_profile_swap","link_id":")" + link_key +
+         R"(","nt":2,"nr":2,"lanes":[)"
+         R"({"rx_port":0,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":-60,"phase_rad":0},{"delay_samples":2,"gain_db":-64,"phase_rad":0.15}]},)"
+         R"({"rx_port":0,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]},)"
+         R"({"rx_port":1,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":-60,"phase_rad":0},{"delay_samples":2,"gain_db":-64,"phase_rad":0.15}]},)"
+         R"({"rx_port":1,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]}]})");
+    seq.push_back(step());
+    require(seq.back().counts.active_lanes == 2, "slot 1: 2 of 4 correlated lanes pruned");
+    if (backend == ocg::Backend::Cuda) {
+      require(seq.back().counts.device_state_refreshes == 2,
+              "CUDA must refresh only the 2 active lanes, not pruned siblings");
+    }
+
+    // Slot 2: runtime correlation_swap while lanes 0 and 2 are pruned.
+    send(R"({"type":"correlation_swap","link_id":")" + link_key +
+         R"(","kind":"kronecker","rx":[{"i":0,"j":1,"re":0.85,"im":-0.1}],"tx":[{"i":0,"j":1,"re":0.3,"im":0.2}]})");
+    seq.push_back(step());
+    require(seq.back().counts.active_lanes == 2, "slot 2: still 2 active lanes after correlation_swap");
+    if (backend == ocg::Backend::Cuda) {
+      require(seq.back().counts.device_state_refreshes == 0,
+              "correlation_swap while partially pruned must not rebuild tap state");
+    }
+
+    // Slot 3: reactivate lanes 0 and 2 -- they must pick up the correlation_swap
+    // that landed while they were pruned.
+    send(R"({"type":"matrix_profile_swap","link_id":")" + link_key +
+         R"(","nt":2,"nr":2,"lanes":[)"
+         R"({"rx_port":0,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]},)"
+         R"({"rx_port":0,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]},)"
+         R"({"rx_port":1,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]},)"
+         R"({"rx_port":1,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]}]})");
+    seq.push_back(step());
+    require(seq.back().counts.active_lanes == 4, "slot 3: all 4 lanes reactivated");
+    // Slot 4: steady state with all 4 lanes under the swapped correlation.
+    seq.push_back(step());
+    return seq;
+  };
+
+  const auto cpu_seq = run_backend(ocg::Backend::Cpu);
+  if (has_cuda_gpu()) {
+    const auto gpu_seq = run_backend(ocg::Backend::Cuda);
+    require(cpu_seq.size() == gpu_seq.size(), "same slot count");
+    for (std::size_t s = 0; s != cpu_seq.size(); ++s) {
+      const float d0 = max_abs_diff(cpu_seq[s].row0, gpu_seq[s].row0);
+      const float d1 = max_abs_diff(cpu_seq[s].row1, gpu_seq[s].row1);
+      std::cout << "correlated MIMO partial pruning slot " << s
+                << ": max diff row0=" << d0 << " row1=" << d1 << "\n";
+      require(d0 < 1e-3F, "correlated MIMO partial pruning row0 CPU/CUDA parity");
+      require(d1 < 1e-3F, "correlated MIMO partial pruning row1 CPU/CUDA parity");
+    }
+  }
+}
+
 } // namespace
 
 int main()
@@ -1061,6 +1210,7 @@ int main()
   test_update_keeps_fixed_matrix_tap_weights();
   test_cfo_keeps_running_while_pruned();
   test_pruning_counts_are_per_node();
+  test_correlated_mimo_partial_pruning_and_swap();
   std::cout << "test_interference_pruning passed\n";
   return 0;
 }

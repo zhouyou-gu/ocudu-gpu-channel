@@ -28,10 +28,12 @@
 // clocks and advances each clock of a window exactly once, after the window's
 // lanes have read it.
 
+#include "ocudu_gpu_channel/correlation.h"
 #include "ocudu_gpu_channel/delay.h"
 #include "ocudu_gpu_channel/mutable_params.h"
 #include "ocudu_gpu_channel/runtime_control.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <complex>
 #include <iostream>
@@ -42,6 +44,19 @@
 #include <vector>
 
 namespace ocg {
+
+// Per-edge lower-triangular correlation weight row derived by the Channel
+// State Manager from a link's mixing factor L = M_rx (x) M_tx.
+//
+// count == 0 marks the uncorrelated (iid) fast path: the edge uses only its
+// own source fading stream with unit weight (1 + 0j), staying bit-identical
+// to the pre-correlation path.
+// count > 0 provides {L_{l,0}, ..., L_{l,count-1}} (count == l + 1 since L is
+// lower triangular).
+struct EdgeCorrelationWeights {
+  int count = 0;
+  std::array<std::complex<float>, kMaxCorrelatedLanes> weights{};
+};
 
 struct PhysicalLinkClock {
   // Sample index, counted from the start of the run, of the first sample of
@@ -95,6 +110,28 @@ struct PhysicalLinkFading {
     if (lane_ready.size() < lane_count) {
       lane_ready.resize(lane_count, 0);
     }
+  }
+
+  // Derives the lower-triangular weight row {L_{l,0}, ..., L_{l,l}} for one
+  // lane of this link. Returns count == 0 for iid links (empty mixing matrix).
+  EdgeCorrelationWeights edge_weights(int lane_index) const
+  {
+    EdgeCorrelationWeights out;
+    if (mixing.empty()) {
+      return out;
+    }
+    const int n = lanes;
+    if (lane_index < 0 || lane_index >= n || n > kMaxCorrelatedLanes ||
+        mixing.size() < static_cast<std::size_t>(n) * static_cast<std::size_t>(n)) {
+      return out;
+    }
+    out.count = lane_index + 1;
+    const std::complex<float>* row =
+        mixing.data() + static_cast<std::size_t>(lane_index) * static_cast<std::size_t>(n);
+    for (int c = 0; c != out.count; ++c) {
+      out.weights[static_cast<std::size_t>(c)] = row[c];
+    }
+    return out;
   }
 
   // Replaces the link's independent grids w with the correlated g = L w, at

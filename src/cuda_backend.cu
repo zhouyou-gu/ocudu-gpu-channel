@@ -347,17 +347,14 @@ struct CudaSuperposeState {
   // M3.3: this slot's Jakes grids for every incoming edge, written by
   // generate_fading_grid_kernel and read by apply_channel_kernel.
   float* device_fading_grid = nullptr;
-  // M3.4: one entry per correlated link feeding this node. Empty when nothing
-  // is correlated, and the mixing kernel then does not launch at all.
-  DeviceCorrelationGroup* device_correlation_groups = nullptr;
-  std::size_t n_correlation_groups = 0;
-  // M4.4: host mirror plus the link each group belongs to, so a runtime swap
-  // can rewrite ONE group and upload just that one.
-  std::vector<DeviceCorrelationGroup> host_correlation_groups;
-  // The link each group belongs to, by pointer: a lane key is not the link key
-  // (it carries the matrix suffix), and string-matching one against the other
-  // is exactly the kind of spelling dependence M2 and M4.2 removed.
-  std::vector<PhysicalLinkRuntime*> correlation_group_owner;
+  // Shared per-link source Jakes sinusoid tables (O(L*M) per link) and
+  // per-edge handles + manager-derived lower-triangular correlation weights.
+  DeviceFadingSource* device_fading_sources = nullptr;
+  DeviceEdgeCorrelation* device_edge_correlations = nullptr;
+  std::vector<DeviceEdgeCorrelation> host_edge_correlations;
+  // Marks pruned edges whose host_edge_correlations entry changed via a
+  // runtime correlation_swap while pruned, so it uploads on reactivation.
+  std::vector<char> edge_corr_dirty;
   std::size_t num_sources = 0;
   // Per-edge mapping built at prepare time: for each unique source slot s in
   // [0, num_sources), source_first_edge[s] is the index k of the FIRST edge
@@ -422,18 +419,14 @@ struct CudaSuperposeState {
   std::vector<GpuStep> host_steps;
   std::vector<int> host_step_meta;
   // Interference pruning compaction tables (allocated only when
-  // runtime.prune_threshold_db is set).
-  // Active edges first, by RX row. Only grid generation reads the suffix
-  // containing the remaining members of partially active correlation groups.
+  // runtime.prune_threshold_db is set). Active edges only, grouped by RX row.
   std::vector<int> host_active_edges;
   std::vector<int> host_active_src_index;
   std::vector<int> host_active_source_first_edge;
   std::vector<int> host_active_row_begin;
-  std::vector<int> host_active_group_indices;
   int* device_active_edges = nullptr;
   int* device_active_src_index = nullptr;
   int* device_active_row_begin = nullptr;
-  int* device_active_group_indices = nullptr;
   bool active_layout_dirty = true;
   // Precomputed per-source SNR-AWGN flags and reusable per-call scratch so
   // host preparation performs zero per-slot heap allocations.
@@ -474,7 +467,6 @@ void free_superpose_state(CudaSuperposeState& state)
   // freeing so a re-entrant call (re-prepare / dtor) doesn't
   // double-free. Vectors clear themselves; the rx_model is reset by
   // the next init_model_state call when prepare re-fires.
-  if (state.device_active_group_indices != nullptr) { cudaFree(state.device_active_group_indices); state.device_active_group_indices = nullptr; }
   if (state.device_active_row_begin != nullptr) { cudaFree(state.device_active_row_begin); state.device_active_row_begin = nullptr; }
   if (state.device_active_src_index != nullptr) { cudaFree(state.device_active_src_index); state.device_active_src_index = nullptr; }
   if (state.device_active_edges != nullptr) { cudaFree(state.device_active_edges); state.device_active_edges = nullptr; }
@@ -482,14 +474,14 @@ void free_superpose_state(CudaSuperposeState& state)
   state.host_active_src_index.clear();
   state.host_active_source_first_edge.clear();
   state.host_active_row_begin.clear();
-  state.host_active_group_indices.clear();
   state.active_layout_dirty = true;
   if (state.d2h_done != nullptr)       { cudaEventDestroy(state.d2h_done);       state.d2h_done = nullptr; }
   if (state.kernel_done != nullptr)    { cudaEventDestroy(state.kernel_done);    state.kernel_done = nullptr; }
   if (state.h2d_done != nullptr)       { cudaEventDestroy(state.h2d_done);       state.h2d_done = nullptr; }
   if (state.h2d_start != nullptr)      { cudaEventDestroy(state.h2d_start);      state.h2d_start = nullptr; }
   if (state.stream != nullptr)         { cudaStreamDestroy(state.stream);        state.stream = nullptr; }
-  if (state.device_correlation_groups != nullptr) { cudaFree(state.device_correlation_groups); state.device_correlation_groups = nullptr; }
+  if (state.device_edge_correlations != nullptr) { cudaFree(state.device_edge_correlations); state.device_edge_correlations = nullptr; }
+  if (state.device_fading_sources != nullptr)    { cudaFree(state.device_fading_sources);    state.device_fading_sources = nullptr; }
   if (state.device_fading_grid != nullptr)     { cudaFree(state.device_fading_grid);         state.device_fading_grid = nullptr; }
   // Zero-copy aliases point into the mapped host buffers freed below.
   if (state.zc_in) {
@@ -526,11 +518,10 @@ void free_superpose_state(CudaSuperposeState& state)
   state.max_links = 0;
   state.max_steps = 0;
   state.num_sources = 0;
-  state.n_correlation_groups = 0;
-  state.host_correlation_groups.clear();
-  state.host_correlation_groups.shrink_to_fit();
-  state.correlation_group_owner.clear();
-  state.correlation_group_owner.shrink_to_fit();
+  state.host_edge_correlations.clear();
+  state.host_edge_correlations.shrink_to_fit();
+  state.edge_corr_dirty.clear();
+  state.edge_corr_dirty.shrink_to_fit();
   state.use_device_channel = false;
   state.zc_in = false;
   state.zc_out = false;
@@ -853,6 +844,28 @@ public:
           static_cast<int>(resolve_batch_samples(config.runtime, destination_node.sample_rate_hz));
     }
 
+    // Load spatial correlation matrices into the channel state manager so it
+    // owns the LDL^H factorization and derives per-edge weight rows {L_{l,c}}.
+    for (const auto& group : resolved.link_groups) {
+      int first_live = -1;
+      for (int position : group.lane_index) {
+        if (position >= 0) {
+          first_live = position;
+          break;
+        }
+      }
+      if (first_live < 0) {
+        continue;
+      }
+      const auto* model =
+          find_model(config, resolved.lanes[static_cast<std::size_t>(first_live)].model_id);
+      if (model == nullptr) {
+        continue;
+      }
+      channel_state_.load_correlation(group.physical_link_key, model->spatial_correlation,
+                                      group.nt, group.nr);
+    }
+
     // Per-destination superposition state: one entry per radio node that is the
     // target of at least one lane. Keyed by NODE id, which is what the broker
     // passes as dst_key.
@@ -1159,59 +1172,81 @@ public:
         }
       }
 
-      // M3.4: group this node's edges by physical link, and build the mixing
-      // matrix of each correlated one.
-      std::vector<DeviceCorrelationGroup> groups;
+      // Build shared per-link Jakes source tables and per-edge correlation
+      // handles/weights (derived by ChannelStateManager) so each active edge
+      // evaluates its correlated fading independently without a mixing kernel.
+      std::vector<DeviceFadingSource> host_fading_sources;
+      sp.host_edge_correlations.assign(incoming, DeviceEdgeCorrelation{});
+      sp.edge_corr_dirty.assign(incoming, 0);
       {
-        std::unordered_map<std::string, std::size_t> group_of;
+        struct LinkSourceLayout {
+          int source_base = -1;
+          int n_lanes = 0;
+          std::vector<char> seen;
+        };
+        std::unordered_map<std::string, LinkSourceLayout> correlated_links;
         for (std::size_t edge = 0; edge != per_edge_lane.size(); ++edge) {
           const LaneConfig& lane = *per_edge_lane[edge];
           const auto* model = find_model(config, lane.model_id);
-          // M4.4: a link that DECLARED the block gets a group even when it is
-          // iid today -- the declaration is the opt-in that makes it
-          // runtime-correlatable, and a swap needs somewhere to land. A link
-          // that never declared one keeps the untouched pre-M3 path.
-          if (model == nullptr || !model->spatial_correlation.declared) {
+          DeviceEdgeCorrelation& edge_corr = sp.host_edge_correlations[edge];
+          edge_corr.source_base = -1;
+          edge_corr.lane_index = 0;
+          edge_corr.weight_count = 0;
+          if (model == nullptr) {
             continue;
           }
-          // A correlated link cannot be served by the host fallback: the
-          // fallback stages each edge on its own and has no cross-lane step, so
-          // it would silently drop the correlation. Refuse instead.
-          if (!sp.use_device_channel) {
-            throw std::runtime_error(
-                "node " + node.id + " falls back to host staging (an incoming edge does not lead "
-                "with tdl), but link " + lane.physical_link_key +
-                " declares spatial_correlation, which only the device path applies");
-          }
-          auto [it, inserted] = group_of.try_emplace(lane.physical_link_key, groups.size());
-          if (inserted) {
-            DeviceCorrelationGroup group{};
-            group.n_lanes = lane.nt * lane.nr;
-            for (int l = 0; l != kMaxCorrelatedLanes; ++l) {
-              group.edge_index[l] = -1;
+          const auto& lms = link_slots_.at(lane.key).model;
+          const bool has_fading = !model->chain.empty() &&
+                                  model->chain.front().type == ModelStepType::Tdl &&
+                                  model->chain.front().fading_enabled;
+          if (model->spatial_correlation.declared) {
+            // A correlated link cannot be served by the host fallback: the
+            // fallback stages each edge on its own without spatial correlation.
+            if (!sp.use_device_channel) {
+              throw std::runtime_error(
+                  "node " + node.id + " falls back to host staging (an incoming edge does not lead "
+                  "with tdl), but link " + lane.physical_link_key +
+                  " declares spatial_correlation, which only the device path applies");
             }
-            std::vector<CplxD> mixing;
-            std::string error;
-            if (!lane_mixing_matrix(model->spatial_correlation, lane.nt, lane.nr, mixing, error)) {
-              throw std::runtime_error("link " + lane.physical_link_key + ": " + error);
-            }
-            sp.correlation_group_owner.push_back(&channel_state_.link(lane.physical_link_key));
-            const int n = group.n_lanes;
-            for (int r0 = 0; r0 != n; ++r0) {
-              for (int c0 = 0; c0 != n; ++c0) {
-                const CplxD value = mixing[static_cast<std::size_t>(r0) * n + c0];
-                group.mixing_re[r0][c0] = static_cast<float>(value.real());
-                group.mixing_im[r0][c0] = static_cast<float>(value.imag());
+            auto [it, inserted] = correlated_links.try_emplace(lane.physical_link_key);
+            if (inserted) {
+              it->second.n_lanes = lane.nt * lane.nr;
+              it->second.seen.assign(static_cast<std::size_t>(it->second.n_lanes), 0);
+              if (has_fading) {
+                it->second.source_base = static_cast<int>(host_fading_sources.size());
+                host_fading_sources.resize(host_fading_sources.size() +
+                                           static_cast<std::size_t>(it->second.n_lanes));
               }
             }
-            groups.push_back(group);
+            const int lane_idx = lane.rx_port * lane.nt + lane.tx_port;
+            if (lane_idx >= 0 && lane_idx < it->second.n_lanes) {
+              it->second.seen[static_cast<std::size_t>(lane_idx)] = 1;
+              if (has_fading && it->second.source_base >= 0) {
+                build_device_fading_source(
+                    model->chain.front(), lms.tdl_fading,
+                    host_fading_sources[static_cast<std::size_t>(it->second.source_base + lane_idx)]);
+              }
+            }
+            edge_corr.source_base = it->second.source_base;
+            edge_corr.lane_index = lane_idx;
+            const EdgeCorrelationWeights& cw = lms.channel->corr_weights;
+            edge_corr.weight_count = cw.count;
+            for (int c = 0; c != cw.count; ++c) {
+              edge_corr.weight_re[c] = cw.weights[static_cast<std::size_t>(c)].real();
+              edge_corr.weight_im[c] = cw.weights[static_cast<std::size_t>(c)].imag();
+            }
+          } else if (has_fading) {
+            edge_corr.source_base = static_cast<int>(host_fading_sources.size());
+            edge_corr.lane_index = 0;
+            edge_corr.weight_count = 0;
+            host_fading_sources.emplace_back();
+            build_device_fading_source(model->chain.front(), lms.tdl_fading,
+                                       host_fading_sources.back());
           }
-          groups[it->second].edge_index[lane.rx_port * lane.nt + lane.tx_port] =
-              static_cast<int>(edge);
         }
-        for (const auto& group : groups) {
-          for (int l = 0; l != group.n_lanes; ++l) {
-            if (group.edge_index[l] < 0) {
+        for (const auto& [link_key, layout] : correlated_links) {
+          for (int l = 0; l != layout.n_lanes; ++l) {
+            if (layout.seen[static_cast<std::size_t>(l)] == 0) {
               throw std::runtime_error(
                   "node " + node.id +
                   " has a correlated link with a missing lane; correlation is defined over the "
@@ -1220,17 +1255,22 @@ public:
           }
         }
       }
-      sp.n_correlation_groups = groups.size();
-      sp.host_correlation_groups = groups;
-      if (!groups.empty()) {
-        check(cudaMalloc(reinterpret_cast<void**>(&sp.device_correlation_groups),
-                         groups.size() * sizeof(DeviceCorrelationGroup)),
-              "cudaMalloc superpose correlation groups");
-        check(cudaMemcpyAsync(sp.device_correlation_groups, groups.data(),
-                              groups.size() * sizeof(DeviceCorrelationGroup), cudaMemcpyHostToDevice,
-                              sp.stream),
-              "cudaMemcpyAsync correlation groups H2D");
+      if (!host_fading_sources.empty()) {
+        check(cudaMalloc(reinterpret_cast<void**>(&sp.device_fading_sources),
+                         host_fading_sources.size() * sizeof(DeviceFadingSource)),
+              "cudaMalloc superpose fading sources");
+        check(cudaMemcpyAsync(sp.device_fading_sources, host_fading_sources.data(),
+                              host_fading_sources.size() * sizeof(DeviceFadingSource),
+                              cudaMemcpyHostToDevice, sp.stream),
+              "cudaMemcpyAsync fading sources H2D");
       }
+      check(cudaMalloc(reinterpret_cast<void**>(&sp.device_edge_correlations),
+                       incoming * sizeof(DeviceEdgeCorrelation)),
+            "cudaMalloc superpose edge correlations");
+      check(cudaMemcpyAsync(sp.device_edge_correlations, sp.host_edge_correlations.data(),
+                            incoming * sizeof(DeviceEdgeCorrelation), cudaMemcpyHostToDevice,
+                            sp.stream),
+            "cudaMemcpyAsync edge correlations H2D");
       if (channel_state_.pruning()) {
         check(cudaMalloc(reinterpret_cast<void**>(&sp.device_active_edges),
                          incoming * sizeof(int)),
@@ -1241,11 +1281,6 @@ public:
         check(cudaMalloc(reinterpret_cast<void**>(&sp.device_active_row_begin),
                          (sp.rows + 1) * sizeof(int)),
               "cudaMalloc superpose active_row_begin");
-        if (!groups.empty()) {
-          check(cudaMalloc(reinterpret_cast<void**>(&sp.device_active_group_indices),
-                           groups.size() * sizeof(int)),
-                "cudaMalloc superpose active_group_indices");
-        }
         sp.active_layout_dirty = true;
       }
 
@@ -1366,7 +1401,6 @@ public:
         sp.host_active_src_index.clear();
         sp.host_active_source_first_edge.clear();
         sp.host_active_row_begin.assign(sp.rows + 1, 0);
-        sp.host_active_group_indices.clear();
         std::vector<int> orig_to_compact(sp.num_sources, -1);
         for (std::size_t r = 0; r != sp.rows; ++r) {
           sp.host_active_row_begin[r] = static_cast<int>(sp.host_active_edges.size());
@@ -1385,20 +1419,6 @@ public:
           }
         }
         sp.host_active_row_begin[sp.rows] = static_cast<int>(sp.host_active_edges.size());
-        for (std::size_t g = 0; g != sp.correlation_group_owner.size(); ++g) {
-          if (sp.correlation_group_owner[g]->active_lanes == 0) {
-            continue;
-          }
-          sp.host_active_group_indices.push_back(static_cast<int>(g));
-          // Mixing requires a fresh independent grid for every member.
-          const auto& group = sp.host_correlation_groups[g];
-          for (int i = 0; i < group.n_lanes; ++i) {
-            const int k = group.edge_index[i];
-            if (!window.lanes[k].active) {
-              sp.host_active_edges.push_back(k);
-            }
-          }
-        }
         check(cudaMemcpyAsync(sp.device_active_row_begin, sp.host_active_row_begin.data(),
                               (sp.rows + 1) * sizeof(int), cudaMemcpyHostToDevice, sp.stream),
               "cudaMemcpyAsync active_row_begin H2D");
@@ -1414,17 +1434,11 @@ public:
                   "cudaMemcpyAsync active_src_index H2D");
           }
         }
-        if (!sp.host_active_group_indices.empty()) {
-          check(cudaMemcpyAsync(sp.device_active_group_indices, sp.host_active_group_indices.data(),
-                                sp.host_active_group_indices.size() * sizeof(int),
-                                cudaMemcpyHostToDevice, sp.stream),
-                "cudaMemcpyAsync active_group_indices H2D");
-        }
         sp.active_layout_dirty = false;
       }
     }
 
-    // Apply the window boundary to edge parameters and correlation groups.
+    // Apply the window boundary to edge parameters and per-edge correlation weights.
     std::size_t device_state_refreshes = 0;
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       auto& lms_for_snap = link_slots_.at(inputs[k].link_key).model;
@@ -1438,11 +1452,9 @@ public:
         sp.host_link_states[k].history_start = link.clock.slot_start_samples;
       }
 
-      // The device copy of a lane's taps is rebuilt when the taps changed and
-      // when this edge returns. Correlation also needs the current tap
-      // layout on pruned edges for the independent grids.
-      const bool needs_taps = window.lanes[k].active || link.control.correlation_declared;
-      if ((outcome.taps_changed || reactivated) && needs_taps &&
+      // The device copy of a lane's taps is rebuilt only for active edges when
+      // taps changed or when the edge returns from pruning.
+      if ((outcome.taps_changed || reactivated) && window.lanes[k].active &&
           sp.use_device_channel && sp.host_link_states[k].has_tdl) {
         ++device_state_refreshes;
         DeviceLinkState* d_state = sp.device_link_states + k;
@@ -1478,29 +1490,35 @@ public:
               "snap-refresh H2D");
       }
       if (outcome.correlation_changed) {
-        for (std::size_t g = 0; g != sp.correlation_group_owner.size(); ++g) {
-          if (sp.correlation_group_owner[g] != &link) {
-            continue;
+        DeviceEdgeCorrelation& edge_corr = sp.host_edge_correlations[k];
+        const EdgeCorrelationWeights& cw = lms_for_snap.channel->corr_weights;
+        edge_corr.weight_count = cw.count;
+        for (int c = 0; c != kMaxCorrelatedLanes; ++c) {
+          if (c < cw.count) {
+            edge_corr.weight_re[c] = cw.weights[static_cast<std::size_t>(c)].real();
+            edge_corr.weight_im[c] = cw.weights[static_cast<std::size_t>(c)].imag();
+          } else {
+            edge_corr.weight_re[c] = 0.0F;
+            edge_corr.weight_im[c] = 0.0F;
           }
-          DeviceCorrelationGroup& host_group = sp.host_correlation_groups[g];
-          const auto& mixing = link.fading.mixing;
-          const int n = host_group.n_lanes;
-          for (int r0 = 0; r0 != n; ++r0) {
-            for (int c0 = 0; c0 != n; ++c0) {
-              const std::size_t idx = static_cast<std::size_t>(r0) * n + c0;
-              const std::complex<float> value =
-                  idx < mixing.size() ? mixing[idx]
-                                      : std::complex<float>{r0 == c0 ? 1.0F : 0.0F, 0.0F};
-              host_group.mixing_re[r0][c0] = value.real();
-              host_group.mixing_im[r0][c0] = value.imag();
-            }
-          }
-          check(cudaMemcpyAsync(sp.device_correlation_groups + g, &host_group,
-                                sizeof(DeviceCorrelationGroup), cudaMemcpyHostToDevice,
-                                sp.stream),
-                "correlation-swap group H2D");
-          break;
         }
+        if (window.lanes[k].active && sp.use_device_channel &&
+            sp.device_edge_correlations != nullptr) {
+          check(cudaMemcpyAsync(sp.device_edge_correlations + k, &edge_corr,
+                                sizeof(DeviceEdgeCorrelation), cudaMemcpyHostToDevice,
+                                sp.stream),
+                "correlation-swap edge H2D");
+          sp.edge_corr_dirty[k] = 0;
+        } else {
+          sp.edge_corr_dirty[k] = 1;
+        }
+      } else if (reactivated && sp.edge_corr_dirty[k] != 0 && sp.use_device_channel &&
+                 sp.device_edge_correlations != nullptr) {
+        check(cudaMemcpyAsync(sp.device_edge_correlations + k, &sp.host_edge_correlations[k],
+                              sizeof(DeviceEdgeCorrelation), cudaMemcpyHostToDevice,
+                              sp.stream),
+              "correlation-swap reactivated edge H2D");
+        sp.edge_corr_dirty[k] = 0;
       }
       // CPU staging already retains the input of active edges.
       if (!sp.use_device_channel && !window.lanes[k].active && lms_for_snap.has_tdl) {
@@ -1509,11 +1527,8 @@ public:
     }
 
     const int active_count = static_cast<int>(window.active_lanes);
-    const int grid_count = pruning ? static_cast<int>(sp.host_active_edges.size()) : link_count;
     const std::size_t active_num_sources =
         pruning ? sp.host_active_source_first_edge.size() : sp.num_sources;
-    const int active_group_count = pruning ? static_cast<int>(sp.host_active_group_indices.size())
-                                           : static_cast<int>(sp.n_correlation_groups);
 
     // Broker windows pass only the common start and the fixed GPU table.
     // Explicit spans still serve direct processor clients and packed inputs.
@@ -1669,12 +1684,6 @@ public:
       total_steps += nsteps;
     }
 
-    // A pruned edge still contributes to a correlated sibling's fading grid.
-    for (int a = active_count; a < grid_count; ++a) {
-      const auto& lane = window.lanes[sp.host_active_edges[a]];
-      sp.host_next_slot_start[a] = lane.state->link->clock.slot_start_samples + count;
-    }
-
     // A pruned lane's steps are not built. Its frequency offset is an
     // oscillator that keeps running, so the lane returns at the phase it would
     // have had: the same advance build_steps() makes for an active lane.
@@ -1747,7 +1756,7 @@ public:
       // The source samples are in their GPU rings already.
       if (active_count > 0) {
         check(cudaMemcpyAsync(sp.device_next_slot_start, sp.host_next_slot_start,
-                              static_cast<std::size_t>(grid_count) * sizeof(unsigned long long),
+                              static_cast<std::size_t>(active_count) * sizeof(unsigned long long),
                               cudaMemcpyHostToDevice, sp.stream),
               "cudaMemcpyAsync superpose next_slot_start H2D");
       }
@@ -1796,29 +1805,19 @@ public:
     const int* dev_active_edges = pruning ? sp.device_active_edges : nullptr;
     const int* dev_active_src_index = pruning && !sp.device_tx_rings ? sp.device_active_src_index : nullptr;
     const int* dev_row_begin = pruning ? sp.device_active_row_begin : sp.device_row_begin;
-    const int* dev_active_groups = pruning ? sp.device_active_group_indices : nullptr;
 
     if (sp.use_device_channel && active_count > 0) {
       launch_generate_fading_grid_kernel(sp.device_link_states,
+                                         sp.device_fading_sources,
+                                         sp.device_edge_correlations,
                                          sp.device_fading_grid,
                                          sp.device_next_slot_start,
-                                         grid_count,
+                                         active_count,
                                          static_cast<int>(count),
                                          static_cast<float>(sample_rate_hz),
                                          sp.stream,
                                          dev_active_edges);
       check(cudaGetLastError(), "generate_fading_grid_kernel launch");
-      if (active_group_count != 0) {
-        launch_mix_fading_grid_kernel(sp.device_fading_grid,
-                                      sp.device_correlation_groups,
-                                      sp.device_link_states,
-                                      active_group_count,
-                                      static_cast<int>(count),
-                                      static_cast<float>(sample_rate_hz),
-                                      sp.stream,
-                                      dev_active_groups);
-        check(cudaGetLastError(), "mix_fading_grid_kernel launch");
-      }
       launch_apply_channel_kernel_static(sp.device_link_states,
                                           source_table,
                                           sp.device_fading_grid,

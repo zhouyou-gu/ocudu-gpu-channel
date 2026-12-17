@@ -42,19 +42,22 @@ __device__ inline void fading_grid_shape(const DeviceLinkState* s, int count,
   *points = gc;
 }
 
-// The generator (M3.3). One block per edge, one thread per tap, writing that
-// edge's Jakes coarse grid to global memory.
+// Per-edge Jakes coarse-grid generator (one block per active edge, one thread
+// per tap). Each active edge evaluates its own grid independently from its
+// link's shared DeviceFadingSource tables and manager-assigned lower-triangular
+// correlation weights {L_{l,c}}:
+//   g_l^(k)(t_p) = sum_{c=0}^{l} L_{l,c} * w_c^(k)(t_p)
 //
-// It used to run inside apply_channel_kernel, where each of the ~90 sample
-// blocks of an edge rebuilt the same grid and no block could see any lane but
-// its own. Correlation (M3.4) is a map across the lanes of a link at one tap
-// and one grid point, so the grid has to exist as data before the convolution
-// reads it -- that is what this kernel is for.
+// No cross-edge mixing kernel is required, and pruned sibling edges never need
+// to run. For iid edges (weight_count == 0), only the edge's own source stream
+// is evaluated with unit weight (1 + 0j).
 //
 // Layout: edge k, tap kt, point gp lives at
 //   grid[(k * kDeviceMaxTaps + kt) * kDeviceMaxGridPoints + gp].
 __global__ void generate_fading_grid_kernel(
     const DeviceLinkState* __restrict__ states,
+    const DeviceFadingSource* __restrict__ fading_sources,
+    const DeviceEdgeCorrelation* __restrict__ edge_correlations,
     float2* __restrict__ grid,
     const unsigned long long* __restrict__ next_slot_start,
     int n_links,
@@ -75,6 +78,10 @@ __global__ void generate_fading_grid_kernel(
   if (kt >= s->n_taps) {
     return;
   }
+  const DeviceEdgeCorrelation* corr = &edge_correlations[k];
+  if (corr->source_base < 0) {
+    return;
+  }
   int grid_stride = 1;
   int grid_count = 0;
   fading_grid_shape(s, count, sample_rate_hz, &grid_stride, &grid_count);
@@ -90,96 +97,69 @@ __global__ void generate_fading_grid_kernel(
   for (int gp = 0; gp < grid_count; ++gp) {
     row[gp] = make_float2(0.0f, 0.0f);
   }
-  for (int m = 0; m < kDeviceMaxFadingSubrays; ++m) {
-    const float alpha_km = s->tap_alpha[kt][m];
-    const float phi_km = s->tap_phi[kt][m];
-    // omega_m in double mirrors the host computation in delay.h. Without this
-    // the long-run angle0 = omega_m * slot_start_t would lose float precision
-    // after minutes of runtime and diverge from the host path.
-    const double omega_m_d = kTwoPiD * (double)s->f_d_max_hz * cos((double)alpha_km);
-    const double angle0_d = omega_m_d * slot_start_t_d + (double)phi_km;
-    // Reduce mod 2*pi in double before casting -- matches the host fmod path.
-    const float angle0 = (float)fmod(angle0_d, kTwoPiD);
-    const float omega_m = (float)omega_m_d;
-    const float step_angle = omega_m * grid_dt;
-    float c_cur, s_cur;
-    __sincosf(angle0, &s_cur, &c_cur);
-    float c_step, s_step;
-    __sincosf(step_angle, &s_step, &c_step);
-    for (int gp = 0; gp < grid_count; ++gp) {
-      row[gp].x += c_cur;
-      row[gp].y += s_cur;
-      const float c_new = c_cur * c_step - s_cur * s_step;
-      const float s_new = c_cur * s_step + s_cur * c_step;
-      c_cur = c_new;
-      s_cur = s_new;
+
+  if (corr->weight_count <= 0) {
+    // Uncorrelated (iid) fast path: evaluate only this edge's own source stream.
+    const DeviceFadingSource* src = &fading_sources[corr->source_base + corr->lane_index];
+    for (int m = 0; m < kDeviceMaxFadingSubrays; ++m) {
+      const double omega_m_d = src->tap_omega_d[kt][m];
+      const float phi_km = src->tap_phi[kt][m];
+      const double angle0_d = omega_m_d * slot_start_t_d + (double)phi_km;
+      // Reduce mod 2*pi in double before casting -- matches the host fmod path.
+      const float angle0 = (float)fmod(angle0_d, kTwoPiD);
+      const float step_angle = (float)omega_m_d * grid_dt;
+      float c_cur, s_cur;
+      __sincosf(angle0, &s_cur, &c_cur);
+      float c_step, s_step;
+      __sincosf(step_angle, &s_step, &c_step);
+      for (int gp = 0; gp < grid_count; ++gp) {
+        row[gp].x += c_cur;
+        row[gp].y += s_cur;
+        const float c_new = c_cur * c_step - s_cur * s_step;
+        const float s_new = c_cur * s_step + s_cur * c_step;
+        c_cur = c_new;
+        s_cur = s_new;
+      }
+    }
+  } else {
+    // Correlated path: fold lower-triangular weight L_{l,c} into each subray's
+    // initial phasor by linearity (L_{l,c} * e^{j*angle0}) and accumulate into
+    // row[gp] directly, skipping zero weights.
+    const int n_weights = corr->weight_count;
+    for (int c = 0; c < n_weights; ++c) {
+      const float l_re = corr->weight_re[c];
+      const float l_im = corr->weight_im[c];
+      if (l_re == 0.0f && l_im == 0.0f) {
+        continue;
+      }
+      const DeviceFadingSource* src = &fading_sources[corr->source_base + c];
+      for (int m = 0; m < kDeviceMaxFadingSubrays; ++m) {
+        const double omega_m_d = src->tap_omega_d[kt][m];
+        const float phi_km = src->tap_phi[kt][m];
+        const double angle0_d = omega_m_d * slot_start_t_d + (double)phi_km;
+        const float angle0 = (float)fmod(angle0_d, kTwoPiD);
+        const float step_angle = (float)omega_m_d * grid_dt;
+        float c0, s0;
+        __sincosf(angle0, &s0, &c0);
+        float c_cur = l_re * c0 - l_im * s0;
+        float s_cur = l_re * s0 + l_im * c0;
+        float c_step, s_step;
+        __sincosf(step_angle, &s_step, &c_step);
+        for (int gp = 0; gp < grid_count; ++gp) {
+          row[gp].x += c_cur;
+          row[gp].y += s_cur;
+          const float c_new = c_cur * c_step - s_cur * s_step;
+          const float s_new = c_cur * s_step + s_cur * c_step;
+          c_cur = c_new;
+          s_cur = s_new;
+        }
+      }
     }
   }
+
   for (int gp = 0; gp < grid_count; ++gp) {
     row[gp].x *= inv_sqrt_M;
     row[gp].y *= inv_sqrt_M;
-  }
-}
-
-// The cross-lane step (M3.4). One block per correlated link; threads split the
-// (tap, grid point) pairs. Each thread reads that point's lane vector w across
-// the link's edges, forms g = L w, and writes it back.
-//
-// This is the whole reason the generator was lifted out of the convolution: it
-// needs every lane of a link at one tap and one grid point, which no per-edge
-// block could ever see.
-__global__ void mix_fading_grid_kernel(
-    float2* __restrict__ grid,
-    const DeviceCorrelationGroup* __restrict__ groups,
-    const DeviceLinkState* __restrict__ states,
-    int n_groups,
-    int count,
-    float sample_rate_hz,
-    const int* __restrict__ active_groups)
-{
-  const int ag = blockIdx.x;
-  if (ag >= n_groups) {
-    return;
-  }
-  const int gi = active_groups != nullptr ? active_groups[ag] : ag;
-  const DeviceCorrelationGroup* group = &groups[gi];
-  const int n_lanes = group->n_lanes;
-  if (n_lanes <= 0) {
-    return;
-  }
-  const DeviceLinkState* first = &states[group->edge_index[0]];
-  if (first->has_tdl == 0 || first->fading_enabled == 0) {
-    return;
-  }
-  int grid_stride = 1;
-  int grid_points = 0;
-  fading_grid_shape(first, count, sample_rate_hz, &grid_stride, &grid_points);
-  const int n_taps = first->n_taps;
-  const int total = n_taps * grid_points;
-
-  for (int cell = threadIdx.x; cell < total; cell += blockDim.x) {
-    const int kt = cell / grid_points;
-    const int gp = cell - kt * grid_points;
-    float w_re[kMaxCorrelatedLanes];
-    float w_im[kMaxCorrelatedLanes];
-    for (int l = 0; l < n_lanes; ++l) {
-      const float2 value =
-          grid[((size_t)group->edge_index[l] * kDeviceMaxTaps + kt) * kDeviceMaxGridPoints + gp];
-      w_re[l] = value.x;
-      w_im[l] = value.y;
-    }
-    for (int l = 0; l < n_lanes; ++l) {
-      float acc_re = 0.0f;
-      float acc_im = 0.0f;
-      for (int c = 0; c < n_lanes; ++c) {
-        const float mr = group->mixing_re[l][c];
-        const float mi = group->mixing_im[l][c];
-        acc_re += mr * w_re[c] - mi * w_im[c];
-        acc_im += mr * w_im[c] + mi * w_re[c];
-      }
-      grid[((size_t)group->edge_index[l] * kDeviceMaxTaps + kt) * kDeviceMaxGridPoints + gp] =
-          make_float2(acc_re, acc_im);
-    }
   }
 }
 
@@ -483,18 +463,32 @@ bool build_device_link_state(
       out.tap_los_angle_rad[k] = 0.0F;
     }
 
-    if (step.fading_enabled && k < static_cast<int>(host_fading.tap_alpha.size())) {
-      for (int m = 0; m < kDeviceMaxFadingSubrays; ++m) {
-        out.tap_alpha[k][m] = host_fading.tap_alpha[k][m];
-        out.tap_phi[k][m] = host_fading.tap_phi[k][m];
-      }
-      if (k < static_cast<int>(host_fading.tap_phi_los.size())) {
-        out.tap_phi_los[k] = host_fading.tap_phi_los[k];
-      }
+    if (step.fading_enabled && k < static_cast<int>(host_fading.tap_phi_los.size())) {
+      out.tap_phi_los[k] = host_fading.tap_phi_los[k];
     }
   }
 
   return true;
+}
+
+void build_device_fading_source(
+    const ModelStep& step,
+    const TdlFadingState& host_fading,
+    DeviceFadingSource& out)
+{
+  std::memset(&out, 0, sizeof(out));
+  if (step.type != ModelStepType::Tdl || !step.fading_enabled) {
+    return;
+  }
+  constexpr double kTwoPiD = 6.28318530717958647692;
+  const int n_taps = std::min<int>(kDeviceMaxTaps, static_cast<int>(host_fading.tap_alpha.size()));
+  for (int k = 0; k < n_taps; ++k) {
+    for (int m = 0; m < kDeviceMaxFadingSubrays; ++m) {
+      out.tap_omega_d[k][m] =
+          kTwoPiD * step.fading_f_d_max_hz * std::cos(static_cast<double>(host_fading.tap_alpha[k][m]));
+      out.tap_phi[k][m] = host_fading.tap_phi[k][m];
+    }
+  }
 }
 
 void refresh_tap0_from_live(DeviceLinkState& s)
@@ -587,6 +581,8 @@ void refresh_all_taps_from_live(DeviceLinkState& s, int n_taps, const TapSpec* t
 
 void launch_generate_fading_grid_kernel(
     const DeviceLinkState* states,
+    const DeviceFadingSource* fading_sources,
+    const DeviceEdgeCorrelation* edge_correlations,
     float* grid,
     const unsigned long long* next_slot_start,
     int n_links,
@@ -600,25 +596,8 @@ void launch_generate_fading_grid_kernel(
   }
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   generate_fading_grid_kernel<<<n_links, kDeviceMaxTaps, 0, s>>>(
-      states, reinterpret_cast<float2*>(grid), next_slot_start, n_links, count, sample_rate_hz, active_edges);
-}
-
-void launch_mix_fading_grid_kernel(
-    float* grid,
-    const DeviceCorrelationGroup* groups,
-    const DeviceLinkState* states,
-    int n_groups,
-    int count,
-    float sample_rate_hz,
-    void* stream,
-    const int* active_groups)
-{
-  if (n_groups <= 0 || count <= 0) {
-    return;
-  }
-  cudaStream_t s = static_cast<cudaStream_t>(stream);
-  mix_fading_grid_kernel<<<n_groups, 256, 0, s>>>(
-      reinterpret_cast<float2*>(grid), groups, states, n_groups, count, sample_rate_hz, active_groups);
+      states, fading_sources, edge_correlations, reinterpret_cast<float2*>(grid),
+      next_slot_start, n_links, count, sample_rate_hz, active_edges);
 }
 
 void launch_apply_channel_kernel_static(

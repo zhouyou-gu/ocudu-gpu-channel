@@ -1,5 +1,6 @@
 #include "ocudu_gpu_channel/channel_state.h"
 
+#include "ocudu_gpu_channel/correlation.h"
 #include "ocudu_gpu_channel/interference_pruning.h"
 #include "ocudu_gpu_channel/processing.h"
 
@@ -25,6 +26,7 @@ LaneChannelState& ChannelStateManager::register_lane(const std::string& lane_key
     lane.link = &links_[physical_link_key];
     lane.lane_index = lane_index;
     lane.lane_count = lane_count;
+    lane.corr_weights = lane.link->fading.edge_weights(lane_index);
   }
   return lane;
 }
@@ -67,6 +69,33 @@ void ChannelStateManager::load_lane(LaneChannelState& lane, const MutableParams&
       lane_profile(live_taps, link.live_profile, link.live_matrix_profile, lane.lane_index));
   link.gain_db = link_gain_db(ctl.lane_gain_models, link.lane_gain);
   refresh_shadow_gain(ctl);
+}
+
+void ChannelStateManager::load_correlation(const std::string& physical_link_key,
+                                           const SpatialCorrelationConfig& correlation,
+                                           int nt, int nr)
+{
+  PhysicalLinkRuntime& runtime = links_[physical_link_key];
+  auto& fading = runtime.fading;
+  fading.lanes = nt * nr;
+  fading.mixing.clear();
+  if (correlation.declared && correlation.kind != SpatialCorrelationKind::Iid) {
+    std::vector<CplxD> mixing;
+    std::string error;
+    if (!lane_mixing_matrix(correlation, nt, nr, mixing, error)) {
+      throw std::runtime_error("link " + physical_link_key + ": " + error);
+    }
+    fading.mixing.assign(mixing.size(), std::complex<float>{0.0F, 0.0F});
+    for (std::size_t k = 0; k != mixing.size(); ++k) {
+      fading.mixing[k] = std::complex<float>(static_cast<float>(mixing[k].real()),
+                                             static_cast<float>(mixing[k].imag()));
+    }
+  }
+  for (auto& [key, lane] : lanes_) {
+    if (lane.link == &runtime) {
+      lane.corr_weights = fading.edge_weights(lane.lane_index);
+    }
+  }
 }
 
 PhysicalLinkRuntime& ChannelStateManager::link(const std::string& physical_link_key)
@@ -218,12 +247,16 @@ void ChannelStateManager::open_window(ChannelWindow& window,
                                       .active = true});
   }
   for (auto& lane : window.lanes) {
-    if (!window.links[lane.link].outcome.values_changed) {
+    const WindowLink& wlink = window.links[lane.link];
+    if (wlink.outcome.correlation_changed) {
+      lane.state->corr_weights = wlink.runtime->fading.edge_weights(lane.state->lane_index);
+    }
+    if (!wlink.outcome.values_changed) {
       continue;
     }
     // The link's values replace the lane's, except the tap 0 values of a lane
     // that owns them.
-    MutableParams values = window.links[lane.link].runtime->live;
+    MutableParams values = wlink.runtime->live;
     if (lane.state->own_tap0) {
       values.tap0_delay_samples = lane.state->live.tap0_delay_samples;
       values.tap0_gain_db = lane.state->live.tap0_gain_db;
