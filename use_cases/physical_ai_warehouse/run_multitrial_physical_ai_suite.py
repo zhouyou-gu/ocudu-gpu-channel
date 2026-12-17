@@ -7,7 +7,7 @@ Runs formal Goal-Predicate + Randomized Initial-Perturbation trials across:
   - S3 (4 policies   x 5 trials = 20 live-5G 3M-HIL runs = 20 robot-missions/policy): 4-Robot Fleet + H1 RGB Cam
 
 Resumable: automatically skips any trial that already has a valid `suite_summary.json`.
-Outputs raw runs & aggregate JSON to `/home/minwoo/ocudu-work/physical-ai-mvp/real_physical_ai_runs/multitrial/`.
+Outputs raw runs & aggregate JSON to `real_physical_ai_runs/multitrial/`.
 """
 
 from __future__ import annotations
@@ -25,10 +25,10 @@ from typing import Any
 
 import numpy as np
 
-BASE = Path("/home/minwoo/ocudu-work/physical-ai-mvp")
+from warehouse_paths import BASE, ROBOT_PY, docker_workspace_args
+
 MT_ROOT = BASE / "real_physical_ai_runs" / "multitrial"
 MT_ROOT.mkdir(parents=True, exist_ok=True)
-ROBOT_PY = "/home/minwoo/ocudu-work/venvs/robot/bin/python"
 
 # Controlled reproducible initial box perturbations for S1 (within TUM +-0.20m domain randomization)
 S1_TRIALS = [
@@ -127,9 +127,7 @@ def run_s1_trial(cond_name: str, scenario: str, prune_mode: str, trial_idx: int,
         "--device=/dev/net/tun",
         "-p", "192.168.50.10:5559:5559/tcp",
         "-p", "192.168.50.10:16000-16006:16000-16006/udp",
-        "-v", "/home/minwoo/ocudu-work:/home/minwoo/ocudu-work",
-        "-v", "/home/minwoo/ocudu-work/ocudu-native-workspace:/home/hyunsoo/ocudu-native-workspace",
-        "-v", "/home/minwoo/miniconda3:/home/minwoo/miniconda3:ro",
+        *docker_workspace_args(),
         "-v", "/usr/local/cuda-13.0:/usr/local/cuda-13.0:ro",
         "scaling-eval-rtx:tmp",
         "python3", "-u", str(BASE / "run_scaled_5g.py"),

@@ -78,6 +78,7 @@ Diagram Y — the 8-tap polyphase fractional-delay reads. `τ = tap.delay_sample
 
 A delayed tap reads earlier samples from the same TX ring as its current window. The broker reserves the maximum supported delay plus the interpolation length before the slowest reader. The GPU wraps indices at the ring boundary and treats samples before the edge's first valid input as zero. A structural profile change moves that boundary for the affected edges. Reactivation uses the existing ring directly.
 
+(arz)=
 The [GPU window design](../development/designs/gpu-window.md) describes lifetime and explicit inputs. The earlier [Diagram Z](../assets/diagrams/reference-12.svg) shows the previous per-edge copies.
 
 (section-12)=

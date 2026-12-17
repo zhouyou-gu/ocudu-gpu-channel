@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 from pxr import Gf, Usd, UsdGeom
 
-OUT_DIR = Path("/home/minwoo/ocudu-work/physical-ai-mvp/nvidia_warehouse")
+OUT_DIR = Path(__file__).resolve().parent / "nvidia_warehouse"
 USD_DIR = OUT_DIR / "usd"
 MESH_DIR = OUT_DIR / "meshes"
 USD_DIR.mkdir(parents=True, exist_ok=True)

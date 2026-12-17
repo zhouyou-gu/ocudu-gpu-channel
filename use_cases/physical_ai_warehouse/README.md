@@ -40,6 +40,8 @@ All robot control and vision neural networks run on the **Edge behind the BS/UPF
 
 ## Reproduction Commands
 
+Keep the warehouse assets, maps and policy weights beside these scripts. The scripts write results under this directory. On the RTX host, `WAREHOUSE_WORKSPACE` defaults to `~/ocudu-work` and contains `scaling-eval-20261203/`, `venvs/robot/`, `ocudu-native-workspace/` and `builds-scratch/upstream-main-20261209/`. Set `WAREHOUSE_NATIVE_MOUNT` to the native workspace path expected by the Docker image. It defaults to `/opt/ocudu-native-workspace`. The Spark scripts use `minwoo-pai-hil/` and `minwoo-pai-venv/` relative to the SSH account’s home directory.
+
 ```bash
 # Run full N=5 multi-trial suite (requires configured 3-machine HIL + NVIDIA SimReady assets)
 python3 use_cases/physical_ai_warehouse/run_multitrial_physical_ai_suite.py --suite all --trials 5

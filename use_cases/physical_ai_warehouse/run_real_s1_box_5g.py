@@ -24,10 +24,10 @@ import sys
 import time
 from pathlib import Path
 
-BASE = Path("/home/minwoo/ocudu-work/physical-ai-mvp")
+from warehouse_paths import BASE, ROBOT_PY, docker_workspace_args
+
 OUT_ROOT = BASE / "real_physical_ai_runs"
 OUT_ROOT.mkdir(parents=True, exist_ok=True)
-ROBOT_PY = "/home/minwoo/ocudu-work/venvs/robot/bin/python"
 
 
 def run_one(name: str, scenario: str, prune_mode: str, rf_x: float = 7.6, rf_y: float = 1.5) -> dict:
@@ -47,9 +47,7 @@ def run_one(name: str, scenario: str, prune_mode: str, rf_x: float = 7.6, rf_y: 
         "--device=/dev/net/tun",
         "-p", "192.168.50.10:5559:5559/tcp",
         "-p", "192.168.50.10:16000-16006:16000-16006/udp",
-        "-v", "/home/minwoo/ocudu-work:/home/minwoo/ocudu-work",
-        "-v", "/home/minwoo/ocudu-work/ocudu-native-workspace:/home/hyunsoo/ocudu-native-workspace",
-        "-v", "/home/minwoo/miniconda3:/home/minwoo/miniconda3:ro",
+        *docker_workspace_args(),
         "-v", "/usr/local/cuda-13.0:/usr/local/cuda-13.0:ro",
         "scaling-eval-rtx:tmp",
         "python3", "-u", str(BASE / "run_scaled_5g.py"),

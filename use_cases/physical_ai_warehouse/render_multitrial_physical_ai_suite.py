@@ -2,7 +2,7 @@
 """Render Publication-Grade Multi-Trial (N=5) Real Physical AI x Live-5G Suite.
 
 ALL outputs go STRICTLY into the clean deliverables-only folder:
-  /home/minwoo/ocudu-work/physical-ai-mvp/outputs_nvidia_warehouse/
+  outputs_nvidia_warehouse/
     figures/
       fig_main_metrics.png          (Multi-Trial N=5: Loss, RTT/AoI, Task Success/Failing Rate % + 95% Wilson CI)
       fig_multitrial_task_goals.png (Goal Predicate Breakdown: S1 Target Bullseye & 4-Stage Funnel, S2 5-Trial CV/Nav, S3 20-Mission Matrix)
@@ -32,7 +32,7 @@ from matplotlib.patches import Circle, Polygon, Rectangle
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-BASE = Path("/home/minwoo/ocudu-work/physical-ai-mvp")
+BASE = Path(__file__).resolve().parent
 MT_ROOT = BASE / "real_physical_ai_runs" / "multitrial"
 OUT = BASE / "outputs_nvidia_warehouse"
 FIGS = OUT / "figures"

@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-TEX_DIR = Path("/home/minwoo/ocudu-work/physical-ai-mvp/nv_warehouse_v2/textures")
+TEX_DIR = Path(__file__).resolve().parent / "nv_warehouse_v2/textures"
 TEX_DIR.mkdir(parents=True, exist_ok=True)
 
 

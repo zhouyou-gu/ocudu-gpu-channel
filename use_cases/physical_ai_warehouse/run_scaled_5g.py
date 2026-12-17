@@ -26,15 +26,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, "/home/minwoo/ocudu-work/scaling-eval-20261203")
+from warehouse_paths import ROBOT_PY, WORKSPACE
+
+sys.path.insert(0, str(WORKSPACE / "scaling-eval-20261203"))
 import run_real_stack_case as rsc  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scaled_closed_loop as scl  # noqa: E402
 
-ROBOT_PY = "/home/minwoo/ocudu-work/venvs/robot/bin/python"
 NODES_PY = str(Path(__file__).resolve().parent / "scaled_closed_loop.py")
-BROKER_BIN = Path("/home/minwoo/ocudu-work/builds-scratch/upstream-main-20261209/ocudu-gpu-channel")
+BROKER_BIN = WORKSPACE / "builds-scratch/upstream-main-20261209/ocudu-gpu-channel"
 
 
 def scenario_radio_config(scenario: str) -> dict[str, Any]:

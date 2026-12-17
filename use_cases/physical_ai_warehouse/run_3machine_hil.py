@@ -22,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scaled_closed_loop as scl  # noqa: E402
 import run_scaled_5g as rs5g  # noqa: E402
 
-BASE = Path("/home/minwoo/ocudu-work/physical-ai-mvp")
+from warehouse_paths import BASE, docker_workspace_args
+
 
 
 def run_ssh(host: str, cmd: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -48,7 +49,7 @@ def stage_remotes(orin_ssh: str, spark_ssh: str, need_meshes: bool = False) -> N
         f"{orin_ssh}:/dev/shm/pai-hil/assets/running_policies/",
     ], check=True)
 
-    run_ssh(spark_ssh, "mkdir -p /home/charles/minwoo-pai-hil/runs /home/charles/minwoo-pai-hil/sionna_maps /home/charles/minwoo-pai-hil/nvidia_warehouse/meshes /home/charles/minwoo-pai-hil/nv_warehouse_v2/textures")
+    run_ssh(spark_ssh, "mkdir -p minwoo-pai-hil/runs minwoo-pai-hil/assets/running_policies minwoo-pai-hil/sionna_maps minwoo-pai-hil/nvidia_warehouse/meshes minwoo-pai-hil/nv_warehouse_v2/textures")
     subprocess.run([
         "rsync", "-az",
         str(BASE / "unitree_g1_sim.py"),
@@ -58,30 +59,30 @@ def stage_remotes(orin_ssh: str, spark_ssh: str, need_meshes: bool = False) -> N
         str(BASE / "warehouse_tasks.py"),
         str(BASE / "real_vision_5g_nodes.py"),
         str(BASE / "scaled_closed_loop.py"),
-        f"{spark_ssh}:/home/charles/minwoo-pai-hil/",
+        f"{spark_ssh}:minwoo-pai-hil/",
     ], check=True)
     subprocess.run([
         "rsync", "-az",
         str(BASE / "assets/running_policies/mjlab_g1_29dof_run_np.npz"),
-        f"{spark_ssh}:/home/charles/minwoo-pai-hil/assets/running_policies/",
+        f"{spark_ssh}:minwoo-pai-hil/assets/running_policies/",
     ], check=True)
     nv_maps = sorted((BASE / "sionna_maps").glob("nv_*_radiomap.npz"))
     if nv_maps:
         subprocess.run([
             "rsync", "-az",
             *[str(p) for p in nv_maps],
-            f"{spark_ssh}:/home/charles/minwoo-pai-hil/sionna_maps/",
+            f"{spark_ssh}:minwoo-pai-hil/sionna_maps/",
         ], check=True)
     if need_meshes:
         subprocess.run([
             "rsync", "-az",
             str(BASE / "nvidia_warehouse/meshes") + "/",
-            f"{spark_ssh}:/home/charles/minwoo-pai-hil/nvidia_warehouse/meshes/",
+            f"{spark_ssh}:minwoo-pai-hil/nvidia_warehouse/meshes/",
         ], check=True)
         subprocess.run([
             "rsync", "-az",
             str(BASE / "nv_warehouse_v2/textures") + "/",
-            f"{spark_ssh}:/home/charles/minwoo-pai-hil/nv_warehouse_v2/textures/",
+            f"{spark_ssh}:minwoo-pai-hil/nv_warehouse_v2/textures/",
         ], check=True)
 
 
@@ -169,12 +170,10 @@ def main() -> None:
             "-p", f"{args.rtx_ip}:5559:5559/tcp",
             "-p", f"{args.rtx_ip}:16000-16009:16000-16009/udp",
             "-p", f"{args.rtx_ip}:16200-16209:16200-16209/udp",
-            "-v", "/home/minwoo/ocudu-work:/home/minwoo/ocudu-work",
-            "-v", "/home/minwoo/ocudu-work/ocudu-native-workspace:/home/hyunsoo/ocudu-native-workspace",
-            "-v", "/home/minwoo/miniconda3:/home/minwoo/miniconda3:ro",
+            *docker_workspace_args(),
             "-v", "/usr/local/cuda-13.0:/usr/local/cuda-13.0:ro",
             "scaling-eval-rtx:tmp",
-            "python3", "-u", "/home/minwoo/ocudu-work/physical-ai-mvp/run_scaled_5g.py",
+            "python3", "-u", str(BASE / "run_scaled_5g.py"),
             "--scenario", args.scenario,
             "--out-dir", str(out_dir),
             "--channel-source", args.channel_source,
@@ -206,7 +205,7 @@ def main() -> None:
         print(f"[3M-HIL] [RTX  {args.rtx_ip}] Live 5G RAN + GPU Broker READY (all UEs attached!)", flush=True)
 
         # 3. Copy links_meta.json to Spark and launch remote Physical AI Arena on Spark!
-        spark_run_dir = f"/home/charles/minwoo-pai-hil/runs/{out_dir.name}"
+        spark_run_dir = f"minwoo-pai-hil/runs/{out_dir.name}"
         run_ssh(args.spark_ssh, f"rm -rf {spark_run_dir} && mkdir -p {spark_run_dir}")
         subprocess.run([
             "rsync", "-az",
@@ -218,7 +217,7 @@ def main() -> None:
         cam_arg = f"--enable-real-camera --cam-bot-idx {args.cam_bot_idx}" if args.enable_real_camera else ""
         jitter_arg = "--init-jitter" if args.init_jitter else ""
         spark_cmd = (
-            f"MUJOCO_GL=egl /home/charles/minwoo-pai-venv/bin/python -u /home/charles/minwoo-pai-hil/scaled_closed_loop.py arena "
+            f"MUJOCO_GL=egl minwoo-pai-venv/bin/python -u minwoo-pai-hil/scaled_closed_loop.py arena "
             f"--scenario {args.scenario} "
             f"--duration-s {dur_s} "
             f"--out-dir {spark_run_dir} "
