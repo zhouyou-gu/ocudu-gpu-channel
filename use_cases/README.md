@@ -9,6 +9,7 @@ plus `configs/`, the input configurations the demos and gates read.
 | [scheduler_benchmark/](scheduler_benchmark/README.md) — two OCUDU MAC schedulers under one seeded Sionna channel | `bash use_cases/scheduler_benchmark/run-ocudu-scheduler-benchmark.sh` |
 
 | [cmx500/](cmx500/README.md) — CMX500/X310 hardware loop and timing analysis | `bash use_cases/cmx500/run_cmx_loop.sh` (requires configured hardware workspace) |
+| [physical_ai_warehouse/](physical_ai_warehouse/README.md) — NVIDIA SimReady Warehouse multi-trial Physical AI × Live-5G 3-machine HIL suite (S1 Box Depth-CNN, S2 6-cell 5-HO Active Turn-Dwell, S3 4-policy 5G-CV Obstacle Avoidance) | `python3 use_cases/physical_ai_warehouse/run_multitrial_physical_ai_suite.py --suite all --trials 5` |
 
 The demo gates reuse the shared native tooling in `scripts/native/` (`env.sh`,
 `oai-gate-defaults.sh`, workspace lock, base renderers). Run outputs land

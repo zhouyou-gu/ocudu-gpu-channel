@@ -14,5 +14,6 @@ Measured envelopes, methods and datasets. Results do not transfer to other hardw
 2026-11-24-interference-pruning/README
 2026-11-24-cuda-prep-threads/README
 2026-12-11-gpu-ring/README
+2026-12-13-physical-ai-warehouse-hil/README
 measured-boundaries
 ```
