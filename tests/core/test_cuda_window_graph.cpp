@@ -22,7 +22,7 @@ void require(bool condition, const char* message)
 
 // Feed two TX rings independently. The stream backend uses the CPU-selected
 // length as a reference for both the common sample range and the actual IQ.
-std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = false)
+std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = false, bool fold = false)
 {
   constexpr std::size_t batch = 769;
   constexpr std::size_t limit = 257;
@@ -31,18 +31,33 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
   cfg.runtime.batch_samples = batch;
   cfg.runtime.cuda_host_memory = CudaHostMemory::Copy;
   cfg.runtime.prune_threshold_db = -10;
+  cfg.runtime.prune_fold_to_awgn = fold;
   cfg.runtime.cuda_launcher = device_launch ? CudaLauncher::Gpu : CudaLauncher::Cpu;
   if (graph) cfg.runtime.cuda_graph_window_samples = limit;
   // The fractional delay reads across internal graph boundaries.
-  cfg.models.at("flat").chain.front().taps.front().delay_samples = 0.5;
+  auto& tap_model = cfg.models.at("flat").chain.front();
+  tap_model.taps.front().delay_samples = 0.5;
+  // Odd window lengths split warps. The same absolute indices must produce
+  // identical fading values with and without graph subdivision.
+  tap_model.fading_enabled = true;
+  tap_model.fading_f_d_max_hz = 7337.0;
+
+  if (fold) {
+    ModelStep snr;
+    snr.type = ModelStepType::Awgn;
+    snr.params["snr_db"] = 15;
+    cfg.models.at("flat").chain.push_back(snr);
+  }
 
   IqRing rings[2];
   SampleClock arrival[2]{}, delivery[2]{};
   ChannelStateManager state;
   state.configure_updates({.logger = [](std::string_view) {}});
   auto proc = create_channel_processor(cfg, state);
-  require(proc->reads_gpu_ring("a") && proc->selects_gpu_window("a") == graph,
+  require(proc->reads_gpu_ring("a") && proc->selects_gpu_window("a") == (graph || device_launch),
           "unexpected GPU window selection");
+  auto* selector = proc->window_selector("a");
+  require(bool(selector) == device_launch, "device launcher does not own window selection");
   const auto history = proc->tx_history_samples();
   for (auto& ring : rings) {
     ring.reset(history + batch * 2 + 17, batch);
@@ -66,7 +81,7 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
   state.set_node_clocks("a", {.longest_window = batch,
                               .arrival = {&arrival[0], &arrival[1]},
                               .delivery = {{&delivery[0], batch}, {&delivery[1], batch}},
-                              .gpu_selection = graph});
+                              .gpu_selection = graph || device_launch, .launcher = selector});
   const auto* noise = find_model(cfg, "noise_floor");
   std::vector<IqSample> result;
   std::uint64_t start = 0;
@@ -89,7 +104,7 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
   };
 
   std::size_t windows = 0, changed = 0;
-  std::size_t last_length = batch;
+  std::size_t last_limit = batch;
   bool last_pruned = false;
   for (unsigned pass = 0; pass < 6; ++pass) {
     const bool prune = pass % 2;
@@ -102,17 +117,20 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
     for (std::size_t length : {769, 769, 1, 257, 258, 550, 769, 769}) {
       if (pass == 0 && windows == 1) {
         // A gain change alters IQ data but keeps all four edges active.
-        const auto gain = state.handle_update(R"({"link_id":"b>a:flat","param":"path_loss_db","value":8})");
+        const auto gain = state.handle_update(R"({"link_id":"b>a:flat","param":"path_loss_db","value":8,"take_effect_at_slot":2})");
         require(gain.find("\"ok\":true") != std::string::npos, "gain update rejected");
       }
       // The preceding full batch has used all the room on the second port.
-      if (start == delivery[1].load() + batch) {
+      if (!device_launch && start == delivery[1].load() + batch) {
         auto& blocked = state.begin_window("a", inputs, 2);
         require(!blocked.length && blocked.waits_for_delivery, "full RX port did not block");
       }
       delivery[0].store(start);
       const bool limited = length == 550 && start >= batch;
-      delivery[1].store(limited ? start - batch + length : start);
+      // Both sources supply 551 samples in this case. Only the GPU limit
+      // selects 550. Leave one slot of RX credit to detect any host clipping.
+      delivery[1].store(limited ? start - batch + (device_launch ? 1 : length) : start);
+      if (device_launch) state.set_window_limit("a", limited ? length : batch);
       const int first = pass % 2;
       supply(first, start + length + 1);
       if (arrival[1 - first].load() == start) {
@@ -122,15 +140,26 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
       }
       supply(1 - first, start + length + (limited ? 1 : 0));
       auto& w = state.begin_window("a", inputs, 2);
-      require(w.start == start && w.length == (graph && !limited ? batch : length),
+      require(w.start == start && w.length == ((graph || device_launch) && !limited ? batch : length),
               "wrong output reservation");
       require(w.active_lanes == (prune ? 0 : 4), "wrong active edge set");
-      require(w.available.size() == (graph ? 2 : 0), "expected one count per TX port");
-      if (graph) {
+      if (windows == 1 || windows == 2) {
+        require(w.links.front().outcome.values_changed == (windows == 2),
+                "a pending update crossed its target window boundary");
+      }
+      require(w.available.size() == (graph || device_launch ? 2 : 0), "expected one count per TX port");
+      if (graph || device_launch) {
         require(w.available[first] == length + 1 && w.available[1 - first] == length + limited,
                 "wrong TX availability snapshot");
       }
+      if (fold && !device_launch) {
+        for (auto& input : inputs) {
+          input.samples = prune ? rings[input.tx_port].view(start, w.length) : std::span<const IqSample>{};
+        }
+      }
       state.fold(w, inputs);
+      if (device_launch) require(w.mean_extra_noise() == 0, "host measured unselected samples");
+      const auto reservation = w.length;
       const IqSample guard{1234, -1234};
       std::vector<IqSample> output[2];
       for (auto& row : output) row.assign(w.length, guard);
@@ -138,21 +167,21 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
       const auto before = proc->launcher_stats("a");
       proc->process_window("a", w, inputs, noise, 23040000, rows);
       ++windows;
-      if (last_length != length || last_pruned != prune) ++changed;
+      if (fold && prune) require(w.mean_extra_noise() > 0, "missing folded power for GPU window");
+      // Availability changes alone leave the launch arguments unchanged.
       if (device_launch) {
         const auto after = proc->launcher_stats("a");
+        if (windows == 1 || last_limit != reservation || last_pruned != prune) ++changed;
         require(after.updated_windows == changed, "unexpected launch update on a stable window");
-        if (last_length == 257 && length == 258) {
-          // Same grid. Only the sample count changes on enabled kernels.
-          require(after.kernel_edits - before.kernel_edits == (prune ? 3 : 5),
-                  "a count change rewrote unrelated kernel parameters");
+        if (windows > 1 && last_limit == reservation && last_pruned == prune) {
+          require(after.kernel_edits == before.kernel_edits, "GPU-selected count changed host arguments");
         }
       }
-      last_length = length;
+      last_limit = reservation;
       last_pruned = prune;
       require(w.length == length, "wrong common sample count");
       const auto expected = graph ? (length + limit - 1) / limit : 0;
-      require(w.gpu_iterations == expected && proc->last_timings().cuda_graph_iterations == expected,
+      require(w.gpu_iterations == (device_launch ? 1 : expected) && proc->last_timings().cuda_graph_iterations == expected,
               "unexpected number of graph iterations");
       for (const auto& row : output) {
         for (std::size_t i = length; i < row.size(); ++i) {
@@ -169,6 +198,10 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
   const auto stats = proc->launcher_stats("a");
   require(stats.host_starts == (device_launch ? 1 : 0) &&
           stats.completed_windows == (device_launch ? windows : 0), "unexpected per-receiver launcher progress");
+  if (device_launch) {
+    require(stats.selected_windows == windows && stats.empty_selections == 0,
+            "indexed window required a separate selection request");
+  }
   proc->release_gpu_rings();
   return result;
 }
@@ -181,14 +214,16 @@ int main(int argc, char** argv)
   const auto gpu = ocg::probe_cuda_hardware(0);
   if (!gpu.ok || gpu.runtime_version < (argc == 3 ? 12080 : 12040)) return 77;
   try {
-    const auto reference = relay(argv[1], false);
     const bool device_launch = argc == 3 && std::string(argv[2]) == "launcher";
-    const auto graph = relay(argv[1], !device_launch, device_launch);
+    const auto reference = relay(argv[1], false, false, device_launch);
+    const auto graph = relay(argv[1], !device_launch, device_launch, device_launch);
     require(reference.size() == graph.size() && !graph.empty(), "output lengths differ");
     for (std::size_t i = 0; i < graph.size(); ++i) {
       if (!std::isfinite(graph[i].i) || !std::isfinite(graph[i].q) ||
           std::memcmp(&reference[i], &graph[i], sizeof(ocg::IqSample))) {
-        std::cerr << "IQ mismatch at sample " << i << '\n';
+        std::cerr << "IQ mismatch at sample " << i << std::hexfloat
+                  << ": " << reference[i].i << "," << reference[i].q << " vs "
+                  << graph[i].i << "," << graph[i].q << '\n';
         return 1;
       }
     }

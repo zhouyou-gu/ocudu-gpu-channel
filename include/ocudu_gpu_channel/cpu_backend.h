@@ -114,10 +114,10 @@ private:
                                const LaneIdentity& identity,
                                bool receiver_row = false);
 
-  // Builds this slot's fading grids for one lane, into the row its physical
+  // Builds this slot's fading samples for one lane, into the row its physical
   // link owns. Runs for every lane of the slot BEFORE any lane is shaped, so
   // the cross-lane step M3.4 adds has every row to work with.
-  static void refresh_lane_grids(LinkState& state, const ModelConfig& model,
+  static void refresh_lane_fading(LinkState& state, const ModelConfig& model,
                                  std::size_t count, std::uint64_t sample_rate_hz);
 
   // One-shot setup for a Tdl step's per-lane runtime state. Static because it

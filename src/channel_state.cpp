@@ -127,8 +127,18 @@ void ChannelStateManager::set_node_clocks(const std::string& node_key, NodeClock
                            " has already had a window");
   }
   if (clocks.gpu_selection) node.window.available.reserve(clocks.arrival.size());
+  node.window_limit.store(clocks.longest_window);
   node.limits = std::move(clocks);
   node.has_limits = true;
+}
+
+void ChannelStateManager::set_window_limit(const std::string& node_key, std::size_t limit)
+{
+  auto& node = nodes_.at(node_key);
+  if (!limit || limit > node.limits.longest_window) {
+    throw std::invalid_argument("window limit outside the configured batch for " + node_key);
+  }
+  node.window_limit.store(limit);
 }
 
 void ChannelStateManager::release_node_clocks(const std::string& node_key)
@@ -150,7 +160,7 @@ void ChannelStateManager::serve_receiver(ChannelProcessor& processor, const std:
 {
   ChannelWindow* opened = nullptr;
   const ReceiverIo::Poll poll = [&] {
-    auto& w = begin_window(node, inputs, outputs.size());
+    auto& w = window_inputs(node);
     if (!w.length) {
       return w.waits_for_delivery ? ReceiverIo::Status::WaitForOutput : ReceiverIo::Status::WaitForInput;
     }
@@ -160,10 +170,12 @@ void ChannelStateManager::serve_receiver(ChannelProcessor& processor, const std:
   while (io.wait(poll)) {
     if (!opened) throw std::logic_error("receiver resumed without a ready window");
     auto& w = *opened;
-    io.reserve(w.start, w.length);
-    // Bound TX rings supply the GPU directly. Only noise folding needs a
-    // host view of a pruned edge. Drop that view on reactivation.
-    if (!indexed || folding()) {
+    if (!io.reserve(w.start, w.length)) break;
+    // A channel update received during backpressure belongs to this boundary.
+    open_window(w, inputs, outputs.size());
+    // With indexed device selection the GPU also measures pruned inputs.
+    // The reservation may extend past the available IQ on any TX ring.
+    if (!indexed || (folding() && w.available.empty())) {
       for (std::size_t k = 0; k < inputs.size(); ++k) {
         const auto& lane = w.lanes[k];
         inputs[k].samples = {};
@@ -172,7 +184,7 @@ void ChannelStateManager::serve_receiver(ChannelProcessor& processor, const std:
         }
       }
     }
-    fold(w, inputs);
+    if (w.available.empty()) fold(w, inputs);
     io.processing();
     processor.process_window(node, w, inputs, rx_model, rate, outputs);
     io.processed();
@@ -185,6 +197,13 @@ void ChannelStateManager::serve_receiver(ChannelProcessor& processor, const std:
 ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
                                                  const std::vector<SuperpositionInput>& inputs,
                                                  std::size_t rows)
+{
+  auto& window = window_inputs(node_key);
+  if (window.length) open_window(window, inputs, rows);
+  return window;
+}
+
+ChannelWindow& ChannelStateManager::window_inputs(const std::string& node_key)
 {
   NodeState& node = node_state(node_key);
   if (!node.has_limits) {
@@ -200,9 +219,17 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
   window.gpu_iterations = 0;
   window.available.clear();
   window.waits_for_delivery = false;
-  std::uint64_t end = start + node.limits.longest_window;
-  for (const NodeClocks::Delivery& delivery : node.limits.delivery) {
-    end = std::min(end, delivery.clock->load() + delivery.lead);
+  const std::size_t limit = node.window_limit.load();
+  // Only host-staged input needs a concrete count before copying IQ.
+  if (node.limits.launcher && !node.limits.gpu_selection) {
+    window.length = node.limits.launcher->select(start, limit, node.limits.arrival);
+    return window;
+  }
+  std::uint64_t end = start + limit;
+  if (!node.limits.launcher) {
+    for (const NodeClocks::Delivery& delivery : node.limits.delivery) {
+      end = std::min(end, delivery.clock->load() + delivery.lead);
+    }
   }
   if (end <= start) {
     window.waits_for_delivery = true;
@@ -228,7 +255,6 @@ ChannelWindow& ChannelStateManager::begin_window(const std::string& node_key,
     return window;
   }
   window.length = static_cast<std::size_t>(end - start);
-  open_window(window, inputs, rows);
   return window;
 }
 
@@ -343,7 +369,7 @@ void ChannelStateManager::open_window(ChannelWindow& window,
 void ChannelStateManager::fold(ChannelWindow& window,
                                const std::vector<SuperpositionInput>& inputs) const
 {
-  if (!folding()) {
+  if (!folding() || !window.available.empty()) {
     return;
   }
   for (std::size_t k = 0; k != window.lanes.size(); ++k) {

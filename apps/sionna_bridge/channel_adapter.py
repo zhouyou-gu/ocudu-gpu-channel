@@ -161,7 +161,6 @@ def make_profile_swap(
             "enabled": False,
             "f_d_max_hz": 0.0,
             "spectrum": "jakes",
-            "grid_us": 100.0,
         },
     }
     if batch_id is not None:

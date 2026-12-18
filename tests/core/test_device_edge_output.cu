@@ -11,6 +11,8 @@ constexpr int count = 259; // cover a partial block, including the phase increme
 
 struct Window {
   ocg::DeviceLinkState states[3]{};
+  ocg::DeviceFadingSource source{};
+  ocg::DeviceEdgeCorrelation rows[3]{};
   int active[2]{0, 2};
   unsigned long long end[2]{count, count};
   ocg::IqSample input[count]{};
@@ -55,7 +57,7 @@ int main()
   sources.rings = &window->ring;
   sources.next_slot_start = window->end;
   const ocg::DeviceEdgeSteps edges{window->steps, window->offsets, window->lengths};
-  ocg::launch_apply_channel_kernel_static(window->states, sources, nullptr, edges, window->output,
+  ocg::launch_apply_channel_kernel(window->states, sources, {}, edges, window->output,
                                           2, count, 23040000.0F, nullptr, window->active);
   check(cudaGetLastError());
   check(cudaDeviceSynchronize());
@@ -71,6 +73,39 @@ int main()
       break;
     }
   }
+  // Compare K1 directly with the analytic sinusoid sum at every IQ sample,
+  // including a partial block and an origin beyond the exact range of float.
+  // This 2.59 ms window resolves fast fading between the old 100 us evaluations.
+  constexpr unsigned long long origin = 4321000123ULL;
+  constexpr double rate = 100000.0;
+  constexpr double two_pi = 6.2831853071795864769;
+  window->end[0] = origin + count;
+  window->states[0].fading_enabled = 1;
+  window->states[0].f_d_max_hz = 7000;
+  for (int m = 0; m < ocg::kDeviceMaxFadingSubrays; ++m) {
+    window->source.frequency[0][m] = 7000.0 * std::cos(0.73 * m);
+    window->source.phase[0][m] = 0.031 * m;
+  }
+  ocg::launch_apply_channel_kernel(window->states, sources, {&window->source, window->rows},
+                                   edges, window->output, 1, count, rate, nullptr, window->active);
+  check(cudaGetLastError());
+  check(cudaDeviceSynchronize());
+  double worst = 0.0;
+  for (int i = 0; i < count; ++i) {
+    double re = 0.0, im = 0.0;
+    for (int m = 0; m < ocg::kDeviceMaxFadingSubrays; ++m) {
+      const double phase = two_pi * (window->source.frequency[0][m] * (origin + i) / rate +
+                                     window->source.phase[0][m]);
+      re += std::cos(phase);
+      im += std::sin(phase);
+    }
+    const auto got = window->output[i];
+    const double scale = 1.0 / std::sqrt(double(ocg::kDeviceMaxFadingSubrays));
+    const double error = std::hypot(got.i - re * scale, got.q - im * scale);
+    if (!(error < 5e-6)) ok = false;
+    if (error > worst) worst = error;
+  }
+  std::printf("K1 maximum absolute complex error: %.9g\n", worst);
   check(cudaFree(window));
   return ok ? 0 : 1;
 }

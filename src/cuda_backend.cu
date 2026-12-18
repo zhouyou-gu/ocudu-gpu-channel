@@ -100,9 +100,7 @@ struct LinkModelState {
   // M3.5: this lane's LOS-matrix entry, used by the host fallback. The device
   // path carries its own copy in DeviceLinkState.
   std::complex<float> los_coefficient{1.0F, 0.0F};
-  // M3.3: scratch grid for the HOST fallback path (stage_link). The device
-  // path gets its grids from generate_fading_grid_kernel instead.
-  FadingGrid fallback_grid;
+  FadingSamples host_fading;
 };
 
 void init_model_state(LinkModelState& state, std::size_t steps, const std::string& seed_prefix)
@@ -128,7 +126,7 @@ __global__ void apply_steps_kernel(const __grid_constant__ OutputRowTable output
                                    int step_count)
 {
   const std::size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= count) {
+  if (idx >= (output.selected_count ? *output.selected_count : count)) {
     return;
   }
   IqSample* row = output_row(output, port, count);
@@ -171,7 +169,7 @@ __global__ void superpose_kernel(const __grid_constant__ OutputRowTable dst,
 {
   const std::size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int r = static_cast<int>(blockIdx.y);
-  if (idx >= count || r >= nr) {
+  if (idx >= (dst.selected_count ? *dst.selected_count : count) || r >= nr) {
     return;
   }
   output_row(dst, r, count)[idx] = port_sum<HostStaged>(r, idx, count, row_begin, staged, edges);
@@ -223,6 +221,16 @@ __global__ void aggregate_graph_window(const GraphWindow* w)
 {
   const int local = blockIdx.x * blockDim.x + threadIdx.x;
   if (local < w->progress.length) aggregate_port(w, w->progress.offset + local);
+}
+
+void add_window_loop(cudaGraphNode_t* node, cudaGraph_t graph, cudaGraphNode_t predecessor,
+                     cudaGraphNodeParams* loop)
+{
+#if CUDART_VERSION >= 13000
+  check(cudaGraphAddNode(node, graph, &predecessor, nullptr, 1, loop), "add window WHILE");
+#else
+  check(cudaGraphAddNode(node, graph, &predecessor, 1, loop), "add window WHILE");
+#endif
 }
 
 cudaGraphNode_t graph_kernel(cudaGraph_t parent, std::initializer_list<cudaGraphNode_t> dependencies,
@@ -301,7 +309,7 @@ struct CudaWindowGraph {
     loop.conditional.handle = ready;
     loop.conditional.size = 1;
     cudaGraphNode_t repeat;
-    check(cudaGraphAddNode(&repeat, graph, &start, 1, &loop), "add window WHILE");
+    add_window_loop(&repeat, graph, start, &loop);
     const auto body = loop.conditional.phGraph_out[0];
     constexpr unsigned threads = 256;
     const unsigned blocks = (static_cast<unsigned>(limit) + threads - 1) / threads;
@@ -465,7 +473,7 @@ public:
       loop.conditional.handle = more;
       loop.conditional.size = 1;
       cudaGraphNode_t repeat;
-      check(cudaGraphAddNode(&repeat, graph_, &fill, 1, &loop), "add global graph WHILE");
+      add_window_loop(&repeat, graph_, fill, &loop);
       const auto body = loop.conditional.phGraph_out[0];
       const auto k1 = graph_kernel(body, {}, global_channel_entry(), edge_grid, threads, next_args);
       const auto k2 = graph_kernel(body, {}, aggregate, port_grid, threads, current_args);
@@ -618,12 +626,12 @@ void stage_link(LinkModelState& state, const IqSample* in, IqSample* out,
     // fading) or apply_tdl_step_fading (when the leading tdl has a fading
     // sub-config) from delay.h.
     if (state.tdl_fading.enabled) {
-      generate_fading_grid(state.tdl_fading, state.tdl_taps->size(), count, sample_rate_hz,
-                           slot_start_samples, state.fallback_grid);
+      generate_fading_samples(state.tdl_fading, state.tdl_taps->size(), count, sample_rate_hz,
+                           slot_start_samples, state.host_fading);
       apply_tdl_step_fading(in, out, count, *state.tdl_taps,
                              state.tdl_polyphase, state.delay_line,
                              state.tdl_fading, sample_rate_hz,
-                             slot_start_samples, state.fallback_grid,
+                             slot_start_samples, state.host_fading,
                              state.los_coefficient);
     } else {
       apply_tdl_step(in, out, count, *state.tdl_taps, state.tdl_polyphase,
@@ -688,12 +696,10 @@ struct CudaSuperposeState {
   IqSample* host_explicit_history = nullptr;
   IqSample* device_explicit_history = nullptr;
   // Word zero holds the receiving node's sample position. The remaining
-  // words hold per-edge end times in compact fading grid order.
+  // words hold per-edge end times in active edge order.
   unsigned long long* host_timing = nullptr;
   unsigned long long* device_timing = nullptr;
-  // M3.3: this slot's Jakes grids for every incoming edge, written by
-  // generate_fading_grid_kernel and read by apply_channel_kernel.
-  float* device_fading_grid = nullptr;
+  std::vector<std::vector<std::complex<float>>> stationary_sources;
   // Shared per-link source Jakes sinusoid tables (O(L*M) per link) and
   // per-edge handles + manager-derived lower-triangular correlation weights.
   DeviceFadingSource* device_fading_sources = nullptr;
@@ -751,13 +757,13 @@ struct CudaSuperposeState {
   bool use_device_channel = false;
   std::unique_ptr<ReceiverPlan> plan;
   std::unique_ptr<DeviceLauncher> launcher;
+  std::vector<WindowPower> power_tasks;
   std::unique_ptr<CudaWindowGraph> graph;
   // Kept per receiver because a shared graph separates preparation from
   // output publication. Each producer exclusively owns its node.
   std::chrono::steady_clock::time_point call_start, total_start;
   std::size_t state_refreshes = 0;
   bool explicit_history = false;
-  bool has_fading = false;
   cudaStream_t stream = nullptr;
   cudaEvent_t h2d_start = nullptr;
   cudaEvent_t h2d_done = nullptr;
@@ -844,7 +850,7 @@ void free_superpose_state(CudaSuperposeState& state)
   if (state.stream != nullptr)         { cudaStreamDestroy(state.stream);        state.stream = nullptr; }
   if (state.device_edge_correlations != nullptr) { cudaFree(state.device_edge_correlations); state.device_edge_correlations = nullptr; }
   if (state.device_fading_sources != nullptr)    { cudaFree(state.device_fading_sources);    state.device_fading_sources = nullptr; }
-  if (state.device_fading_grid != nullptr)     { cudaFree(state.device_fading_grid);         state.device_fading_grid = nullptr; }
+  state.stationary_sources.clear();
   // Zero-copy aliases point into the mapped host buffers freed below.
   if (state.zc_in) {
     state.device_timing = nullptr;
@@ -1027,7 +1033,7 @@ void describe_window(const CudaSuperposeState& sp, const ReceiverPlan& plan, Gra
   w.rx_stride = static_cast<int>(sp.rx_step_capacity);
   w.sample_rate = plan.sample_rate;
   w.states = sp.device_link_states;
-  w.fading_grid = sp.device_fading_grid;
+  w.fading = {sp.device_fading_sources, sp.device_edge_correlations};
   w.active_edges = plan.pruning ? sp.device_active_edges : nullptr;
   w.active_sources = plan.pruning && !plan.sources.rings ? sp.device_active_src_index : nullptr;
   w.row_begin = plan.pruning ? sp.device_active_row_begin : sp.device_row_begin;
@@ -1039,15 +1045,31 @@ void describe_window(const CudaSuperposeState& sp, const ReceiverPlan& plan, Gra
   w.sources = plan.sources;
 }
 
-template<class Launcher>
-void fading_kernel(Launcher& launcher, const CudaSuperposeState& sp, const GraphWindow& w)
+// Zero Doppler preserves the seeded realization. Compose each tap once
+// at preparation and again only after an affected state change.
+void refresh_stationary_taps(CudaSuperposeState& sp, std::size_t edge)
 {
-  // The active index selects the edge's weights and shared fading sources.
-  // Its timing is packed in the same order as the active edges.
-  launcher.kernel(fading_entry(), dim3(w.active), kDeviceMaxTaps,
-                  w.states, sp.device_fading_sources, sp.device_edge_correlations,
-                  reinterpret_cast<float2*>(sp.device_fading_grid), w.sources.next_slot_start,
-                  w.active, w.count, w.sample_rate, w.active_edges);
+  const auto& s = sp.host_link_states[edge];
+  if (!s.fading_enabled || s.f_d_max_hz != 0.0) return;
+  auto& corr = sp.host_edge_correlations[edge];
+  using Complex = std::complex<float>;
+  for (int tap = 0; tap < s.n_taps; ++tap) {
+    Complex g{};
+    if (!corr.weight_count) {
+      g = sp.stationary_sources.at(corr.source_base + corr.lane_index).at(tap);
+    } else {
+      for (int c = 0; c < corr.weight_count; ++c) {
+        g += Complex(corr.weight_re[c], corr.weight_im[c]) *
+             sp.stationary_sources.at(corr.source_base + c).at(tap);
+      }
+    }
+    if (s.tap_is_los[tap]) {
+      g = s.tap_rayleigh_factor[tap] * g +
+          s.tap_los_factor[tap] * Complex(s.los_coeff_re, s.los_coeff_im);
+    }
+    const auto weight = s.tap_gain_amp[tap] * Complex(s.tap_cos_phi[tap], s.tap_sin_phi[tap]) * g;
+    corr.stationary[tap] = {weight.real(), weight.imag()};
+  }
 }
 
 // Both launchers follow this same list. A zero grid skips a kernel for the
@@ -1059,10 +1081,8 @@ void receiver_kernels(Launcher& launcher, const CudaSuperposeState& sp, const Gr
   const auto count = static_cast<std::size_t>(w.count);
   const auto blocks = static_cast<unsigned>((count + threads - 1) / threads);
   if (sp.use_device_channel) {
-    fading_kernel(launcher, sp, w);
-    const auto* fading = reinterpret_cast<const float2*>(w.fading_grid);
     launcher.kernel(channel_entry(), dim3(w.active ? blocks : 0, w.active), threads,
-                    w.states, w.sources, fading, w.edges, w.staged, w.active, w.count, w.sample_rate,
+                    w.states, w.sources, w.fading, w.edges, w.staged, w.active, w.count, w.sample_rate,
                     w.active_edges, w.active_sources);
   }
   auto sum = sp.use_device_channel ? superpose_kernel<false> : superpose_kernel<true>;
@@ -1139,11 +1159,13 @@ public:
 
   bool selects_gpu_window(const std::string& dst_key) const override
   {
-    if (!indexes_tx_rings(dst_key)) return false;
-    const auto& sp = superpose_states_.at(dst_key);
-    // These two power estimates depend on the exact common range before
-    // launch. They still use the graph, with a host-selected input span.
-    return sp.graph && !channel_state_.folding() && !sp.any_source_needs_snr_power;
+    const auto it = superpose_states_.find(dst_key);
+    if (it == superpose_states_.end()) return false;
+    const auto& sp = it->second;
+    // The indexed launcher measures power after device selection. The
+    // experimental graph modes still require host-independent power.
+    if (sp.launcher) return true;
+    return sp.graph && indexes_tx_rings(dst_key) && !channel_state_.folding() && !sp.any_source_needs_snr_power;
   }
 
   std::size_t tx_history_samples() const override
@@ -1230,7 +1252,7 @@ public:
   {
     if (config.runtime.gpu_launcher() && (config.runtime.cuda_graph_global ||
         config.runtime.cuda_graph_window_samples)) {
-      throw std::invalid_argument("runtime.cuda_launcher: gpu requires independent CPU-selected windows");
+      throw std::invalid_argument("runtime.cuda_launcher: gpu selects its own windows and excludes the other CUDA graph modes");
     }
     stop_launchers();
     check(cudaSetDevice(config.runtime.gpu_device), "cudaSetDevice");
@@ -1269,7 +1291,7 @@ public:
       }
       const ResolvedNode& destination_node = *dst_it->second;
       auto& slot = link_slots_[lane.key];
-      // Time, grids, control and the values the chain reads are channel state:
+      // Time, fading, control and the values the chain reads are channel state:
       // the channel state manager holds them, one runtime per physical link,
       // and sibling lanes borrow it rather than each keeping a copy.
       slot.model.channel = &channel_state_.register_lane(
@@ -1557,11 +1579,6 @@ public:
       const std::size_t slot_start_bytes = (1 + incoming) * sizeof(unsigned long long);
       alloc_host_device_pair(sp.zc_in, &sp.host_timing, &sp.device_timing,
                              slot_start_bytes, "superpose next_slot_start");
-      // One grid per edge: kDeviceMaxTaps x kDeviceMaxGridPoints complex, ~8 KB
-      // per edge, so a 16-edge node costs ~128 KB of device memory.
-      check(cudaMalloc(reinterpret_cast<void**>(&sp.device_fading_grid),
-                       incoming * kDeviceMaxTaps * kDeviceMaxGridPoints * 2 * sizeof(float)),
-            "cudaMalloc superpose fading_grid");
       std::size_t k_idx = 0;
       // Dispatch gate: every incoming edge must have a leading tdl step
       // (fading-enabled tdl included -- the device kernel handles both
@@ -1596,7 +1613,6 @@ public:
           // so the pass-through branch reads the right source slot).
           if (!build_device_link_state(model->chain.front(),
                                          lms.tdl_polyphase,
-                                         lms.tdl_fading,
                                          src_idx,
                                          sp.host_link_states[k_idx])) {
             device_capacity_error = lane.key;
@@ -1646,6 +1662,18 @@ public:
       // handles/weights (derived by ChannelStateManager) so each active edge
       // evaluates its correlated fading independently without a mixing kernel.
       std::vector<DeviceFadingSource> host_fading_sources;
+      // Each edge uses either stationary host coefficients or device sinusoid
+      // tables. A correlated matrix reserves a consecutive range in one array.
+      auto reserve_sources = [&](bool stationary, std::size_t n) {
+        if (stationary) {
+          const auto first = sp.stationary_sources.size();
+          sp.stationary_sources.resize(first + n);
+          return static_cast<int>(first);
+        }
+        const auto first = host_fading_sources.size();
+        host_fading_sources.resize(first + n);
+        return static_cast<int>(first);
+      };
       sp.host_edge_correlations.assign(incoming, DeviceEdgeCorrelation{});
       sp.edge_corr_dirty.assign(incoming, 0);
       {
@@ -1683,19 +1711,13 @@ public:
               it->second.n_lanes = lane.nt * lane.nr;
               it->second.seen.assign(static_cast<std::size_t>(it->second.n_lanes), 0);
               if (has_fading) {
-                it->second.source_base = static_cast<int>(host_fading_sources.size());
-                host_fading_sources.resize(host_fading_sources.size() +
-                                           static_cast<std::size_t>(it->second.n_lanes));
+                it->second.source_base = reserve_sources(lms.tdl_fading.f_d_max_hz == 0.0,
+                                                         it->second.n_lanes);
               }
             }
             const int lane_idx = lane.rx_port * lane.nt + lane.tx_port;
             if (lane_idx >= 0 && lane_idx < it->second.n_lanes) {
               it->second.seen[static_cast<std::size_t>(lane_idx)] = 1;
-              if (has_fading && it->second.source_base >= 0) {
-                build_device_fading_source(
-                    model->chain.front(), lms.tdl_fading,
-                    host_fading_sources[static_cast<std::size_t>(it->second.source_base + lane_idx)]);
-              }
             }
             edge_corr.source_base = it->second.source_base;
             edge_corr.lane_index = lane_idx;
@@ -1706,12 +1728,15 @@ public:
               edge_corr.weight_im[c] = cw.weights[static_cast<std::size_t>(c)].imag();
             }
           } else if (has_fading) {
-            edge_corr.source_base = static_cast<int>(host_fading_sources.size());
-            edge_corr.lane_index = 0;
-            edge_corr.weight_count = 0;
-            host_fading_sources.emplace_back();
-            build_device_fading_source(model->chain.front(), lms.tdl_fading,
-                                       host_fading_sources.back());
+            edge_corr.source_base = reserve_sources(lms.tdl_fading.f_d_max_hz == 0.0, 1);
+          }
+          if (has_fading) {
+            const int src = edge_corr.source_base + edge_corr.lane_index;
+            if (lms.tdl_fading.f_d_max_hz == 0.0) {
+              sp.stationary_sources.at(src) = lms.tdl_fading.stationary;
+            } else {
+              build_device_fading_source(model->chain.front(), lms.tdl_fading, host_fading_sources.at(src));
+            }
           }
         }
         for (const auto& [link_key, layout] : correlated_links) {
@@ -1725,6 +1750,7 @@ public:
           }
         }
       }
+      for (std::size_t k = 0; k < incoming; ++k) refresh_stationary_taps(sp, k);
       if (!host_fading_sources.empty()) {
         check(cudaMalloc(reinterpret_cast<void**>(&sp.device_fading_sources),
                          host_fading_sources.size() * sizeof(DeviceFadingSource)),
@@ -1754,8 +1780,6 @@ public:
         sp.active_layout_dirty = true;
       }
 
-      sp.has_fading = std::any_of(sp.host_link_states.begin(), sp.host_link_states.end(),
-                                  [](const DeviceLinkState& edge) { return edge.fading_enabled != 0; });
       if (config.runtime.gpu_launcher()) {
         // No lazy pinned allocations while another node's launcher is active.
         if (sp.use_device_channel) reserve_explicit_history(sp);
@@ -1782,7 +1806,10 @@ public:
           plan.output.base = sp.device_output;
         }
         sp.launcher = std::make_unique<DeviceLauncher>();
-        sp.launcher->prepare(sp.stream, [&] {
+        const auto power_capacity = (channel_state_.folding() ? incoming + sp.rows : 0) +
+                                    (sp.any_source_needs_snr_power ? incoming * sp.max_steps : 0);
+        sp.power_tasks.reserve(power_capacity);
+        sp.launcher->prepare(sp.stream, sp.num_sources, sp.rows, power_capacity, [&] {
           GraphWindow initial{};
           describe_window(sp, plan, initial);
           receiver_kernels(*sp.launcher, sp, initial);
@@ -1823,6 +1850,12 @@ public:
     }
   }
 
+  WindowSelector* window_selector(const std::string& id) override
+  {
+    auto it = superpose_states_.find(id);
+    return it == superpose_states_.end() ? nullptr : it->second.launcher.get();
+  }
+
   LauncherStats launcher_stats(const std::string& id) const override
   {
     const auto it = superpose_states_.find(id);
@@ -1854,7 +1887,7 @@ public:
       for (const auto& r : ready) {
         if (!enqueue_window(r)) continue;
         auto& sp = superpose_states_.at(r.node);
-        download(sp, r.window.length);
+        download(sp, r.window);
         finish_window(r, sp);
       }
       return;
@@ -1877,7 +1910,7 @@ public:
     }, [&](auto& receivers) {
       for (const auto& r : ready) receivers.push_back(superpose_states_.at(r.node).graph.get());
     });
-    for (const auto& r : ready) download(superpose_states_.at(r.node), r.window.length);
+    for (const auto& r : ready) download(superpose_states_.at(r.node), r.window);
     for (const auto& r : ready) finish_window(r, superpose_states_.at(r.node));
   }
 
@@ -1951,13 +1984,15 @@ private:
     }
     // Advance phase and noise counters only by the completed sample count.
     const std::size_t step_count = gpu_selection ? 0 : count;
+    const bool indexed_launch = gpu_selection && sp.launcher;
+    sp.power_tasks.clear();
     const std::size_t sample_bytes = count * sizeof(IqSample);
     const std::size_t prep_threads = prep_executor_ ? prep_executor_->thread_count() : 1;
 
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       const auto& edge = inputs[k];
       const auto& lane = window.lanes[k];
-      const bool needs_span = bound_rings ? !lane.active && channel_state_.folding() : lane.needed;
+      const bool needs_span = bound_rings ? !gpu_selection && !lane.active && channel_state_.folding() : lane.needed;
       if (edge.model == nullptr || (needs_span && edge.samples.size() != count)) {
         throw std::runtime_error("CUDA superposition input is malformed");
       }
@@ -2088,22 +2123,17 @@ private:
             edge_corr.weight_im[c] = 0.0F;
           }
         }
-        if (window.lanes[k].active && sp.use_device_channel &&
-            sp.device_edge_correlations != nullptr) {
-          check(cudaMemcpyAsync(sp.device_edge_correlations + k, &edge_corr,
-                                sizeof(DeviceEdgeCorrelation), cudaMemcpyHostToDevice,
-                                sp.stream),
-                "correlation-swap edge H2D");
-          sp.edge_corr_dirty[k] = 0;
-        } else {
-          sp.edge_corr_dirty[k] = 1;
-        }
-      } else if (reactivated && sp.edge_corr_dirty[k] != 0 && sp.use_device_channel &&
-                 sp.device_edge_correlations != nullptr) {
+        sp.edge_corr_dirty[k] = 1;
+      }
+      const auto& state = sp.host_link_states[k];
+      const bool refresh_constant = state.fading_enabled && state.f_d_max_hz == 0.0 &&
+                                    (outcome.taps_changed || reactivated || sp.edge_corr_dirty[k]);
+      if (window.lanes[k].active && sp.use_device_channel &&
+          (sp.edge_corr_dirty[k] || refresh_constant)) {
+        if (refresh_constant) refresh_stationary_taps(sp, k);
         check(cudaMemcpyAsync(sp.device_edge_correlations + k, &sp.host_edge_correlations[k],
-                              sizeof(DeviceEdgeCorrelation), cudaMemcpyHostToDevice,
-                              sp.stream),
-              "correlation-swap reactivated edge H2D");
+                              sizeof(DeviceEdgeCorrelation), cudaMemcpyHostToDevice, sp.stream),
+              "update edge fading H2D");
         sp.edge_corr_dirty[k] = 0;
       }
       // CPU staging already retains the input of active edges.
@@ -2128,6 +2158,7 @@ private:
     sp.host_timing[0] = window.start;
     if (sp.launcher) {
       source_table.window_start = sp.device_timing;
+      if (indexed_launch) source_table.selected_count = sp.launcher->selected_count();
     } else {
       source_table.start = window.start;
     }
@@ -2166,7 +2197,7 @@ private:
     }
     if (sp.use_device_channel) {
       if (direct_in) {
-        if (sp.any_source_needs_snr_power) {
+        if (sp.any_source_needs_snr_power && !gpu_selection) {
           const auto measure_power = [&](std::size_t s) {
             if (!source_needs_power(s)) return;
             const IqSample* samples = sp.host_source_ptrs[s];
@@ -2264,9 +2295,11 @@ private:
         const auto src_idx = static_cast<std::size_t>(
             pruning ? sp.host_active_src_index[static_cast<std::size_t>(a)]
                     : sp.host_link_states[static_cast<std::size_t>(k)].src_index);
-        const double pre_power = source_needs_power(src_idx) ? sp.host_source_power[src_idx] : 0.0;
+        const bool snr = source_needs_power(src_idx);
+        const double pre_power = snr && !indexed_launch ? sp.host_source_power[src_idx] : 0.0;
         build_steps(lms, lms.channel->live, *edge.model, nullptr, step_count, sample_rate_hz, 0.0,
-                    pre_power);
+                    pre_power, indexed_launch && snr ? &sp.power_tasks : nullptr,
+                    original_source(src_idx), sp.device_steps + total_steps);
         std::copy_n(lms.host_steps.begin() + first_step, nsteps, sp.host_steps.begin() + total_steps);
       }
       total_steps += nsteps;
@@ -2310,7 +2343,18 @@ private:
       }
     }
 
-    // The noise that pruned lanes add to the RX port they end at.
+    // Publish gains independently of the eventual length. Only the device
+    // reads IQ for a pruned edge, including a source with no active edges.
+    const bool device_fold = indexed_launch && channel_state_.folding() && window.active_lanes < inputs.size();
+    if (device_fold) {
+      for (std::size_t k = 0; k < inputs.size(); ++k) {
+        const auto& lane = window.lanes[k];
+        if (lane.active) continue;
+        const auto gain = lane.state->link->lane_gain[lane.state->lane_index];
+        sp.power_tasks.push_back({WindowPower::Fold, static_cast<std::size_t>(sp.host_link_states[k].src_index),
+                                  static_cast<std::size_t>(lane.rx_port), gain, 0, nullptr});
+      }
+    }
     const std::vector<double>& extra_noise_by_row = window.extra_noise_by_row;
 
     // Build the receiver model (applied once to the sum).
@@ -2323,6 +2367,17 @@ private:
       for (std::size_t r = 0; r != sp.rows; ++r) {
         build_steps(sp.rx_models[r], sp.rx_values, *rx_model, nullptr, step_count, sample_rate_hz,
                     extra_noise_by_row[r]);
+        if (device_fold) {
+          for (std::size_t j = 0; j < rx_model->chain.size(); ++j) {
+            const auto& step = rx_model->chain[j];
+            if (step.type != ModelStepType::Awgn) continue;
+            const double base = param_or(step, "noise_power", -1.0);
+            if (base < 0) continue;
+            sp.power_tasks.push_back({WindowPower::Receiver, 0, r, 1, base,
+                                      sp.device_rx_steps + r * rx_stride + j});
+            break;
+          }
+        }
       }
       rx_steps = static_cast<int>(rx_model->chain.size());
     }
@@ -2381,6 +2436,7 @@ private:
     check(cudaEventRecord(sp.h2d_done, sp.stream), "cudaEventRecord superpose h2d_done");
 
     OutputRowTable out_rows;
+    out_rows.selected_count = source_table.selected_count;
     if (sp.zc_direct) {
       // The previous completion event has released the mapped row table.
       out_rows.rows = sp.device_output_rows;
@@ -2400,16 +2456,14 @@ private:
         });
         *sp.plan = plan;
       }
-      sp.launcher->submit();
+      if (indexed_launch) sp.launcher->publish_power(sp.power_tasks);
+      sp.launcher->submit(window, bound_rings);
     } else {
       GraphWindow local{};
       auto& w = sp.graph ? *sp.graph->host : local;
       describe_window(sp, plan, w);
       CpuLauncher launcher{sp.stream};
       if (sp.graph) {
-        if (sp.use_device_channel && active_count > 0 && sp.has_fading) {
-          fading_kernel(launcher, sp, w);
-        }
         sp.graph->launch(sp.stream, window.available);
       } else {
         receiver_kernels(launcher, sp, w);
@@ -2422,15 +2476,25 @@ private:
     return true;
   }
 
-  static void download(CudaSuperposeState& sp, std::size_t count)
+  static void download(CudaSuperposeState& sp, const ChannelWindow& window)
   {
-    const auto sample_bytes = count * sizeof(IqSample);
+    const auto sample_bytes = window.length * sizeof(IqSample);
     check(cudaEventRecord(sp.kernel_done, sp.stream), "cudaEventRecord superpose kernel_done");
 
     if (!sp.zc_out) {
-      check(cudaMemcpyAsync(sp.host_output, sp.device_output, sp.rows * sample_bytes,
-                            cudaMemcpyDeviceToHost, sp.stream),
-            "cudaMemcpyAsync superpose D2H");
+      if (sp.launcher && !window.available.empty()) {
+        // The length arrives with the completed IQ. Copy only valid samples
+        // from each row, whose storage stride is the reserved limit.
+        check(cudaEventSynchronize(sp.kernel_done), "wait for processed receiver rows");
+        const auto bytes = sp.launcher->completed_length(window.length) * sizeof(IqSample);
+        check(cudaMemcpy2DAsync(sp.host_output, sample_bytes, sp.device_output, sample_bytes,
+                                bytes, sp.rows, cudaMemcpyDeviceToHost, sp.stream),
+              "copy completed receiver samples");
+      } else {
+        check(cudaMemcpyAsync(sp.host_output, sp.device_output, sp.rows * sample_bytes,
+                              cudaMemcpyDeviceToHost, sp.stream),
+              "cudaMemcpyAsync superpose D2H");
+      }
     }
     if (sp.graph) sp.graph->read_progress(sp.stream);
     check(cudaEventRecord(sp.d2h_done, sp.stream), "cudaEventRecord superpose d2h_done");
@@ -2444,12 +2508,12 @@ private:
     const bool gpu_ring_in = sp.use_device_channel && !sp.zc_in;
     const auto prep_threads = prep_executor_ ? prep_executor_->thread_count() : 1;
     check(cudaEventSynchronize(sp.d2h_done), "wait for receiving node output");
-    if (sp.launcher) sp.launcher->complete();
+    if (sp.launcher) sp.launcher->complete(window);
     const auto iterations = sp.graph ? sp.graph->completed() : 0;
-    window.gpu_iterations = iterations;
+    window.gpu_iterations = sp.launcher && gpu_selection ? 1 : iterations;
     const auto out_start = std::chrono::steady_clock::now();
     if (gpu_selection) {
-      window.length = sp.graph->host->progress.offset;
+      if (sp.graph) window.length = sp.graph->host->progress.offset;
       for (std::size_t k = 0; k < inputs.size(); ++k) {
         auto& model = link_slots_.at(inputs[k].link_key).model;
         advance_steps(model, model.channel->live, *inputs[k].model, sample_rate_hz,
@@ -2595,8 +2659,13 @@ private:
                    std::size_t sample_count,
                    std::uint64_t sample_rate_hz,
                    double extra_awgn_noise_power = 0.0,
-                   std::optional<double> precomputed_power = std::nullopt)
+                   std::optional<double> precomputed_power = std::nullopt,
+                   std::vector<WindowPower>* tasks = nullptr, std::size_t source = 0,
+                   GpuStep* edge_steps = nullptr)
   {
+    // For an indexed launch, track the coefficient of the unknown TX
+    // power separately from accumulated absolute noise power.
+    double signal_factor = 1.0;
     double running_power = 0.0;
     if (precomputed_power.has_value()) {
       running_power = *precomputed_power;
@@ -2621,6 +2690,7 @@ private:
           const float factor = static_cast<float>(std::pow(10.0, -live.path_loss_db / 20.0));
           gpu_step = make_step(Scale, factor, 0.0F);
           running_power *= static_cast<double>(factor) * factor;
+          signal_factor *= static_cast<double>(factor) * factor;
           break;
         }
         case ModelStepType::Gain: {
@@ -2632,6 +2702,7 @@ private:
           const float factor = static_cast<float>(std::pow(10.0, param_or(step, "gain_db", 0.0) / 20.0));
           gpu_step = make_step(Scale, factor, 0.0F);
           running_power *= static_cast<double>(factor) * factor;
+          signal_factor *= static_cast<double>(factor) * factor;
           break;
         }
         case ModelStepType::Phase:
@@ -2659,7 +2730,14 @@ private:
           double noise_power = param_or(step, "noise_power", -1.0);
           if (noise_power < 0.0) {
             const double snr_db = static_cast<double>(live.awgn_snr_db);
-            noise_power = running_power / std::pow(10.0, snr_db / 10.0);
+            const double ratio = std::pow(10.0, snr_db / 10.0);
+            noise_power = running_power / ratio;
+            if (tasks) {
+              // Indexed edges omit the leading TDL step in the device table.
+              tasks->push_back({WindowPower::Snr, source, 0, signal_factor / ratio,
+                                noise_power, edge_steps + (step_index - 1)});
+              signal_factor += signal_factor / ratio;
+            }
           } else if (extra_awgn_noise_power > 0.0) {
             noise_power += extra_awgn_noise_power;
             extra_awgn_noise_power = 0.0;

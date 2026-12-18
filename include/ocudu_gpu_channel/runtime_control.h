@@ -126,7 +126,6 @@ struct ProfileShadow {
   bool       fading_enabled = false;
   float      fading_f_d_max_hz = 0.0F;
   int        fading_spectrum = 0;            // 0=Jakes (only one implemented)
-  float      fading_grid_us = 100.0F;
   // Accept the profile on a link whose chain has no leading tdl step. The
   // profile is then stored and changes no output (profile_can_take_effect).
   bool       force = false;
@@ -157,7 +156,7 @@ inline bool matrix_history_compatible(const MatrixProfileShadow& before,
     if (a.n_taps != b.n_taps || a.fading_enabled != b.fading_enabled ||
         a.fading_f_d_max_hz != b.fading_f_d_max_hz ||
         a.fading_spectrum != b.fading_spectrum ||
-        a.fading_grid_us != b.fading_grid_us || a.force != b.force) return false;
+        a.force != b.force) return false;
     for (int tap = 0; tap < a.n_taps; ++tap) {
       const auto& x = a.taps[tap];
       const auto& y = b.taps[tap];

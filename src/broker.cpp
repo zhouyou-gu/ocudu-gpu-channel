@@ -988,11 +988,9 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
     }
   }
 
-  // Hand each node's clocks to the channel state manager, which decides the
-  // node's windows from them: the arrival clock of every TX port the node
-  // reads, and the delivery clock of each of its RX ports with the run-ahead
-  // bound of that port. The manager's node clock is the read position of every
-  // lane into the node; the pullers read it to free samples.
+  // Supply all TX clocks, including ports whose edges are pruned. The
+  // indexed launcher gets each available count and the configured limit.
+  // RX capacity protects storage independently of device selection.
   struct NodeClockLease {
     ChannelStateManager& manager;
     std::vector<std::string> node_ids;
@@ -1008,14 +1006,18 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
   for (std::size_t n = 0; n != nodes.size(); ++n) {
     NodeClocks clocks;
     clocks.longest_window = nodes[n].batch;
-    clocks.gpu_selection = knobs.fewer_copies && processor_->selects_gpu_window(nodes[n].id);
+    clocks.launcher = processor_->window_selector(nodes[n].id);
+    clocks.gpu_selection = knobs.fewer_copies && processor_->indexes_tx_rings(nodes[n].id) &&
+                           processor_->selects_gpu_window(nodes[n].id);
     for (const std::size_t p : node_sources[n]) {
       clocks.arrival.push_back(&ports[p]->arrival);
     }
-    for (const std::size_t r : nodes[n].rx_ports) {
-      const PortRuntime& out = *ports[r];
-      clocks.delivery.push_back(
-          {&out.delivery, std::min<std::uint64_t>(out.rx_high_water, out.rx_ring.capacity())});
+    if (!clocks.launcher) {
+      for (const std::size_t r : nodes[n].rx_ports) {
+        const PortRuntime& out = *ports[r];
+        clocks.delivery.push_back(
+            {&out.delivery, std::min<std::uint64_t>(out.rx_high_water, out.rx_ring.capacity())});
+      }
     }
     channel_state_.set_node_clocks(nodes[n].id, std::move(clocks));
     clock_lease.node_ids.push_back(nodes[n].id);
@@ -1411,7 +1413,35 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
         return true;
       };
 
+      const bool device_selection = processor_->window_selector(node.id) != nullptr;
       io.reserve = [&](std::uint64_t start, std::size_t count) {
+        // Reserve up to the configured limit for indexed device selection.
+        // Only the GPU-completed prefix is committed to the output ring.
+        if (device_selection) {
+          const auto wait_start = std::chrono::steady_clock::now();
+          auto next_report = wait_start + kStallReportInterval;
+          for (const auto r : node.rx_ports) {
+            const auto& out = *ports[r];
+            while (true) {
+              const auto ticket = node_progress[n].ticket();
+              if (start + count <= out.delivery.load() + out.rx_high_water) break;
+              if (stop_requested.load()) return false;
+              diag.state.store("wait_room");
+              diag.blocked_iters.fetch_add(1);
+              const auto now = std::chrono::steady_clock::now();
+              if (now >= next_report) {
+                report_node_stall(node, "output_room", now - wait_start);
+                next_report = now + kStallReportInterval;
+              }
+              wait_for_ring(knobs, node_progress[n], ticket, wait_start);
+            }
+          }
+          t_read_start = std::chrono::steady_clock::now();
+          if (t_read_start >= wait_start + kStallReportInterval) {
+            report_node_stall_cleared(node, "output_room", t_read_start - wait_start);
+          }
+          room_us += std::chrono::duration<double, std::micro>(t_read_start - wait_start).count();
+        }
         ready_record = trace.add(HopEvent::ProduceDataReady, count);
         // (D) Check every source, including pruned ones, for a sequence gap.
         // The pullers retain the window until complete_window advances the
@@ -1439,6 +1469,7 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
           row_in_ring[r] = !tail.empty();
           rows[r] = row_in_ring[r] ? tail : std::span<IqSample>(row_storage[r].data(), count);
         }
+        return true;
       };
       io.read = [&](std::size_t k, std::uint64_t start, std::size_t count) -> std::span<const IqSample> {
         const auto& link = links[incoming[k]];
@@ -2019,6 +2050,8 @@ BrokerStats Broker::run(std::chrono::milliseconds duration)
                 << " completed_windows=" << stats.completed_windows
                 << " updated_windows=" << stats.updated_windows
                 << " kernel_edits=" << stats.kernel_edits
+                << " gpu_windows=" << stats.selected_windows
+                << " empty_selections=" << stats.empty_selections
                 << " completed_samples=" << node_clock[n]->load() << '\n';
     }
     if (config_.runtime.cuda_graph_global || config_.runtime.cuda_graph_window_samples) {

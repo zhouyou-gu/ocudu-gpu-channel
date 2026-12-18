@@ -363,7 +363,7 @@ void apply_fading_key(ModelStep& step, const std::string& key, const std::string
   } else if (key == "spectrum") {
     step.fading_spectrum = parse_fading_spectrum(value);
   } else if (key == "grid_us") {
-    step.fading_grid_us = parse_double(value, key);
+    throw std::runtime_error("remove fading.grid_us: fading is evaluated at each IQ sample");
   } else {
     throw std::runtime_error("unknown fading key: " + key);
   }
@@ -827,7 +827,7 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
       errors.emplace_back("runtime.cuda_launcher: gpu requires the CUDA backend");
     }
     if (config.runtime.cuda_graph_global || config.runtime.cuda_graph_window_samples) {
-      errors.emplace_back("runtime.cuda_launcher: gpu requires independent CPU-selected windows");
+      errors.emplace_back("runtime.cuda_launcher: gpu selects its own windows and excludes the other CUDA graph modes");
     }
   }
   if (config.runtime.cuda_graph_global && config.runtime.backend != Backend::Cuda) {
@@ -1482,9 +1482,6 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
                                 "); TR 38.901 publishes 13.3 dB / 22 dB for the LOS profiles");
           }
         }
-        // Fading sub-config sanity: f_d_max_hz non-negative and bounded so a
-        // YAML typo cannot blow up the coarse-grid sinusoid count; grid stride
-        // strictly positive so the linear interpolation has a defined step.
         if (step.fading_enabled) {
           constexpr double kMaxFdMaxHz = 1.0e5;  // 100 kHz -- 10x faster than any plausible UE
           if (step.fading_f_d_max_hz < 0.0) {
@@ -1497,10 +1494,6 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
                                 std::to_string(step.fading_f_d_max_hz) +
                                 " exceeds the validator cap of " +
                                 std::to_string(kMaxFdMaxHz) + " Hz");
-          }
-          if (!(step.fading_grid_us > 0.0)) {
-            errors.emplace_back("model " + model_id +
-                                " tdl fading grid_us must be strictly positive");
           }
         }
       } else if (!step.taps.empty() || step.taps_declared) {

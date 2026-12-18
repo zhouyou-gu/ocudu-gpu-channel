@@ -28,7 +28,7 @@ The diagrams below name buffers, indices, and struct fields directly from `src/c
 | Term | Meaning |
 |----|----|
 | CUDA graph | A reusable set of GPU operations and their dependencies. The CUDA backend supports independent graphs per receiver and a shared graph. |
-| GPU launcher | A [GPU kernel](../reference/device-pipeline.md#cuda-launcher) that starts the processing kernels for each window selected by the CPU channel state manager. |
+| GPU launcher | A [GPU kernel](../reference/device-pipeline.md#cuda-launcher) that selects a common window from all incoming TX clocks and the manager’s limit, then launches the processing kernels. |
 | Global CUDA graph | One [executable graph](../reference/device-pipeline.md#global-cuda-graph) that processes ready receiving nodes together. Each node retains its own sample position. |
 | Round | One GPU window from each participating node with remaining samples. |
 | GPU window | The consecutive sample indices processed by one iteration of edge channel processing and port signal aggregation. All receiving ports of the node use the same indices. |
@@ -106,7 +106,7 @@ An edge has its own channel parameters, phase and noise counters. For indexed in
 | apply_channel_kernel | Computes the tap sum and applies the remaining channel steps for each active edge and sample. Writes the complete contribution before [port aggregation](../reference/device-pipeline.md#superposition). |
 | process_window | the backend's part of one window of one node: shapes the active edges, sums them per RX port and applies the receiver model. The broker calls it between the channel state manager's `begin_window`/`fold` and `complete_window` |
 | process_superposition | one whole window for a caller that already holds the samples: it makes the channel state manager's calls and `process_window` in order. Used by the benchmark and the tests, with one edge for the single-edge case (an earlier `process_into` API was unified away — see [Methodology and test matrices](../reports/performance/measured-boundaries.md#perf-method)) |
-| channel state manager | the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state of every physical link, applies channel updates, and decides which edges are omitted from calculation (`include/ocudu_gpu_channel/channel_state.h`) |
+| channel state manager | the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, sets the window limit, holds the channel state of every physical link, applies channel updates, and decides which edges are omitted from calculation (`include/ocudu_gpu_channel/channel_state.h`) |
 | serve | one iteration of a receiving node’s producer, from obtaining a window to publishing its processed IQ in the RX rings |
 | GPU ring | a TX port’s samples in GPU memory at the same positions as in its TX ring. The [GPU](../development/designs/gpu-window.md) indexes each source by the receiving node’s starting sequence number. |
 | cursor | the sequence number of the next sample to read from a ring. An RX ring has one, moved by its REP worker. An incoming edge has none of its own: every edge of a node is read at the node clock |

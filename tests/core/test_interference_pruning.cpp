@@ -1100,7 +1100,7 @@ void test_pruning_counts_are_per_node()
 // pruning lanes of a correlated 2x2 link must keep the active lanes' correlated
 // fading identical to CPU, skip tap refreshes on pruned lanes, and deliver any
 // correlation_swap that arrived while pruned as soon as those lanes reactivate.
-void test_correlated_mimo_partial_pruning_and_swap()
+void test_correlated_mimo_partial_pruning_and_swap(double doppler)
 {
   constexpr std::size_t kCount = 128;
   constexpr std::uint64_t kRate = 23040000ULL;
@@ -1138,8 +1138,7 @@ void test_correlated_mimo_partial_pruning_and_swap()
         {.delay_samples = 2.0, .gain_db = -4.0, .phase_rad = 0.15},
     };
     tdl.fading_enabled = true;
-    tdl.fading_f_d_max_hz = 60.0;
-    tdl.fading_grid_us = 1.0;
+    tdl.fading_f_d_max_hz = doppler;
     tdl.fading_spectrum = ocg::FadingSpectrum::Jakes;
     m.chain.push_back(std::move(tdl));
     m.spatial_correlation.declared = true;
@@ -1155,9 +1154,11 @@ void test_correlated_mimo_partial_pruning_and_swap()
     std::vector<ocg::IqSample> row0, row1;
     WindowCounts counts;
   };
-  auto run_backend = [&](ocg::Backend backend, ocg::CudaLauncher launcher = ocg::CudaLauncher::Cpu) {
+  auto run_backend = [&](ocg::Backend backend, ocg::CudaLauncher launcher = ocg::CudaLauncher::Cpu,
+                         bool bind_rings = false) {
     auto cfg = make_cfg(backend);
     cfg.runtime.cuda_launcher = launcher;
+    if (bind_rings) cfg.runtime.cuda_host_memory = ocg::CudaHostMemory::Copy;
     auto proc = ocgtest::create_processor(cfg);
     const auto resolved = ocg::resolve_topology(cfg);
     std::vector<ocg::SuperpositionInput> inputs;
@@ -1171,8 +1172,25 @@ void test_correlated_mimo_partial_pruning_and_swap()
                         .rx_port = lane.rx_port,
                         .tx_port = lane.tx_port});
     }
-    // Keep the TX addresses and launcher alive across all five windows.
-    const ocgtest::WindowGpuRings rings(*proc, "ue", inputs);
+    // Direct inputs can change the set of source pointers. The broker binds
+    // both TX rings once. Repeat each signal so both paths see identical IQ.
+    auto storage_inputs = inputs;
+    std::vector<ocg::IqSample> storage[2];
+    std::vector<ocg::TxRingBinding> bindings;
+    if (bind_rings) {
+      const auto capacity = (proc->tx_history_samples() / kCount + 2) * kCount;
+      for (auto& input : storage_inputs) {
+        auto& samples = storage[input.tx_port];
+        if (samples.empty()) {
+          samples.resize(capacity + kCount);
+          for (std::size_t i = 0; i < samples.size(); ++i) samples[i] = input.samples[i % kCount];
+        }
+        input.samples = samples;
+        bindings.push_back({input.samples, capacity});
+      }
+    }
+    const ocgtest::WindowGpuRings rings(*proc, "ue", storage_inputs);
+    if (bind_rings) proc->bind_tx_rings("ue", bindings);
     auto send = [&](const std::string& req) {
       const auto reply = proc->channel_state().handle_update(req);
       require(reply.find("\"ok\":true") != std::string::npos, "update accepted in correlated pruning test");
@@ -1194,12 +1212,13 @@ void test_correlated_mimo_partial_pruning_and_swap()
 
     // Slot 1: prune lanes (rx=0,tx=0)=0 and (rx=1,tx=0)=2 via matrix_profile_swap
     // (-60 dB), keeping lanes 1 and 3 active (0 dB). Lane 3 depends on sources 0..3.
-    send(R"({"type":"matrix_profile_swap","link_id":")" + link_key +
+    const auto only_tx1 = R"({"type":"matrix_profile_swap","link_id":")" + link_key +
          R"(","nt":2,"nr":2,"lanes":[)"
          R"({"rx_port":0,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":-60,"phase_rad":0},{"delay_samples":2,"gain_db":-64,"phase_rad":0.15}]},)"
          R"({"rx_port":0,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]},)"
          R"({"rx_port":1,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":-60,"phase_rad":0},{"delay_samples":2,"gain_db":-64,"phase_rad":0.15}]},)"
-         R"({"rx_port":1,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]}]})");
+         R"({"rx_port":1,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]}]})";
+    send(only_tx1);
     seq.push_back(step());
     require(seq.back().counts.active_lanes == 2, "slot 1: 2 of 4 correlated lanes pruned");
     if (backend == ocg::Backend::Cuda) {
@@ -1235,8 +1254,30 @@ void test_correlated_mimo_partial_pruning_and_swap()
     require(seq.back().counts.active_lanes == 4, "slot 3: all 4 lanes reactivated");
     // Slot 4: steady state with all 4 lanes under the swapped correlation.
     seq.push_back(step());
+    // Keep the length and active count fixed while moving an edge from
+    // TX 1 -> RX 1 to TX 0 -> RX 0. Both the source and the port sum change.
+    send(only_tx1);
+    seq.push_back(step());
+    require(seq.back().counts.active_lanes == 2 && avg_power(seq.back().row0) > 0.0 &&
+            avg_power(seq.back().row1) > 0.0, "TX 1 must reach both receiving ports");
+    const auto before_move = proc->launcher_stats("ue");
+    send(R"({"type":"matrix_profile_swap","link_id":")" + link_key +
+         R"(","nt":2,"nr":2,"lanes":[)"
+         R"({"rx_port":0,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]},)"
+         R"({"rx_port":0,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":0,"phase_rad":0},{"delay_samples":2,"gain_db":-4,"phase_rad":0.15}]},)"
+         R"({"rx_port":1,"tx_port":0,"taps":[{"delay_samples":0,"gain_db":-60,"phase_rad":0},{"delay_samples":2,"gain_db":-64,"phase_rad":0.15}]},)"
+         R"({"rx_port":1,"tx_port":1,"taps":[{"delay_samples":0,"gain_db":-60,"phase_rad":0},{"delay_samples":2,"gain_db":-64,"phase_rad":0.15}]}]})");
+    seq.push_back(step());
+    require(seq.back().counts.active_lanes == 2 && avg_power(seq.back().row0) > 0.0 &&
+            avg_power(seq.back().row1) == 0.0, "both active edges must now enter RX 0");
+
     if (launcher == ocg::CudaLauncher::Gpu) {
       const auto stats = proc->launcher_stats("ue");
+      if (bind_rings) {
+        require(stats.kernel_edits == before_move.kernel_edits &&
+                stats.updated_windows == before_move.updated_windows,
+                "changing edge identities with fixed TX rings rewrote launch parameters");
+      }
       require(stats.host_starts == 1 && stats.completed_windows == seq.size(),
               "one GPU launcher should process all correlated windows");
     }
@@ -1248,13 +1289,15 @@ void test_correlated_mimo_partial_pruning_and_swap()
     const auto gpu_seq = run_backend(ocg::Backend::Cuda);
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
     if (ocg::probe_cuda_hardware(0).runtime_version >= 12080) {
-      const auto replay = run_backend(ocg::Backend::Cuda, ocg::CudaLauncher::Gpu);
-      require(replay.size() == gpu_seq.size(), "GPU replay lost a correlated window");
-      for (std::size_t s = 0; s != gpu_seq.size(); ++s) {
-        constexpr auto bytes = kCount * sizeof(ocg::IqSample);
-        require(std::memcmp(replay[s].row0.data(), gpu_seq[s].row0.data(), bytes) == 0 &&
-                std::memcmp(replay[s].row1.data(), gpu_seq[s].row1.data(), bytes) == 0,
-                "CUDA launchers disagree on correlated MIMO samples");
+      for (bool bind_rings : {false, true}) {
+        const auto replay = run_backend(ocg::Backend::Cuda, ocg::CudaLauncher::Gpu, bind_rings);
+        require(replay.size() == gpu_seq.size(), "GPU replay lost a correlated window");
+        for (std::size_t s = 0; s != gpu_seq.size(); ++s) {
+          constexpr auto bytes = kCount * sizeof(ocg::IqSample);
+          require(std::memcmp(replay[s].row0.data(), gpu_seq[s].row0.data(), bytes) == 0 &&
+                  std::memcmp(replay[s].row1.data(), gpu_seq[s].row1.data(), bytes) == 0,
+                  "CUDA launchers disagree on correlated MIMO samples");
+        }
       }
     }
 #endif
@@ -1284,7 +1327,8 @@ int main()
   test_update_keeps_fixed_matrix_tap_weights();
   test_cfo_keeps_running_while_pruned();
   test_pruning_counts_are_per_node();
-  test_correlated_mimo_partial_pruning_and_swap();
+  test_correlated_mimo_partial_pruning_and_swap(60.0);
+  test_correlated_mimo_partial_pruning_and_swap(0.0);
   std::cout << "test_interference_pruning passed\n";
   return 0;
 }

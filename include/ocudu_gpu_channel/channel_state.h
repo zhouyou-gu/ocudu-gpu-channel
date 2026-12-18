@@ -6,8 +6,8 @@
 // and hands it to the broker, to the backend and to the control server, so the
 // request checks and these decisions have one home for both backends:
 //
-//   - the time of each window of each radio node: where it starts and how
-//     many samples it has,
+//   - the maximum window length of each radio node. The GPU launcher selects
+//     the actual length from the arrival clocks before any channel update,
 //   - which values each lane's model chain reads in this window,
 //   - whether a pending channel update takes effect in this window,
 //   - which edges are active and which are pruned,
@@ -23,8 +23,8 @@
 // channel_update.cpp.
 //
 // serve_receiver owns the receiver loop. The broker supplies ring access,
-// waits for port progress and publishes completed IQ. The manager opens a
-// common window, requests any necessary CPU spans, folds pruned power and
+// waits for port progress and publishes completed IQ. Once the window has
+// been selected, the manager requests CPU spans, folds pruned power and
 // passes the window to the backend. Only after all output rows are complete
 // does the manager advance the clocks and release input history.
 //
@@ -98,9 +98,16 @@ struct ChannelUpdateStats {
 // so equal values of two sample clocks are the same time.
 using SampleClock = std::atomic<std::uint64_t>;
 
-// The sample clocks that limit the windows of one radio node. The broker owns
-// them, one per port, and raises them as samples arrive and leave. The manager
-// reads them and decides each window from them alone.
+// Only host staging needs the selected length before preparing its input.
+// Indexed launchers consume ChannelWindow::available during graph dispatch.
+class WindowSelector {
+public:
+  virtual ~WindowSelector() = default;
+  virtual std::size_t select(std::uint64_t start, std::size_t limit,
+                             std::span<const SampleClock* const> arrivals) = 0;
+};
+
+// The broker owns the port clocks and raises them as samples arrive and leave.
 struct NodeClocks {
   // The largest sample count of one window.
   std::size_t longest_window = 0;
@@ -120,6 +127,9 @@ struct NodeClocks {
   // For indexed CUDA graphs the producer only needs to know that each input
   // has arrived. The graph selects the common end inside the RX reservation.
   bool gpu_selection = false;
+  // A device launcher ignores delivery credit during selection. With indexed
+  // rings it selects and processes the window in one submission.
+  WindowSelector* launcher = nullptr;
 };
 
 // The channel state of one lane: the values its model chain reads, and its
@@ -194,7 +204,7 @@ struct ChannelWindow {
 
   std::vector<WindowLane> lanes;
   std::vector<WindowLink> links;
-  // Noise power that pruned lanes add to each RX port, filled by fold().
+  // Noise power that pruned lanes add to each RX port, filled by fold() or the GPU launcher.
   std::vector<double> extra_noise_by_row;
   std::size_t active_lanes = 0;
 
@@ -217,7 +227,7 @@ struct ReceiverIo {
   enum class Status { WaitForOutput, WaitForInput, Ready };
   using Poll = std::function<Status()>;
   std::function<bool(const Poll&)> wait;
-  std::function<void(std::uint64_t, std::size_t)> reserve;
+  std::function<bool(std::uint64_t, std::size_t)> reserve;
   std::function<std::span<const IqSample>(std::size_t, std::uint64_t, std::size_t)> read;
   std::function<void()> processing;
   std::function<void()> processed;
@@ -286,6 +296,8 @@ public:
   // until release_node_clocks. A manager times one run: the node clock must
   // still be zero, because every stream of the run starts at sample 0.
   void set_node_clocks(const std::string& node_key, NodeClocks clocks);
+  // The next selection reads the new limit. An in-flight window is unchanged.
+  void set_window_limit(const std::string& node_key, std::size_t limit);
   // Drops the pointers to the broker's clocks. The node clock stays readable.
   void release_node_clocks(const std::string& node_key);
 
@@ -304,8 +316,10 @@ public:
 
   // Opens the node's next window.
   //
-  // First it decides the window's time from the node's clocks. The window
-  // starts at the node clock. It ends at the earliest of
+  // The window starts at the node clock. The device launcher selects the
+  // minimum of the configured limit and the counts available from all TX
+  // ports. Indexed launches reserve the upper bound and publish the completed prefix.
+  // For CPU launches the reference window ends at the earliest of
   //   - the node clock plus the longest window,
   //   - every arrival clock,
   //   - every delivery clock plus its lead.
@@ -364,11 +378,13 @@ private:
   struct NodeState {
     ChannelWindow window;
     SampleClock clock{0};
+    std::atomic<std::size_t> window_limit{0};
     NodeClocks limits;
     bool has_limits = false;
   };
   NodeState& node_state(const std::string& node_key);
-  // The part of begin_window that follows the decision of the window's time.
+  // Read input counts without taking a pending update during a broker wait.
+  ChannelWindow& window_inputs(const std::string& node_key);
   void open_window(ChannelWindow& window, const std::vector<SuperpositionInput>& inputs,
                    std::size_t rows);
 

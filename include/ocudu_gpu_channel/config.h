@@ -111,8 +111,8 @@ struct RuntimeConfig {
   // Share K1 and K2 across ready receiving nodes. With no explicit limit,
   // each node uses its own batch size.
   bool cuda_graph_global = false;
-  // Keep CPU window selection and the stream kernel sequence per receiver.
-  // The GPU launcher repeats that sequence on the device.
+  // The GPU launcher selects each receiver's window from its TX clocks,
+  // then repeats the kernel sequence after the manager supplies the state.
   CudaLauncher cuda_launcher = CudaLauncher::Auto;
   bool gpu_launcher() const { return cuda_launcher == CudaLauncher::Gpu; }
   int gpu_device = 0;
@@ -268,15 +268,10 @@ struct ModelStep {
   // step, every tap's gain becomes a time-varying stochastic process with the
   // chosen Doppler power spectrum. `fading_f_d_max_hz` is the per-LINK maximum
   // Doppler frequency (v · f_c / c) -- all taps share it; per-tap variation
-  // comes from random sub-ray angle draws keyed by Philox at prepare time.
-  // `fading_grid_us` is the coarse-grid stride at which g_k(t) is sampled
-  // before linear interpolation up to per-sample resolution; default 1.0 us
-  // (~kHz) keeps interpolation error well below the AWGN floor for any
-  // practical f_d_max while bounding the kernel's sinusoid count.
+  // comes from the sinusoid directions prepared for each tap.
   bool fading_enabled = false;
   double fading_f_d_max_hz = 0.0;
   FadingSpectrum fading_spectrum = FadingSpectrum::Jakes;
-  double fading_grid_us = 100.0;  // 100 us == 10 kHz; ~28x oversampling vs 350 Hz Jakes
 };
 
 // One entry of a `fixed_mimo` coefficient list: the complex weight applied to

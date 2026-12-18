@@ -36,11 +36,11 @@ A producer therefore never opens a window on samples that are not yet in the GPU
 
 ### The window of a node
 
-The [channel state manager](window-time.md) selects the starting sequence number and length for each receiving node. The [GPU](gpu-window.md) locates the first sample at `start % capacity` in each source ring. Receivers sharing a TX port use the same ring with their own start and length.
+The [node clock](window-time.md) gives the starting sequence number. The GPU launcher selects the length up to the limit set by the manager. The [GPU](gpu-window.md) locates the first sample at `start % capacity` in each source ring. Receivers sharing a TX port use the same ring with their own start and length.
 
 ### What stays on the CPU
 
-The TX ring stays the reference copy. Noise folding, the per-source power for `snr_db` noise and wire capture read it. The GPU reads earlier samples from the same port ring as the current window. The broker retains the full [delay history](gpu-window.md#reactivation) before the earliest reader even with pruning disabled.
+The TX ring stays the reference copy. Wire capture reads the host copy. The indexed GPU launcher measures power for noise folding and `snr_db` noise directly from the bound rings. The GPU reads earlier samples from the same port ring as the current window. The broker retains the full [delay history](gpu-window.md#reactivation) before the earliest reader even with pruning disabled.
 
 ### Nodes without GPU ring input
 

@@ -13,6 +13,7 @@ namespace ocg {
 struct BrokerLinkControl;
 struct ChannelWindow;
 class ChannelStateManager;
+class WindowSelector;
 } // namespace ocg
 
 // Channel-processing backend interface and selection.
@@ -63,7 +64,7 @@ struct ProcessorTimings {
 };
 
 // One incoming lane of a superposition. When present, the borrowed samples
-// cover exactly the window selected by the channel state manager.
+// cover exactly the selected window.
 //
 // A lane is the (rx_port, tx_port) pair of one physical link. For a scalar
 // 1x1 link there is exactly one lane and both indices are 0, which is the
@@ -106,6 +107,8 @@ struct LauncherStats {
   std::uint64_t completed_windows = 0;
   std::uint64_t updated_windows = 0;
   std::uint64_t kernel_edits = 0;
+  std::uint64_t selected_windows = 0;
+  std::uint64_t empty_selections = 0;
 };
 
 struct GraphStats {
@@ -166,6 +169,8 @@ public:
       process_window(r.node, r.window, r.inputs, r.rx_model, r.sample_rate_hz, r.outputs);
     }
   }
+  // Present for the device launcher, including with host power estimates.
+  virtual WindowSelector* window_selector(const std::string&) { return nullptr; }
   virtual LauncherStats launcher_stats(const std::string&) const { return {}; }
   virtual GraphStats graph_stats() const { return {}; }
 
@@ -191,8 +196,7 @@ public:
   // Bind once in incoming edge order after registration. Keep the storage
   // in place until release_gpu_rings() after all workers stop.
   virtual bool indexes_tx_rings(const std::string& /*dst_key*/) const { return false; }
-  // True if a bound GPU ring can be read without first measuring input
-  // power on the CPU. The CUDA graph then decides the common input length.
+  // True for device window selection. Indexed inputs need no host length before processing.
   virtual bool selects_gpu_window(const std::string& /*dst_key*/) const { return false; }
   // Additional TX ring slots reserved behind the slowest reader. A bound
   // ring must keep these samples until all readers have passed them by

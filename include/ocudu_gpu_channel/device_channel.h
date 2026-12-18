@@ -34,25 +34,16 @@ static_assert(kDeviceMaxFadingSubrays == kTdlFadingSinusoids,
               "device kernel reads M from the device constant but normalises "
               "the host-drawn sub-ray array sized by kTdlFadingSinusoids");
 
-// Maximum coarse-grid points per tap for the device-side Jakes generator.
-// For the project's reference rate (23.04 MS/s, grid_us = 100, count = 23040)
-// the required grid_count is 11; 32 leaves headroom for higher sample rates
-// or shorter grid_us values. If runtime grid_count exceeds this, the kernel
-// clamps (slight interpolation accuracy loss; the host path is unaffected).
-constexpr int kDeviceMaxGridPoints = 32;
-
 // One independent unit-power Jakes diffuse source stream (all taps, all
 // sub-rays). Stored once per source stream in a flat per-node device array so
 // all lanes of a MIMO link share that link's L contiguous entries by
 // `source_base` (O(L*M) parameter memory rather than O(L^2*M)).
 //
-// Precomputes double-precision Doppler angular frequencies
-// omega_m = 2*pi*f_d_max*cos(alpha_m) alongside initial phases phi_m so the
-// device fading grid kernel avoids per-window FP64 cos() calls while keeping
-// long-run phase parity with host delay.h.
+// Frequency in Hz and phase in turns. Reduce in double before evaluating
+// sin/cos so the absolute IQ index remains usable in long sessions.
 struct DeviceFadingSource {
-  double tap_omega_d[kDeviceMaxTaps][kDeviceMaxFadingSubrays];
-  float  tap_phi[kDeviceMaxTaps][kDeviceMaxFadingSubrays];
+  double frequency[kDeviceMaxTaps][kDeviceMaxFadingSubrays];
+  double phase[kDeviceMaxTaps][kDeviceMaxFadingSubrays];
 };
 
 // Per-edge handle into the link's shared source Jakes tables and its
@@ -62,7 +53,7 @@ struct DeviceFadingSource {
 // Kept separate from DeviceLinkState so runtime correlation_swap updates only
 // this compact struct and never rebuilds or re-uploads tap state.
 //   weight_count == 0 => iid fast path: uses fading_sources[source_base + lane_index]
-//                        with unit weight (1 + 0j), bit-identical to pre-M3.
+//                        with unit weight (1 + 0j).
 //   weight_count >  0 => combines source streams c in [0, weight_count) using
 //                        weight_re/im[c], skipping zero entries.
 struct DeviceEdgeCorrelation {
@@ -71,6 +62,12 @@ struct DeviceEdgeCorrelation {
   int   weight_count;
   float weight_re[kMaxCorrelatedLanes];
   float weight_im[kMaxCorrelatedLanes];
+  IqSample stationary[kDeviceMaxTaps]; // Zero-Doppler weights including LOS, gain and phase.
+};
+
+struct DeviceFading {
+  const DeviceFadingSource* sources;
+  const DeviceEdgeCorrelation* edges;
 };
 
 // One per incoming edge. The GPU only reads this state.
@@ -89,19 +86,13 @@ struct DeviceLinkState {
 
   // ---- Fading config (read-only after prepare) --------------------------
   int   fading_enabled;                                            // 0/1
-  int   fading_spectrum;                                           // 0=Jakes (only Jakes implemented)
-  float f_d_max_hz;
-  float grid_us;
+  double f_d_max_hz;
 
   int   tap_is_los[kDeviceMaxTaps];                                // 0/1 per tap
   float tap_los_factor[kDeviceMaxTaps];                            // sqrt(K/(K+1))
   float tap_rayleigh_factor[kDeviceMaxTaps];                       // sqrt(1/(K+1))
-  // Kernel recomputes omega_los_d = 2*pi*f_d_max*cos(angle) in DOUBLE so the
-  // long-run drift from float-precision omega matches the host path exactly.
-  // Storing the angle (small magnitude) instead of a precomputed omega keeps
-  // bit-equivalent precision on both backends.
-  float tap_los_angle_rad[kDeviceMaxTaps];                         // LOS arrival angle
-  float tap_phi_los[kDeviceMaxTaps];                               // LOS initial phase (M3.5: unused; see delay.h)
+  // LOS frequency from the tap angle and maximum Doppler.
+  double tap_los_hz[kDeviceMaxTaps];
   // M3.5: this edge's entry in its link's LOS matrix. The specular's phase
   // relationship across lanes is declared, not drawn per lane.
   float los_coeff_re;
@@ -121,21 +112,10 @@ void build_device_fading_source(
     const TdlFadingState& host_fading,
     DeviceFadingSource& out);
 
-// Populate a DeviceLinkState from the matching host-side ModelStep + the
-// per-link fading state (alpha/phi/phi_los) that was already drawn host-side
-// in prepare_tdl_fading_state(). Polyphase coefficients are taken from the
-// host-side cache rather than recomputed. This runs at prepare() time only,
-// once per link.
-//
-// `host_polyphase` and the alpha/phi arrays must already be sized for the
-// step's tap count (the caller's responsibility — typically taken straight
-// from LinkModelState::tdl_polyphase and TdlFadingState::tap_alpha/phi).
-//
-// Reject profiles outside the supported tap count or TX history capacity.
+// Copy static tap parameters and the prepared fractional-delay coefficients.
 bool build_device_link_state(
     const ModelStep& step,
     const std::vector<std::array<float, kTdlFracFilterTaps>>& host_polyphase,
-    const TdlFadingState& host_fading,
     int src_index,
     DeviceLinkState& out);
 
@@ -148,55 +128,10 @@ void refresh_tap0_from_live(DeviceLinkState& s);
 // LinkModelState::live_profile on the host side). Mirrors the per-tap
 // derivation in build_device_link_state, but uses the live tap layout
 // instead of the YAML chain step. Fading sub-config (alpha/phi
-// sub-rays, f_d_max_hz, grid_us) is NOT updated here — runtime
-// fading-swap is deferred to a follow-on (would need fresh sub-ray
-// draws + a regenerated coarse grid). The kernel-side fading params on
-// `s` keep whatever they were at prepare time.
+// sub-rays and maximum Doppler) remain fixed across tap profile changes.
 void refresh_all_taps_from_live(DeviceLinkState& s,
                                 int n_taps,
                                 const TapSpec* taps);
-
-// Per-edge channel kernel.
-//
-// For each (edge k, output sample idx), computes the multi-tap polyphase
-// convolution
-//     tap_sum = sum_{kt=0..n_taps-1} gain_kt · e^{j·phi_kt}
-//                     · sum_{i=0..7} h_kt[i] · x[idx − tau_int_kt + 3 − i]
-// where `h_kt` is the 8-tap windowed-sinc polyphase coefficient set
-// precomputed host-side. Reads before the window use the same source
-// port as current samples. Invalid history and future samples are zero.
-
-// Apply the remaining edge steps to the tap sum and store the complete
-// contribution for this receiving port. Receiver steps follow the port sum.
-//
-// Launch: dim3(ceil(count / 256), n_links), dim3(256, 1, 1).
-//
-// Dispatched from process_superposition() whenever every incoming edge of
-// a destination node has a leading tdl step (D3+ default path). Mixed
-// nodes fall back to host-side stage_link.
-// `stream` is a `cudaStream_t` passed as `void*` so this header stays
-// includable without a CUDA toolchain. The implementation casts back.
-//
-// `sample_rate_hz` is required for the fading time math (slot_start_t,
-// grid_dt, LOS step_angle). The static path ignores it but the parameter
-// stays in the unified signature so the caller doesn't need to branch.
-// Each active edge computes its Jakes grid before channel processing. The
-// manager supplies per-edge weights for the shared fading sources. The output
-// grid uses the original edge index, including under pruning. Allocate space
-// for all configured edges times kDeviceMaxTaps times kDeviceMaxGridPoints
-// complex values. The launch uses one block per active edge and one thread
-// per tap. next_slot_start is packed in active-edge order.
-void launch_generate_fading_grid_kernel(
-    const DeviceLinkState* states,
-    const DeviceFadingSource* fading_sources,
-    const DeviceEdgeCorrelation* edge_correlations,
-    float* grid,
-    const unsigned long long* next_slot_start,
-    int n_links,
-    int count,
-    float sample_rate_hz,
-    void* stream,
-    const int* active_edges = nullptr);
 
 // One fixed entry per original TX port. The repeated prefix after capacity
 // makes [start, start + count) contiguous even when it wraps.
@@ -215,6 +150,8 @@ struct DeviceSourceTable {
   // The GPU launcher reads the manager's start through a stable pointer.
   // Direct launches and independent kernel callers pass it by value.
   const unsigned long long* window_start = nullptr;
+  // Device-selected extent. The kernel count remains the reserved row stride.
+  const std::uint64_t* selected_count = nullptr;
   std::uint64_t start = 0;
   // Per-edge end of the current window in active-edge order.
   const unsigned long long* next_slot_start = nullptr;
@@ -237,10 +174,10 @@ struct DeviceEdgeSteps {
   const int* counts;
 };
 
-void launch_apply_channel_kernel_static(
+void launch_apply_channel_kernel(
     const DeviceLinkState* states,
     const DeviceSourceTable& sources,
-    const float* fading_grid,
+    DeviceFading fading,
     DeviceEdgeSteps edge_steps,
     IqSample* out_buffer,
     int n_links,

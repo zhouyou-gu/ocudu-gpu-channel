@@ -10,7 +10,7 @@
 
 Each radio node shares [one sample epoch](timing.md#mimo-epoch) across its ports. The broker uses a puller for each TX port, a producer for each receiving node and a REP worker for each RX port.
 
-The channel state manager owns one processing loop per receiving node. The broker provides the port clocks, waits for buffer changes, supplies requested IQ spans and publishes completed rows. The manager selects a common sample range, applies updates and pruning, folds pruned power into receiver noise and passes the window to the backend. The [GPU launcher](../reference/device-pipeline.md#cuda-launcher) repeats the kernel sequence on the GPU by default on CUDA 12.8 or later.
+The broker provides the port clocks, waits for input progress, reserves output space and publishes completed rows. The manager sets the window limit and publishes due changes to the channel state. With indexed inputs the [GPU launcher](../reference/device-pipeline.md#cuda-launcher) selects the length and processes the window in one submission.
 
 With the separate [indexed CUDA graph](../reference/device-pipeline.md#cuda-window-graph), the GPU selects the common range within the reserved output space unless the CPU needs the sample count for power measurements. The [global CUDA graph](../reference/device-pipeline.md#global-cuda-graph) combines ready receivers and permits edge processing to overlap the preceding window’s port aggregation.
 
@@ -23,7 +23,7 @@ Each TX port has a puller that requests IQ samples from the transmitting radio a
 
 <a href="../assets/diagrams/reference-04.svg">Open this diagram at full size</a>
 
-Diagram V shows the earlier input packing path. The current broker binds port rings at startup. GPU channel processing reads those rings directly. The manager requests CPU sample spans for host processing and noise folding.
+Diagram V shows the earlier input packing path. The broker binds port rings at startup. The GPU reads those rings for both channel processing and power measurements on the indexed launcher path.
 
 ```{raw} html
 <div class="legacy-diagram"><div class="bk-pipe">
@@ -128,7 +128,7 @@ Diagram V shows the earlier input packing path. The current broker binds port ri
 Diagram K shows the earlier request-driven sequence. In the current implementation, the receiver loop operates independently of REP requests. The broker supplies ring access to `ChannelStateManager::serve_receiver` once per node.
 
 1. **Wait for samples and output space.** The broker takes a notification ticket before checking readiness with the manager. If a required port has no samples or no space, the broker waits for a ring change. After the first publication, a late input wake counts toward `rx_starvations` even if the input is ready by the time the thread wakes.
-2. **Select the window.** The [manager](../development/designs/window-time.md) reads the receiving node’s current position and limits the [common range](timing.md#alignment) by one batch, every input arrival and every output delivery plus its permitted lead. Pruned inputs still constrain this range. For a nonempty window it applies due channel updates and selects active edges.
-3. **Reserve the buffers.** The broker checks that the rings retain the selected samples and required history, reserves the output rows and supplies any requested CPU spans. A sequence gap stops processing. The manager folds pruned power into the appropriate receiver noise when enabled.
-4. **Process the window.** The [GPU launcher](../reference/device-pipeline.md#cuda-launcher) reuses its receiver graph. Each edge reads its delayed samples from the [TX ring](../reference/backends.md#gpu-ring). The GPU sums edge contributions per receiving port and applies the receiver model. Edges that need host preparation use the [staging path](../reference/backends.md#staged).
+2. **Reserve the buffers.** The broker checks the retained history and reserves up to the window limit per output. A sequence gap stops processing.
+3. **Publish changes.** The [manager](../development/designs/window-time.md) applies due changes together and tests the affected edge gains. The GPU uses the most recent applicable state until the next change.
+4. **Process the window.** The [GPU launcher](../reference/device-pipeline.md#cuda-launcher) selects the common length across all configured inputs, including pruned edges. It estimates omitted power over those samples and launches the graph. The edge kernels read the [TX rings](../reference/backends.md#gpu-ring) directly. The GPU sums contributions per port and applies the receiver model. The [host staging path](../reference/backends.md#staged) obtains the length before preparing CPU spans.
 5. **Release input and publish output.** After processing, the manager advances the clocks by the completed count. The broker retains input history before the slowest reader, applies [bounded catch-up](timing.md#mimo-pacing) and publishes each completed row to the corresponding RX ring. Each REP worker replies to its peer with one completed window.

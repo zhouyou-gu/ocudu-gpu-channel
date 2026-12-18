@@ -4,13 +4,15 @@
 
 ## Repository State
 
+- The [edge kernel](src/device_channel.cu) on `main` computes time-varying fading at each IQ index and reuses constant tap weights. Remove `grid_us` from configurations and profile updates.
+
 - [PR #26](https://github.com/zhouyou-gu/ocudu-gpu-channel/pull/26) and [PR #25](https://github.com/zhouyou-gu/ocudu-gpu-channel/pull/25) merged into `origin/main` at `af454c4` and `555a308`. Integration commit `a88c6d4` fixes warehouse paths and the missing Diagram Z destination.
 
-- The local [GPU launcher](docs/reference/device-pipeline.md#cuda-launcher) is the CUDA broker default on CUDA 12.8 or later. The manager owns the receiver loop while the broker supplies port clocks and moves IQ.
+- The indexed [GPU launcher](docs/reference/device-pipeline.md#cuda-launcher) selects the window length, measures power and processes the window before reporting completion. Both GPUs passed 21 CUDA tests, 17 CPU tests and both relay modes (validation/async-window-20261218/summary.md).
 
 - The [global CUDA graph](docs/reference/device-pipeline.md#global-cuda-graph) and per-node graph with GPU window selection remain separate modes. Direct processor comparisons retain CPU launches by default.
 
-- The local [CUDA pipeline](docs/reference/device-pipeline.md#pipeline) writes complete edge contributions before summing them at each receiving port. Receiver processing still follows aggregation.
+- The [CUDA pipeline](docs/reference/device-pipeline.md#pipeline) writes complete edge contributions before summing them at each receiving port. Receiver processing still follows aggregation.
 
 - Indexed GPU channels read delayed samples from the [TX port ring](docs/development/designs/gpu-window.md#reactivation). All edges from each transmitting port share its input history on `main`.
 
@@ -86,10 +88,11 @@
 
 ## Validation Record
 
-The latest row covers the CUDA edge output on the RTX 5090 and DGX Spark. Synthetic broker checks do not establish live-radio or hardware qualification.
+The latest row covers per-sample fading on the RTX 5090 and DGX Spark. Synthetic broker checks do not establish live-radio or hardware qualification.
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| [Direct fading](validation/direct-fading-20261218/summary.md), 2026-12-18 | Both passed 21 CUDA and 17 CPU tests, all relay stages and 54 IQ comparisons per launch mode. | RTX forced mapped memory missed the requested rate. Spark completed 44,999/45,000 eight-UE calls. |
 | Complete CUDA edge output, 2026-12-16 | Both matched 189/189 fingerprints from `2902e2f`. RTX passed 17/17 CPU and 18/18 CUDA tests. | Spark passed 16/17 and 17/18 with [#13](docs/issues/0013-spark-cpu-iq-equality.md) on both revisions. Forced RTX zero-copy missed deadlines. |
 | [Shared TX history](docs/development/designs/gpu-window.md#shared-history-validation), 2026-12-15 | Identical fingerprints on RTX 5090 (162) and Spark (189). Both passed relays and GPU memory checks. RTX passed 17/17 CPU, CUDA and TSAN. | Spark passed 16/17 in both builds, with [#13](docs/issues/0013-spark-cpu-iq-equality.md) reproduced on the control. |
 | Single threshold with reactivation history, 2026-12-15 | Spark matched all 189 control fingerprints. Both memory modes met the processing budget over 120,000 timed windows and delivered the paced crossing workloads without starvation. | CPU and CUDA builds passed 16/17 each. The control reproduces [#13](docs/issues/0013-spark-cpu-iq-equality.md). |
@@ -119,6 +122,32 @@ The latest row covers the CUDA edge output on the RTX 5090 and DGX Spark. Synthe
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### Channel graph assignments and CUDA graph reuse — 2026-12-18
+
+- The [pipeline reference](docs/reference/device-pipeline.md#cuda-launcher) connects edge assignments to the fixed dependency between edge processing and port summation. Site checks passed across 145 pages.
+
+- The [pruning regression](tests/core/test_interference_pruning.cpp) changes edge identities at fixed length and count. Bound TX rings preserve launch parameters, while direct inputs with changed source addresses require argument updates.
+
+- [RTX 5090 and Spark](validation/ivc-mapping-20261218/summary.md) each passed 21 CUDA and 17 CPU tests with 54 matching launcher fingerprints. The RTX two-cell relay recorded eight RX starvations with mapped buffers.
+
+### Direct fading in K1 — 2026-12-18
+
+- K1 shares sinusoid phases within a warp. Each thread evaluates its own sample. The CPU reference advances the sinusoids one sample at a time.
+
+- The manager sets per-edge correlation coefficients. K1 combines time-varying sources, while the host prepares zero-Doppler weights and refreshes them after tap and correlation changes.
+
+- The [channel model](docs/concepts/channel-models.md) records the 20-sinusoid default and a two-port example. Site checks passed. The temporary container and both validation directories were removed after collecting and verifying results.
+
+### GPU window selection in the launcher — 2026-12-17
+
+- The manager exposes a per-node upper bound. The device launcher selects the common length across configured TX ports before the manager applies updates, prunes edges and estimates interference.
+
+- The broker waits for the full RX reservation after selection. A zero length leaves the sample index and pending updates unchanged.
+
+- A CUDA 13 graph node signature fix restored the Spark build. Both GPUs passed the launcher checks and matched all 54 final IQ comparisons each in the [validation record](validation/width-20261217/summary.md).
+
+- Copied buffers recorded zero RX starvations on both machines. Forced mapped memory recorded 21 on RTX and zero on Spark in synthetic relay tests.
 
 ### Local launcher integration with PR #26 — 2026-12-17
 
@@ -792,7 +821,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-- The [integrated GPU launcher](validation/launcher-integration-20261217/summary.md) is committed on local `main` above `a88c6d4`. Spark testing and live radio timing remain open.
+- Window selection and direct fading are local above f664f7b. Review [timing](validation/direct-fading-20261218/summary.md) before live testing. The Spark CPU comparison passed on this snapshot after failing on the baseline.
 
 - The synchronization checker failed on an independent device-launched barrier test. The forced zero-copy two-cell relay reported nine receive starvations on RTX.
 

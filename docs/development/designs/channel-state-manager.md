@@ -44,13 +44,13 @@ For each receiving node, `ChannelStateManager::serve_receiver` coordinates the b
 
 | Order | Call | What it does |
 |----|----|----|
-| 1 | `ChannelStateManager::begin_window` | Selects a nonempty window from the [sample clocks](window-time.md), applies the updates due at its start and identifies the active edges. If the window is empty, the broker waits for buffer progress. |
-| | broker | Reserves output space and supplies host samples for CPU processing or noise folding. The GPU reads indexed input directly from the TX rings. |
-| 2 | `ChannelStateManager::fold` | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
-| 3 | `ChannelProcessor::process_window` | The backend calculates the active edges, sums them per RX port and applies the receiver model. It changes no channel state. |
+| 1 | `window_inputs` and broker | Check all TX inputs. For indexed GPU launches reserve up to the configured limit at each RX port. |
+| 2 | `open_window` | Apply due updates together and determine the active edges. |
+| | `ChannelStateManager::fold` | Estimate pruned power for host-selected input. Indexed GPU launches perform this calculation on the GPU. |
+| 3 | `ChannelProcessor::process_window` | The indexed GPU launcher selects the common length, measures power and dispatches the graph using the latest published state. The completed window carries the actual count. |
 | 4 | `ChannelStateManager::complete_window` | Raises each link's clock and the node clock by the window's sample count, sizes warmup and publishes telemetry. |
 
-`begin_window` needs no samples, only clocks. It decides the window's time first and the channel state second, so a channel update that arrives while a node waits for samples takes effect in the window that follows the wait. Until 2026-12-14 the broker selected the window after this call, and such an update took effect one window later.
+The broker checks inputs and reserves storage before the manager takes due changes. An update arriving during either wait is therefore eligible at the next boundary. The indexed GPU launcher selects the length and processes the window without an intervening CPU decision. Direct callers use `begin_window` to check inputs and take due changes together.
 
 `ChannelProcessor::process_superposition` makes the four calls in one, for a caller that already holds the samples. The benchmark and the unit tests use it.
 
@@ -67,7 +67,7 @@ The manager computes each edge's gain at registration and during update preparat
 | `correlation_changed` | Uploads the new weights for active edges. Pruned edges receive their latest weights on reactivation. |
 | `reactivated` | Refreshes the edge parameters. The GPU reads the TX port history at the current channel time. |
 
-A pruned edge contributes no waveform. Its frequency offset phase continues to advance. For explicit windows the GPU backend retains one input suffix per source port of the receiving node. The CPU retains the samples that enter each delay line, including the output of preceding steps in a CPU chain. For spatial correlation, the manager assigns each edge a row of weights. The GPU computes each active edge’s fading grid from these weights and the shared source tables. Pruned edges require no grid computation.
+A pruned edge contributes no waveform. Its frequency offset phase continues to advance. For explicit windows the GPU backend retains one input suffix per source port of the receiving node. The CPU retains the samples that enter each delay line, including the output of preceding steps in a CPU chain. For spatial correlation, the manager assigns each edge a row of weights. For time-varying fading, K1 applies these weights to the shared sources at each IQ sample. Zero-Doppler weights are combined on the host before processing. Pruning an edge leaves the sources available to other edges.
 
 ## Ownership
 

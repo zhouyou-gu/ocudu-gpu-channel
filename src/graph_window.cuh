@@ -9,6 +9,7 @@ namespace ocg {
 constexpr int kMaxDirectRows = 16;
 struct OutputRowTable {
   IqSample* base = nullptr;
+  const std::uint64_t* selected_count = nullptr;
   // During GPU replay the broker's row addresses change behind a fixed
   // mapped table. Direct stream launches supply the addresses by value.
   IqSample* const* rows = nullptr;
@@ -44,7 +45,7 @@ struct GraphWindow {
   int rx_stride;
   float sample_rate;
   const DeviceLinkState* states;
-  const float* fading_grid;
+  DeviceFading fading;
   const int* active_edges;
   const int* active_sources;
   const int* row_begin;
@@ -57,7 +58,6 @@ struct GraphWindow {
 };
 
 // Both launchers use the stream kernels with identical arguments and grids.
-void* fading_entry();
 void* channel_entry();
 
 // Kernel entry point defined alongside the stream kernel in device_channel.cu.

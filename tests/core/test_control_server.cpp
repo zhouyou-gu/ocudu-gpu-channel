@@ -222,13 +222,22 @@ int main()
     require(!ctl_a->shadow_profile.fading_enabled, "fading default off when omitted");
   }
 
+  {
+    const auto reply = state.handle_update(R"({
+      "type":"profile_swap","link_id":"ue1-gnb0",
+      "taps":[{"delay_samples":0.0,"gain_db":0.0}],
+      "fading":{"enabled":true,"f_d_max_hz":350.0,"spectrum":"jakes","grid_us":100.0}
+    })");
+    require(contains(reply, "remove fading.grid_us"), "obsolete fading interval accepted");
+  }
+
   // Case 15: valid profile_swap with fading sub-config
   {
     const std::string reply = state.handle_update(R"({
       "type":"profile_swap",
       "link_id":"ue1-gnb0",
       "taps":[{"delay_samples":0.0,"gain_db":0.0}],
-      "fading":{"enabled":true,"f_d_max_hz":350.0,"spectrum":"jakes","grid_us":100.0}
+      "fading":{"enabled":true,"f_d_max_hz":350.0,"spectrum":"jakes"}
     })");
     require(contains(reply, "\"ok\":true"), "profile_swap with fading should be accepted");
     require(ctl_b->shadow_profile.fading_enabled, "fading_enabled should be true");
@@ -327,12 +336,12 @@ int main()
   // Case 25: counters after v2.1 cases
   {
     const auto s = state.update_stats();
-    // 13 priors + 8 v2.0 (14-21) + 3 v2.1 (22-24) = 24
-    require(s.msgs_received == 22, "msgs_received tracks all v2.1 cases");
+    // 11 earlier requests, eight v2.0, three v2.1 and the retired fading interval.
+    require(s.msgs_received == 23, "msgs_received tracks all v2.1 cases");
     // Successes: 1,2,3,4,5 (=5) + 14,15,20 (=3) + 22,23 (=2) = 10
     require(s.updates_applied == 10, "updates_applied should be 10");
-    // Rejections: 6,7,8,9,10,11 (=6) + 16,17,18,19,21 (=5) + 24 (=1) = 12
-    require(s.updates_rejected == 12, "updates_rejected should be 12");
+    // The retired interval adds one rejection to the previous twelve.
+    require(s.updates_rejected == 13, "updates_rejected should be 13");
   }
 
   // ── v2.3: multi-link atomic batches ─────────────────────────────────────

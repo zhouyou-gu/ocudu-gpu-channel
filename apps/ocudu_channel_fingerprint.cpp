@@ -285,7 +285,7 @@ int run(int argc, char** argv)
       if (cfg.runtime.gpu_launcher()) {
         const auto stats = proc->launcher_stats(node.id);
         if (stats.host_starts != 1 || stats.completed_windows != static_cast<std::uint64_t>(window + 1) ||
-            proc->selects_gpu_window(node.id)) {
+            stats.selected_windows != 0) {  // This client supplies explicit spans, without broker clocks.
           throw std::runtime_error("unexpected GPU launcher progress for " + node.id);
         }
       }

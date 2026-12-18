@@ -11,7 +11,7 @@ Four mechanisms govern sample alignment and timing:
 1.  **Sequence-aligned superposition** — every incoming edge of a node is read at one time, the node clock, on every serve ([Window time](../development/designs/window-time.md)), so the kernel's `staged[k·count + idx]` for different `k` always represents the same instant in source time.
 2.  **Per-edge propagation delay** — each tap reads the signal at its own delay. The GPU reads earlier samples from the same TX port ring as the current window. Host convolution retains its own delay line.
 3.  **Wall-clock throttle** — the producer retains the original nominal schedule and permits at most one batch of immediate catch-up credit. A separate limiter bounds sustained recovery to the configured rate above nominal, at most 1%. Delays remain eligible for recovery; they are not erased by moving the nominal deadline. Buffer availability and processing headroom still determine achieved progress ([bounded catch-up](timing.md#mimo-pacing)).
-4.  **One epoch per radio** — on a multi-port radio, all ports advance on the same window, decided once by the channel state manager and cut on the same boundaries all the way to the wire ([One sample epoch per radio](timing.md#mimo-epoch)). Per-port state that can drift independently is not an acceptable implementation of a matrix channel.
+4.  **One epoch per radio** — on a multi-port radio, all ports advance on the same window, selected once for the receiving node and kept on the same boundaries all the way to the wire ([One sample epoch per radio](timing.md#mimo-epoch)). Per-port state that can drift independently is not an acceptable implementation of a matrix channel.
 
 ![Diagram H — per-source rings, one node clock and one window read at it. Every stream starts at sequence 0, which gives every edge a shared time origin; reading every edge at the node clock keeps them aligned every serve. (Wall-clock pacing is visualised separately in Diagram L; per-edge delay in Diagram M.)](../assets/diagrams/reference-05.svg)
 
@@ -57,7 +57,7 @@ A matrix channel is a statement about simultaneity: every coefficient of `H` rel
 The per-slot data path splits into three thread roles, `nodes + 2 × ports` in total:
 
 - **A puller per port** drains its peer's TX into that port's ring. Unchanged from Parts III–IV.
-- **A producer per radio node** submits the common window selected by the channel state manager. The [GPU](../development/designs/gpu-window.md) indexes all active inputs at that window’s start. The producer paces the output and publishes each row to its RX port’s ring.
+- **A producer per radio node** reserves space for a full common window. With the GPU launcher, the GPU selects the length from the TX clocks and the manager’s limit. The [GPU](../development/designs/gpu-window.md) indexes all active inputs at that window’s start. The producer paces the output and publishes each row to its RX port’s ring.
 - **A REP worker per port** owns only the socket state machine: receive a request, pop one window, reply. It selects nothing.
 
 The window choice moving out of the request-driven thread is the whole point. In the single-antenna design each destination's server thread picked its own window at its own instant; with two such threads owning the two rows of one radio, they could pick different counts and drift apart permanently. With one node clock and one producer per node there is no second thread that *could* take a different window, so sibling ports consuming different sample ranges is not a state the design can reach.

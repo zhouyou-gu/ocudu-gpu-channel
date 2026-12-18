@@ -284,7 +284,6 @@ ocg::TopologyConfig make_fading_topology(ocg::Backend backend, std::size_t n_tap
   tdl.taps.assign(taps.begin(), taps.begin() + static_cast<std::ptrdiff_t>(n_taps));
   tdl.fading_enabled = true;
   tdl.fading_f_d_max_hz = 300.0;
-  tdl.fading_grid_us = 100.0;
   return cfg;
 }
 
@@ -299,6 +298,30 @@ ocg::ProfileShadow first_taps_profile(const ocg::ModelConfig& model, int n_taps)
         : ocg::TapSpec{.delay_samples = 7.0 + k, .gain_db = -9.0, .phase_rad = 0.0};
   }
   return profile;
+}
+
+// A stationary realization is constant across windows, but a gain update
+// must reach the very first sample of the affected window.
+void stationary_gain_update(ocg::Backend backend)
+{
+  auto cfg = make_fading_topology(backend, 1);
+  auto& model = cfg.models.at("chain");
+  auto& tdl = model.chain.front();
+  tdl.fading_f_d_max_hz = 0;
+  tdl.taps.front().is_los = true;
+  tdl.taps.front().los_k_db = 5;
+  auto proc = ocgtest::create_processor(cfg);
+  const std::vector<ocg::IqSample> input(256, {1.0F, 0.0F});
+  auto expected = run_slot(*proc, model, input);
+  require(max_abs_diff(expected, run_slot(*proc, model, input)) == 0.0F,
+          "zero-Doppler weight changed without an update");
+  for (auto& value : expected) {
+    value.i *= 2;
+    value.q *= 2;
+  }
+  write_shadow_tap0_gain(*proc, model, 6.020599913F);
+  require(max_abs_diff(expected, run_slot(*proc, model, input)) < 1e-6F,
+          "stale zero-Doppler weight after a tap gain update");
 }
 
 // A fading link has a fading process for each tap it was configured with. A
@@ -998,8 +1021,10 @@ int main()
   receiver_model_reads_its_configured_values(ocg::Backend::Cuda, "CUDA");
 #endif
   cuda_rejects_receiver_noise_relative_to_the_sum();
+  stationary_gain_update(ocg::Backend::Cpu);
   fading_link_takes_a_profile_within_its_taps(ocg::Backend::Cpu, "CPU");
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
+  stationary_gain_update(ocg::Backend::Cuda);
   fading_link_takes_a_profile_within_its_taps(ocg::Backend::Cuda, "CUDA");
 #endif
 

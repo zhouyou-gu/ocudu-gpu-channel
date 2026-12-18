@@ -271,7 +271,6 @@ void check_correlated_edge_pruning(ocg::Backend backend)
     auto& tdl = model.chain.front();
     tdl.fading_enabled = true;
     tdl.fading_f_d_max_hz = 500;
-    tdl.fading_grid_us = 0.5;
     tdl.fading_spectrum = ocg::FadingSpectrum::Jakes;
     model.spatial_correlation.declared = true;
     model.spatial_correlation.kind = ocg::SpatialCorrelationKind::Kronecker;
@@ -566,7 +565,6 @@ void check_settings()
   check([](auto& m) { m.lanes[0].fading_enabled = true; });
   check([](auto& m) { m.lanes[0].fading_f_d_max_hz = 1; });
   check([](auto& m) { m.lanes[0].fading_spectrum = 1; });
-  check([](auto& m) { m.lanes[0].fading_grid_us = 200; });
   check([](auto& m) { m.lanes[0].force = true; });
 }
 } // namespace

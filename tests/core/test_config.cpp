@@ -1416,7 +1416,6 @@ models:
         fading:
           f_d_max_hz: 350
           spectrum: jakes
-          grid_us: 1.0
         taps:
           - delay_samples: 0.0
             gain_db: 0.0
@@ -1436,12 +1435,29 @@ models:
   require(fading_step.fading_enabled, "fading_enabled set by parser");
   require(fading_step.fading_f_d_max_hz == 350.0, "f_d_max_hz round-trip");
   require(fading_step.fading_spectrum == ocg::FadingSpectrum::Jakes, "spectrum jakes round-trip");
-  require(fading_step.fading_grid_us == 1.0, "grid_us round-trip");
   require(fading_step.taps.size() == 2, "two taps round-trip");
   require(fading_step.taps[0].is_los, "first tap is LOS");
   require(fading_step.taps[0].los_k_db == 7.0, "LOS K-factor round-trip");
   require(fading_step.taps[0].los_angle_rad == 0.5, "LOS angle round-trip");
   require(!fading_step.taps[1].is_los, "second tap is Rayleigh");
+
+  // Retired configurations fail with a migration instruction.
+  {
+    std::ifstream source(fading_happy_path);
+    std::string yaml{std::istreambuf_iterator<char>(source), {}};
+    const auto pos = yaml.find("          spectrum: jakes");
+    require(pos != std::string::npos, "missing fading block in fixture");
+    yaml.insert(pos, "          grid_us: 100\n");
+    source.close();
+    std::ofstream{fading_happy_path} << yaml;
+    bool removed = false;
+    try {
+      (void)ocg::load_config_file(fading_happy_path);
+    } catch (const std::exception& e) {
+      removed = std::string(e.what()).find("remove fading.grid_us") != std::string::npos;
+    }
+    require(removed, "a fading interval has no meaning with direct evaluation");
+  }
 
   // (b) Fading on a non-tdl step is rejected by the validator.
   const char* fading_on_awgn_path = "test_fading_on_awgn_topology.yaml";
@@ -2742,7 +2758,6 @@ models:
             phase_rad: 0.0
         fading:
           f_d_max_hz: 100.0
-          grid_us: 100.0
 )yaml";
     f << model_blocks;
   };
@@ -2807,7 +2822,6 @@ models:
             los_k_db: 10.0
         fading:
           f_d_max_hz: 100.0
-          grid_us: 100.0
 )yaml";
     f << model_blocks;
   };

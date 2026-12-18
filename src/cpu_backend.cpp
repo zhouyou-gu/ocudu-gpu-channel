@@ -136,7 +136,7 @@ CpuChannelProcessor::LinkState& CpuChannelProcessor::ensure_link_state(const std
   return state;
 }
 
-void CpuChannelProcessor::refresh_lane_grids(LinkState& state, const ModelConfig& model,
+void CpuChannelProcessor::refresh_lane_fading(LinkState& state, const ModelConfig& model,
                                              std::size_t count, std::uint64_t sample_rate_hz)
 {
   PhysicalLinkRuntime& link = *state.channel->link;
@@ -144,13 +144,11 @@ void CpuChannelProcessor::refresh_lane_grids(LinkState& state, const ModelConfig
   link.fading.reshape(
       static_cast<std::size_t>(std::max(state.channel->lane_count, lane_index + 1)),
       model.chain.size());
-  auto& per_step = link.fading.lane_grids[static_cast<std::size_t>(lane_index)];
+  auto& per_step = link.fading.lane_samples[static_cast<std::size_t>(lane_index)];
   for (std::size_t i = 0; i != model.chain.size(); ++i) {
-    // Time comes from the link's clock, so every lane of the link builds its
-    // grid against the same origin -- the property M2.3 made structural, now
-    // relied on by a step that reads several lanes at once.
-    generate_fading_grid(state.steps[i].tdl_fading, model.chain[i].taps.size(), count,
-                         sample_rate_hz, link.clock.slot_start_samples, per_step[i]);
+    // All ports use the same sample origin for spatial correlation.
+    generate_fading_samples(state.steps[i].tdl_fading, model.chain[i].taps.size(), count,
+                            sample_rate_hz, link.clock.slot_start_samples, per_step[i]);
   }
   link.fading.lane_ready[static_cast<std::size_t>(lane_index)] = 1;
 }
@@ -422,7 +420,7 @@ void CpuChannelProcessor::apply_chain_to_link(LinkState& state,
                                 step_state.delay_line, step_state.tdl_fading,
                                 sample_rate_hz,
                                 link.clock.slot_start_samples,
-                                link.fading.lane_grids[static_cast<std::size_t>(lane_index)]
+                                link.fading.lane_samples[static_cast<std::size_t>(lane_index)]
                                                         [step_index],
                                 state.los_coefficient, sample_executor_.get());
         } else {
@@ -512,17 +510,14 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
       }
     }
     // Correlation mixes the whole vector of independent fading processes.
-    // Earlier steps of a cascaded delay chain also need their current grids.
+    // Earlier steps of a cascaded delay chain also need their current samples.
     if (lane.active || lane.state->through_delay > 1 ||
         (link.runtime->active_lanes && !link.runtime->fading.mixing.empty())) {
-      refresh_lane_grids(state, *inputs[k].model, count, sample_rate_hz);
+      refresh_lane_fading(state, *inputs[k].model, count, sample_rate_hz);
     }
   }
 
-  // M3.4 -- the cross-lane step. Every lane of a link has its independent grid
-  // by now; this replaces them with g = L w, so the lane vector has the
-  // covariance the topology declared. An iid link returns immediately and its
-  // grids are not even read.
+  // Mix the independent sources before applying the CPU edge channels.
   for (const auto& link : window.links) {
     if (link.runtime->active_lanes != 0) {
       link.runtime->fading.apply_mixing();
@@ -578,7 +573,7 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
                                               /*receiver_row=*/true);
       PhysicalLinkRuntime& rx_link = *rx_state.channel->link;
       rx_link.fading.begin_slot();
-      refresh_lane_grids(rx_state, *rx_model, count, sample_rate_hz);
+      refresh_lane_fading(rx_state, *rx_model, count, sample_rate_hz);
       apply_chain_to_link(rx_state, *rx_model, summed, row, sample_rate_hz,
                           window.extra_noise_by_row[static_cast<std::size_t>(r)]);
       // A receiver row is not a physical link: no channel update can name it,

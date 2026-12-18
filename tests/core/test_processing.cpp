@@ -744,14 +744,7 @@ int main()
   }
 
 #if OCUDU_GPU_CHANNEL_HAS_CUDA
-  // ---- Phase 1.2 CPU<->CUDA bit-exact checks for tdl ----
-  // The CUDA path runs the multi-tap convolution HOST-SIDE in stage_link()
-  // before the H2D copy (mirrors the existing chain-leading delay flow), so
-  // both backends call the same `apply_tdl_step` helper in delay.h. CPU<->CUDA
-  // bit-exactness therefore reduces to "did the CUDA staging path call the
-  // right helper" -- still worth asserting because the staged-buffer round-trip
-  // through cudaMemcpyAsync + the no-op Scale(1.0) device step is the integration
-  // surface where a regression would land.
+  // Compare CPU convolution and device edge processing.
   if (ocg::cuda_compiled()) {
     auto build_cuda_tdl_config = [](const ocg::ModelConfig& model,
                                     std::size_t batch_samples) {
@@ -785,12 +778,6 @@ int main()
         ocg::IqBuffer cuda_out(slot_inputs[s].size());
         shape_link(cpu, "ue0", key, model, slot_inputs[s], cpu_out, 23040000);
         shape_link(*cuda, "ue0", key, model, slot_inputs[s], cuda_out, 23040000);
-        // Both backends should be bit-identical because both call
-        // apply_tdl_step in delay.h -- but require_near_buffer's 1e-3
-        // tolerance is the right gate (the device-side Scale 1.0 no-op
-        // is exactly identity but float fp through cudaMemcpyAsync can
-        // theoretically perturb if a subnormal slipped in; tolerance
-        // covers that without hiding a real divergence).
         require_near_buffer(cpu_out, cuda_out, label);
       }
     };
@@ -873,14 +860,7 @@ int main()
                       "CUDA tdl(tau=2.5) sinusoid passband must match CPU bit-exactly");
     }
 
-    // (e) Fading parity: tdl with Jakes fading enabled must produce
-    // bit-identical output on CPU and CUDA across two slots. Both backends
-    // seed prepare_tdl_fading_state with hash("<link_key>:fading:0"), and the
-    // apply_tdl_step_fading helper in delay.h is the single source of truth
-    // for the kernel math -- this test guards the staging-path integration
-    // where the seed-derivation or the slot_start_samples accumulator could
-    // diverge between backends. Includes a non-LOS tap (Rayleigh-Jakes) and
-    // a LOS tap (Rician composition) to exercise both branches.
+    // Compare Rayleigh and Rician taps across windows and block boundaries.
     {
       ocg::ModelConfig m;
       m.id = "tdl_cuda_fading";
@@ -893,11 +873,10 @@ int main()
                                 .phase_rad = 0.0}};
       step.taps_declared = true;
       step.fading_enabled = true;
-      step.fading_f_d_max_hz = 50.0;
-      step.fading_grid_us = 100.0;
+      step.fading_f_d_max_hz = 7337.0;
       step.fading_spectrum = ocg::FadingSpectrum::Jakes;
       m.chain.push_back(step);
-      constexpr std::size_t batch = 64;
+      constexpr std::size_t batch = 4099;
       ocg::IqBuffer slot0(batch), slot1(batch);
       constexpr double two_pi = 2.0 * std::numbers::pi;
       constexpr double f_rel = 1.0 / 16.0;
@@ -910,13 +889,12 @@ int main()
                     static_cast<float>(std::sin(two_pi * f_rel * t1))};
       }
       run_cpu_vs_cuda(m, {slot0, slot1},
-                      "CUDA tdl fading (Jakes + LOS) must match CPU bit-exactly across slots");
+                      "per-sample Jakes and LOS must match CPU across slots");
+      m.chain.front().fading_f_d_max_hz = 0.0;
+      run_cpu_vs_cuda(m, {slot0, slot1}, "cached zero-Doppler Rayleigh and Rician weights");
     }
 
-    // (g) M3.4 -- parity with correlation on. The mixing runs in a separate
-    // kernel on the device and in PhysicalLinkFading on the host, so this is
-    // the check that the two implementations of g = L w agree. Without it the
-    // covariance gate would only ever have tested the CPU.
+    // K1 mixes per-sample sources with the same correlation weights as the CPU.
     {
       ocg::ModelConfig m;
       m.id = "tdl_cuda_correlated";
@@ -927,7 +905,6 @@ int main()
       step.taps_declared = true;
       step.fading_enabled = true;
       step.fading_f_d_max_hz = 50.0;
-      step.fading_grid_us = 0.5;
       step.fading_spectrum = ocg::FadingSpectrum::Jakes;
       m.chain.push_back(step);
       m.spatial_correlation.declared = true;
@@ -1015,7 +992,6 @@ int main()
       step.taps_declared = true;
       step.fading_enabled = true;
       step.fading_f_d_max_hz = 80.0;
-      step.fading_grid_us = 0.5;
       step.fading_spectrum = ocg::FadingSpectrum::Jakes;
       m.chain.push_back(step);
       m.spatial_correlation.declared = true;
@@ -1123,11 +1099,7 @@ int main()
     // stops being the same channel on the two paths.
     //
     // 2 x 2, four lanes, distinguishable markers per TX port, two slots so the
-    // fading time origin has to carry across as well. grid_us is 0.5 us here
-    // so a 64-sample slot spans several coarse-grid points: the interpolation
-    // and the per-slot grid rebuild are both exercised, and the grid stays
-    // well inside kDeviceMaxGridPoints, past which the device kernel clamps
-    // and parity would fail for a reason that has nothing to do with M2.
+    // fading time origin has to carry across both windows.
     {
       ocg::ModelConfig m;
       m.id = "tdl_cuda_fading_mimo";
@@ -1141,7 +1113,6 @@ int main()
       step.taps_declared = true;
       step.fading_enabled = true;
       step.fading_f_d_max_hz = 50.0;
-      step.fading_grid_us = 0.5;
       step.fading_spectrum = ocg::FadingSpectrum::Jakes;
       m.chain.push_back(step);
 
@@ -1441,7 +1412,6 @@ int main()
       tdl.taps_declared = true;
       tdl.fading_enabled = true;
       tdl.fading_f_d_max_hz = 50.0;
-      tdl.fading_grid_us = 100.0;
       tdl.fading_spectrum = ocg::FadingSpectrum::Jakes;
       faded.chain.push_back(tdl);
       faded.chain.push_back({.type = ocg::ModelStepType::Cfo, .params = {{"cfo_hz", 150.0}}});
@@ -2207,7 +2177,6 @@ int main()
     step.taps_declared = true;
     step.fading_enabled = true;
     step.fading_f_d_max_hz = 100.0;
-    step.fading_grid_us = 100.0;
     step.fading_spectrum = ocg::FadingSpectrum::Jakes;
     m.chain.push_back(step);
 
@@ -2375,8 +2344,8 @@ int main()
   // about, and it would mask the thing being measured.
   {
     constexpr std::uint64_t sample_rate_hz = 100000;
-    constexpr std::size_t half = 200;   // a whole number of 100 us fading-grid
-    constexpr std::size_t full = 400;   // steps, so both cuts land on grid points
+    constexpr std::size_t half = 207;
+    constexpr std::size_t full = 2 * half;
 
     ocg::ModelConfig m;
     m.id = "tdl_chunk_invariance";
@@ -2387,7 +2356,6 @@ int main()
     step.taps_declared = true;
     step.fading_enabled = true;
     step.fading_f_d_max_hz = 100.0;
-    step.fading_grid_us = 100.0;
     step.fading_spectrum = ocg::FadingSpectrum::Jakes;
     m.chain.push_back(step);
 
@@ -2461,12 +2429,7 @@ int main()
     std::vector<ocg::IqBuffer> two_calls;
     run(full, one_call);
     run(half, two_calls);
-    // Not bit-exact, and the reason is worth naming: the coarse fading grid is
-    // built by phase accumulation from the slot's start, so the second chunk
-    // re-derives in 20 steps what the single call reached in 40 -- a last-bit
-    // difference in float, not a difference in the time being evaluated. A
-    // clock that actually skewed moves samples by whole grid points and lands
-    // far outside this tolerance.
+    // Each window starts from the absolute sample index.
     require_near_buffer(one_call[0], two_calls[0],
                         "chunk invariance: row 0 must not depend on the slot cut");
     require_near_buffer(one_call[1], two_calls[1],
@@ -2500,7 +2463,6 @@ int main()
     step.taps_declared = true;
     step.fading_enabled = true;
     step.fading_f_d_max_hz = 100.0;
-    step.fading_grid_us = 100.0;
     step.fading_spectrum = ocg::FadingSpectrum::Jakes;
     m.chain.push_back(step);
 
@@ -2643,7 +2605,6 @@ int main()
       step.taps_declared = true;
       step.fading_enabled = true;
       step.fading_f_d_max_hz = 100.0;
-      step.fading_grid_us = 100.0;
       step.fading_spectrum = ocg::FadingSpectrum::Jakes;
       m.chain.push_back(step);
       m.spatial_correlation.declared = true;
@@ -2821,7 +2782,6 @@ int main()
     step.taps_declared = true;
     step.fading_enabled = true;
     step.fading_f_d_max_hz = 100.0;
-    step.fading_grid_us = 100.0;
     step.fading_spectrum = ocg::FadingSpectrum::Jakes;
     m.chain.push_back(step);
     // Declared iid: the block's presence is the opt-in that makes the link
@@ -2969,7 +2929,6 @@ int main()
     step.taps_declared = true;
     step.fading_enabled = true;
     step.fading_f_d_max_hz = 0.0;
-    step.fading_grid_us = 100.0;
     step.fading_spectrum = ocg::FadingSpectrum::Jakes;
     m.chain.push_back(step);
     // Row 1 is declared a quarter turn behind row 0 on TX port 0.
@@ -3259,7 +3218,6 @@ int main()
     step.taps_declared = true;
     step.fading_enabled = true;
     step.fading_f_d_max_hz = 100.0;
-    step.fading_grid_us = 100.0;
     step.fading_spectrum = ocg::FadingSpectrum::Jakes;
     m.chain.push_back(step);
 

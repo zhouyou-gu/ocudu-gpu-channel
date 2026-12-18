@@ -8,7 +8,7 @@
 
 Each transmitting port supplies one IQ sample history to all its outgoing edges. The propagation delays, tap weights, gain and phase belong to each edge. The GPU computes each active edge's contribution before summing the contributions at each receiving port.
 
-The GPU reads tap parameters from `DeviceLinkState`. The original source index identifies the [TX ring](backends.md#gpu-ring) even as the active edge set changes. The compact active-edge index selects the output row and the remaining channel steps for the current window.
+The GPU reads tap parameters from `DeviceLinkState`. The original source index identifies the [TX ring](backends.md#gpu-ring) even as the active edge set changes. The index in the active edge list selects the output location and the remaining channel steps for the current window.
 
 (pipeline)=
 (pipeline-op-order-what-each-stream-actually-launches)=
@@ -17,7 +17,7 @@ The GPU reads tap parameters from `DeviceLinkState`. The original source index i
 
 ### CPU and GPU launches per receiving node
 
-The CUDA broker uses the GPU launcher by default with CUDA 12.8 or later. The CPU channel state manager selects a nonempty window for each receiver from its port clocks. The broker moves IQ samples, maintains the rings and publishes completed output. The GPU launcher repeats the processing kernels for that receiver.
+The CUDA broker uses the GPU launcher by default with CUDA 12.8 or later. The channel state manager sets a window limit for each receiving node. The GPU launcher determines the actual window length from all TX ports feeding that node and launches the channel kernels. The broker maintains the rings and publishes the completed output.
 
 To use CPU launches for comparison, set `runtime.cuda_launcher: cpu`. Both launchers execute the channel kernels on the GPU. Direct processor clients keep CPU launches unless they explicitly select the GPU launcher. The two graph options below select separate scheduling modes.
 
@@ -25,21 +25,41 @@ To use CPU launches for comparison, set `runtime.cuda_launcher: cpu`. Both launc
 |---|---|---|
 | Launch loop | CPU worker | GPU kernel |
 | Scheduling unit | One receiving node | One receiving node |
-| Window selection | CPU manager | CPU manager |
+| Window selection | CPU manager | GPU launcher |
+| Window limit | One batch by default | One batch by default |
+| RX space | Bounds the selected length | Broker reserves the limit for indexed inputs |
+| CPU wait for the selected length | None | None for indexed inputs. Host staging requires the length before copying IQ. |
 | Concurrent receiving nodes | Yes | Yes |
 | Overlap between windows of one node | No | No |
 | Receiver noise | Separate kernel per configured port | Separate kernel per configured port |
 | CPU completion wait | Once per node per window | Once per node per window |
 
-**Initialization.** The backend sets the kernel sequence, arguments and grid dimensions for the configured batch and edge set. It allocates a fixed table for the TX rings. The broker supplies the ring addresses before the first input arrives. The CPU starts one launcher on the first nonempty window of each receiving node.
+**Channel graph and CUDA graph.** Each active edge in the channel graph identifies a transmitting port and a receiving port. The backend uses the first to read the input ring and the second to determine the port sum. Removing an edge changes those assignments for the window. Port summation still depends on the completion of edge channel processing. The [CUDA graph](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html) records that dependency once for each receiving node.
+
+**Initialization.** With GPU launches, the backend prepares two CUDA graphs per receiving node. One contains the launcher kernel. The other contains the processing operations from `receiver_kernels`. The broker binds each TX ring before samples arrive. The CPU starts the launcher graph once on its own CUDA stream at the first selection request.
+
+**Work assignment.** A kernel launch distributes work over a [grid of thread blocks](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html). Grid dimensions count blocks. For the device channel, the two launches below use the same sample range. The block index along the first dimension and the thread index locate a sample within that range.
+
+| Operation | First grid dimension | Second grid dimension | Result per valid sample |
+| --- | --- | --- | --- |
+| Edge channel processing | Blocks covering the window | One position per active edge | Contribution of that edge |
+| Port summation | Blocks covering the window | One position per receiving port | Sum of contributions entering that port |
+
+The GPU skips the edge channel launch if all edges are pruned. The sum at a port with no active edges is zero. Each configured receiver model then executes in a separate launch for its port, including noise generation.
+
+**Window selection.** The manager sets the limit to the configured batch size. `ChannelStateManager::set_window_limit` changes it for subsequent windows. For indexed rings the broker waits until each configured TX port has samples, including ports with only pruned edges. The broker reserves output space up to the limit and supplies the counts available from the common start. A missing input leaves sample clocks and pending updates unchanged.
+
+The manager applies due changes together and publishes the affected channel parameters, active edges and pruned gains. The receiver stream orders those transfers before publication of the input counts. The launcher selects the minimum of the counts and the limit, measures power for folding and SNR over that range, and launches the graph. All kernels use the same selected count. Their row stride remains the reservation. Only the completed prefix reaches the broker.
 
 **Consecutive windows.** The manager supplies the current sample index with the edge timing data. The GPU reads that index to locate the samples in each TX ring. For direct output, it reads the current row addresses from a mapped table. Both tables keep stable addresses across ring wraparound. Changes to sample position, channel coefficients and noise power alone leave the graph unchanged.
 
-**Changes to processing.** A new window length, edge count or buffer binding affects only the corresponding kernel arguments, grid dimensions or enabled kernels. The backend compares each affected launch with the previous one and transfers only the differences. A change in the identity of active edges with the same counts updates the edge indices in memory. The launcher applies any changes before the first affected window. A correlation update changes the weights in GPU memory and leaves the graph intact. A pruned edge receives its latest weights before processing resumes.
+**Changes to the graph mapping.** The manager reports changes in edge activity. The backend rebuilds the active edge list in receiving port order and records the start and end of each port’s range in that list. The edge channel kernel looks up the transmitting port using the original edge index. The summation kernel reads contributions using the active list positions. Both lookups reflect the new assignments even if the active count stays fixed.
 
-The manager signals readiness after the input and state transfers. The GPU launches the processing graph and schedules the launcher to resume after all ports finish through a [CUDA tail launch](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html). The manager waits once per receiver window and advances the clocks after completion. An idle launcher retains one GPU block until shutdown. No processing kernels execute for an empty window.
+**Changes to kernel launches.** `ReceiverPlan` records the sample and edge counts, receiver steps, sample rate, pruning state and buffer bindings. The backend compares these values across windows. The launcher applies changes to kernel arguments, grid dimensions or enabled operations before the next graph launch. With fixed ring bindings, changing active edge identities alone updates the data in memory and leaves launch parameters unchanged. Direct clients passing explicit input buffers also update arguments if the active source addresses change. A correlation update changes the weights in GPU memory. A pruned edge receives its latest weights on reactivation.
 
-At shutdown, `event=cuda_launcher_summary` reports CPU starts, completed windows and samples per receiver. `updated_windows` counts windows that changed the graph and `kernel_edits` counts the individual changes. A receiver with a fixed launch configuration reports zero for both. The `cuda_device_launcher` test checks these counts and compares IQ samples with CPU launches across unequal arrivals, blocked output, gain changes, pruning, reactivation and ring wraparound.
+The GPU schedules the launcher to resume after all ports finish through a [CUDA tail launch](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html). For indexed inputs the CPU learns the length at completion and advances the clocks by that count. An idle launcher retains one GPU block until shutdown. Host-staged inputs still need a separate length request to prepare CPU spans before launch.
+
+At shutdown, `gpu_windows` counts nonempty selections. Indexed input waits generate no empty selection requests. `updated_windows` and `kernel_edits` count changes to launches. A change in available samples alone leaves the arguments unchanged. The `cuda_device_launcher` test compares IQ with CPU launches across unequal arrivals, short windows, limit changes, delayed updates, SNR, pruning, noise folding, reactivation and ring wraparound.
 
 (cuda-window-graph)=
 
@@ -49,7 +69,7 @@ With CUDA 12.4 or later, setting `runtime.cuda_graph_window_samples` enables one
 
 Each receiver waits for output space on every receiving port and at least one sample from every required transmitting port, including ports whose edges are all pruned. A receiver waiting for IQ or output space occupies no GPU threads. The manager applies channel updates and pruning once at the start of a submission. Each receiver retains its own starting sample index and output reservation.
 
-For indexed rings the GPU takes the smallest of the reservation and the available counts across the receiver's transmitting ports. Host staging, explicit input spans, port noise folding and CPU measurements of signal power use a length established on the host before launch. Configured fading and spatial correlation are prepared once per submission.
+For indexed rings the GPU takes the smallest of the reservation and the available counts across the receiver's transmitting ports. Host staging, explicit input spans, port noise folding and CPU measurements of signal power use a length established on the host before launch. The manager supplies the correlation weights at initialization and after correlation updates. K1 evaluates time-varying fading at each sample.
 
 The GPU divides the common sample range into consecutive windows. The last window may be shorter than the configured limit.
 
@@ -99,11 +119,16 @@ Both per-node launchers use the sequence below. The [dispatch decision](#dispatc
 
 1. At startup the broker binds each transmitting port to its ring of input samples.
 2. For the current window, the backend supplies the timing and channel steps for the active edges. The step table omits the leading `tdl` operation.
-3. The GPU computes a fading grid for each active edge. For spatial correlation, the same kernel applies the manager’s per-edge weights to the shared fading sources.
-4. Each thread of `apply_channel_kernel` computes one sample of one active edge. It uses the receiving node's sample clock to read the [delayed samples](#ring-continuity) from the ring, accumulates the weighted taps and applies the remaining [channel steps](#rf-chain) in order. It writes the complete contribution to `device_staged` once.
-5. Each thread of `superpose_kernel<false>` sums the contributions for one receiving port and sample.
-6. If the port has a receiver model, `apply_steps_kernel` applies it once to the port sum. With noise folding, the receiver noise power includes the configured noise floor and the estimated power of the edges pruned at that port.
-7. The backend returns the receiving ports' IQ samples to the broker.
+3. Each thread of `apply_channel_kernel` computes one active edge contribution at a sample index. The kernel reads the [delayed samples](#ring-continuity) from the transmitting port, applies the tap weights and executes the remaining [channel steps](#rf-chain) in order. It writes the result to `device_staged` once.
+4. Each thread of `superpose_kernel<false>` sums the contributions for one receiving port and sample.
+5. If the port has a receiver model, `apply_steps_kernel` applies it once to the port sum. With noise folding, the receiver noise power includes the configured noise floor and the estimated power of the edges pruned at that port.
+6. The backend returns the receiving ports' IQ samples to the broker.
+
+**Tap weights.** With fading disabled, the edge channel kernel reuses the configured tap gains and phase rotations. At zero Doppler the host combines the seeded fading values, correlation weights, line-of-sight component, gain and phase into one constant per tap. Affected weights refresh after changes and on reactivation.
+
+For nonzero Doppler, each warp shares the starting phase and phase increment of each sinusoid. Each thread evaluates the sinusoids at its own sample index. The warp starts at an absolute multiple of 32 samples so that subdividing the window preserves the phase calculation. Partial warps participate in the exchange but only valid indices read or write IQ. The only sample interpolation is for fractional propagation delay.
+
+For correlated MIMO, the manager factors the configured correlation matrix and assigns a row of weights to each edge. The edge channel kernel combines the time-varying sources with those weights before adding the line-of-sight component. Each active edge reads source parameters directly, including parameters shared with pruned edges. No separate fading or correlation kernel is launched.
 
 **Host staging.** If any incoming edge lacks a leading `tdl`, the CPU prepares all active edges at that node. For each edge, `stage_link` applies the leading `tdl` if present or copies the source samples. The GPU reads these [staged samples](backends.md#staged). The host-staged specialization `superpose_kernel<true>` applies each edge's remaining steps before adding its contribution to the port sum. Receiver processing and output delivery follow the same sequence.
 
@@ -161,7 +186,7 @@ The launch grid spans samples and receiving ports. Each thread accumulates compl
 
 ### Axis 1 — one thread per output sample
 
-A 1 ms window at 23.04 MS/s contains 23 040 IQ samples per port. For each port, the GPU launches 90 blocks of 256 threads. Each thread produces one output sample independently. Diagram A shows the grid for one port.
+A 1 ms window at 23.04 MS/s contains 23 040 IQ samples per port. The summation kernel launches a single grid with 90 blocks of 256 threads along the sample dimension for each port. Each thread produces one output sample independently. Diagram A shows the grid for one port.
 
 (ar)=
  ![Diagram A — the launch \<\<\<90, 256\>\>\> : thread idx owns output sample idx .](../assets/diagrams/reference-13.svg)
@@ -171,7 +196,7 @@ A 1 ms window at 23.04 MS/s contains 23 040 IQ samples per port. For each port, 
 Diagram A — the launch `<<<90, 256>>>`: thread `idx` owns output sample `idx`.
 
 (axis-2-each-thread-sums-the-whole-interference-graph)=
-### Axis 2 — one row per receiving port
+### Axis 2 — receiving port index
 
 For port `r`, the thread at sample `idx` visits the active edges from `row_begin[r]` up to, but excluding, `row_begin[r + 1]`. It reads `staged[k * count + idx]` for each edge `k`. GPU channel processing has already applied every edge operation, so this loop only adds the samples.
 

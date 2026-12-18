@@ -1,6 +1,6 @@
 # Window time
 
-Status: implemented and merged into `main`. The checks are under [Evidence](#evidence).
+The [GPU launcher](../../reference/device-pipeline.md#cuda-launcher) selects a common window for each receiving node. The [earlier checks](#evidence) cover the CPU reference path.
 
 ## Problem
 
@@ -24,7 +24,7 @@ A window therefore ends where the samples end. The part that decides the window 
 
 ## Design
 
-The broker moves IQ samples and decides nothing about a window. The channel state manager decides every window, from clocks alone.
+The manager sets the window limit. The GPU launcher selects the length. The broker maintains the port buffers and publishes completed samples.
 
 ### Sample clocks
 
@@ -36,28 +36,22 @@ A **sample clock** counts samples from the start of the run. One thread raises i
 | delivery clock | RX port | the port's REP worker, when it frees the samples of a reply | the radio has taken the port's samples before this time |
 | node clock | radio node | the channel state manager, when a window is completed | the node's windows have covered the samples before this time |
 
-The broker owns the arrival and delivery clocks. Before its threads start it gives the manager, for every node, the arrival clocks of the TX ports the node reads and the delivery clocks of the node's RX ports (`ChannelStateManager::set_node_clocks`). The manager owns the node clock.
-
-The node clock is the read position of every incoming edge of the node. An edge has no cursor of its own.
+The node clock gives the read position of every incoming edge. The broker supplies the arrival clock of every distinct TX source. It uses delivery clocks to reserve output space.
 
 ### The decision
 
-`ChannelStateManager::begin_window` decides the node's next window. The window starts at the node clock. It ends at the earliest of:
+The manager initializes the limit to one batch. `ChannelStateManager::set_window_limit` changes it for subsequent selections. Each available count is the TX arrival clock minus the receiving node clock. The GPU selects the minimum of the limit and all these counts, including those from pruned inputs.
 
-- the node clock plus one batch,
-- the arrival clock of every TX port the node reads, pruned edges included,
-- the delivery clock of every RX port of the node plus that port's run-ahead bound, which is one batch.
+For an empty input the broker waits, leaving pending updates and clocks unchanged. A slow receiver delays the reservation without shortening the window. Indexed processing uses a single input publication and reports the length with the completed output.
 
-When that leaves no samples, the call returns a window of length zero, says which kind of clock holds it, and changes nothing. The producer waits for one of its ring notifications and calls again.
-
-Otherwise the manager goes on as before: it takes the due channel updates, decides which edges are active and marks the needed edges. The window it returns carries its start and its length.
+With CPU launches, the manager uses the CPU reference rule, including each RX port's delivery clock plus its lead as a bound. The [indexed and global graph modes](../../reference/device-pipeline.md#cuda-window-graph) select within an output reservation.
 
 | Order | Call | What it does |
 |----|----|----|
-| 1 | `ChannelStateManager::begin_window` | Decides the window's time from the node's clocks. Then takes due channel updates, decides active edges and marks the needed edges. |
-| | broker | Checks that every source still holds the first sample. Supplies sample ranges for CPU work. The [GPU locates active inputs](gpu-window.md) from the node clock and each TX ring’s capacity. |
-| 2 | `ChannelStateManager::fold` | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
-| 3 | `ChannelProcessor::process_window` | The backend calculates the active edges, sums them per RX port and applies the receiver model. |
+| 1 | `window_inputs` and broker | Check all TX inputs. For indexed GPU launches reserve up to the configured limit at each RX port. |
+| 2 | `open_window` | Apply due updates together and determine the active edges. |
+| | `ChannelStateManager::fold` | Estimate pruned power for host-selected input. Indexed GPU launches perform this calculation on the GPU. |
+| 3 | `ChannelProcessor::process_window` | The indexed GPU launcher selects the common length, measures power and dispatches the graph using the latest published state. The completed window carries the actual count. |
 | 4 | `ChannelStateManager::complete_window` | Raises every link's clock and the node clock by the window's length. Sizes warmup and publishes telemetry. |
 
 No sample count goes from the broker to the manager. `complete_window` takes the window and no count.
@@ -75,16 +69,16 @@ The benchmark, the fingerprint tool and the unit tests call the backend without 
 
 ## What changed in behaviour
 
-- **Order.** The window's time is decided first and the channel state second. A channel update that arrives while a node waits takes effect in the window that follows the wait. Before, that window had already been opened, so the update took effect one window later. The reply's `applied_at_slot` names the right window in both versions.
+- **Order.** A missing input leaves pending changes untouched. The manager publishes due changes for the next boundary. The indexed GPU launcher selects the common length and processes that range without an intervening CPU decision.
 - **Sequence gap.** A window that starts before the first sample a source ring still holds is an error. The run stops and `tx_sequence_gaps` counts it. Before, one cursor moved and the run went on. With the release rule above a gap cannot arise, and the check states that.
 - **One run per manager.** The node clock starts at 0 with the streams, so a manager times one run. `set_node_clocks` refuses a node that has already had a window.
-- **Output.** Unchanged. See below.
+- **Output.** Each port returns one complete window per request.
 
 Two rules are unchanged. A node waits for every incoming edge, pruned or not, because the arrival clock of a pruned edge's source limits the window like any other. A REP worker still answers a request with exactly one window.
 
 ## Evidence
 
-Base revision `f39bd8f`. RTX 5090 workstation and DGX Spark (GB10), 2026-12-14.
+The following results cover CPU selection at base revision `f39bd8f`. RTX 5090 workstation and DGX Spark (GB10), 2026-12-14.
 
 | Check | RTX 5090 | DGX Spark |
 |----|----|----|
@@ -102,7 +96,7 @@ Two mutation probes on the RTX 5090, each with the source restored and compared 
 - **Fixed window.** With the manager changed to open a window only when a whole batch fits, `test_broker` fails. Every puller holds 12000 samples, the radios' lead, and no producer completes a window.
 - **Release rule.** With the pullers changed to free samples that a reading node has not passed, `test_broker` fails. The producers stop with "window of node … starts before the samples kept for it".
 
-`tests/core/test_window_time.cpp` checks the decision without a broker: the three limits, that a held window changes nothing, that the node clock and the link clocks stay equal, and that windows follow clocks raised on other threads.
+`tests/core/test_window_time.cpp` checks the CPU reference decision without a broker, including the three limits, that a held window changes nothing, that the node clock and the link clocks stay equal, and that windows follow clocks raised on other threads.
 
 ## Limits
 

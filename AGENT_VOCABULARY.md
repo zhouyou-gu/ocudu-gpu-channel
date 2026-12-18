@@ -31,6 +31,7 @@ Format: one entry per line, `Word: short description.`
 - sequence number: a sample's increasing write count, independent of where the sample sits in a ring.
 - cursor: the sequence number of the next sample to read from a ring.
 - window: consecutive samples selected by their starting position and count.
+- window limit: the largest sample count the manager allows for one window of a receiving node.
 - CPU: the computer's main processor for running program instructions.
 - GPU: a processor that runs many calculations at the same time.
 - discrete GPU architecture: a computer design in which the CPU and GPU use separate physical memories.
@@ -43,10 +44,17 @@ Format: one entry per line, `Word: short description.`
 - FIFO scheduling: Linux rules that run ready threads ahead of normal threads in order of thread priority, with equal priorities keeping arrival order until a thread waits or gives up the CPU.
 - nice value: a Linux setting that gives a normal thread more preference for CPU time when lower, or less preference when higher.
 - real-time CPU budget: the CPU time Linux allows threads under FIFO scheduling to use during a stated interval.
-- kernel: a set of program instructions run on the GPU.
+- kernel: a function executed on a GPU.
+- kernel launch: one invocation of a kernel.
+- kernel argument: a value passed to a kernel, such as a sample count or buffer address.
+- thread block: a set of GPU threads in one kernel launch that can share temporary storage.
+- grid: the collection of thread blocks in a kernel launch.
+- grid dimensions: the numbers of thread blocks along the axes of a grid.
+- block index: the position of a thread block in its grid.
+- thread index: the position of a thread in its block.
 - CUDA stream: a queue that orders GPU calculations and data transfers.
-- CUDA graph: a reusable set of GPU operations and the order in which they depend on one another.
-- GPU launcher: a GPU kernel that starts the processing kernels for each window selected by the CPU channel state manager.
+- CUDA graph: a reusable set of operations and the dependencies between them.
+- GPU launcher: a GPU kernel that selects the common window length from the window limit and available input samples, then launches the processing kernels once the channel state is ready.
 - GPU window: consecutive samples processed together for one receiving node in one iteration.
 - Global CUDA graph: one executable graph that processes the ready receiving nodes together. Each node retains its own sample position.
 - Round: one GPU window from each participating node that still has samples in the current submission.
@@ -67,6 +75,8 @@ Format: one entry per line, `Word: short description.`
 - channel: the changes a signal undergoes between a TX port and an RX port.
 - channel model: calculations that describe a channel's effects on an IQ stream.
 - edge: a directed connection that applies a channel model from a TX port to an RX port.
+- channel graph: the radio nodes, ports and directed channel edges between their ports.
+- graph mapping: the transmitting port buffer and receiving port sum assigned to each edge.
 - physical link: the channels from one radio node to another, sharing a time origin and channel settings.
 - lane: an edge identified by its TX port and RX port within a physical link.
 - topology: the radio nodes, their ports, and the directed connections between them.
@@ -89,7 +99,7 @@ Format: one entry per line, `Word: short description.`
 - channel matrix: complex weights arranged by RX-port row and TX-port column for a stated tap and time.
 - broker: the program that exchanges IQ streams with radio nodes and applies channel models.
 - puller: a broker thread that requests IQ samples from a TX port and writes them to a ring.
-- producer: a broker thread that submits the window selected by the channel state manager to the backend and publishes the resulting IQ samples to the node’s RX ports.
+- producer: a broker thread that reserves output space for the selected window and publishes the resulting IQ samples to the node’s RX ports.
 - REP worker: a broker thread that answers an RX port's requests using samples already written to its ring.
 - pacing: control of sample release times to match the sample rate.
 - look-ahead margin: the maximum processed IQ samples held ready for RX-port requests, measured as represented signal time.
@@ -106,7 +116,7 @@ Format: one entry per line, `Word: short description.`
 - arrival clock: the sample clock of a TX port, counting the samples of its IQ stream that are ready to read.
 - delivery clock: the sample clock of an RX port, counting the samples of its IQ stream that the radio has taken.
 - node clock: the sample clock of a radio node, counting the samples that its windows have covered.
-- channel state manager: the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state, applies channel updates, decides each radio node's windows from sample clocks, and decides which edges are omitted from calculation.
+- channel state manager: the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state, applies channel updates, sets each radio node's window limit, and decides which edges are omitted from calculation.
 - active edge: an edge kept in channel calculation and superposition.
 - pruned edge: an edge omitted from the receiving port's waveform sum. Its frequency offset and delay history still advance.
 - needed edge: an edge whose explicit input samples are required for channel processing, noise folding or delay history.

@@ -1,5 +1,5 @@
 #pragma once
-// State owned by a physical link: its absolute time, its lanes' fading grids,
+// State owned by a physical link: its absolute time, its lanes' fading samples,
 // and its control block.
 //
 // Both are here for the same reason. A physical link's lanes are realisations
@@ -65,14 +65,14 @@ struct PhysicalLinkClock {
   std::uint64_t slot_start_samples = 0;
 };
 
-// The CPU builds the Jakes grids in lane order (l = r*Nt + t) and applies
+// The CPU builds the Jakes samples in lane order (l = r*Nt + t) and applies
 // the mixing matrix before convolution. The GPU uses one row of weights per
-// active edge to compute its correlated grid from the shared source tables.
+// active edge to compute its correlated fading from the shared source tables.
 //
 // Written by the one producer thread that owns the link's destination node, so
 // no locking: a physical link has exactly one destination.
 struct PhysicalLinkFading {
-  std::vector<std::vector<FadingGrid>> lane_grids;
+  std::vector<std::vector<FadingSamples>> lane_samples;
 
   // M3.4: the lane mixing matrix L, row-major, lanes x lanes, with L L^H = R.
   // EMPTY for an iid link, and an empty matrix means the mixing step is skipped
@@ -81,7 +81,7 @@ struct PhysicalLinkFading {
   // uncorrelated topology still behaves exactly as it did before M3.
   std::vector<std::complex<float>> mixing;
   int lanes = 1;
-  // Which lanes have had their grid built for the slot in progress. Mixing
+  // Which lanes have had their samples built for the slot in progress. Mixing
   // reads every lane of the link at once, so it has to know they are all there:
   // a stale row would be silently mixed into the others.
   std::vector<char> lane_ready;
@@ -92,14 +92,14 @@ struct PhysicalLinkFading {
   }
 
   // Sizes the table for a link of `lane_count` lanes whose model chain has
-  // `steps` steps. Idempotent, and cheap after the first slot: the grids keep
+  // `steps` steps. Idempotent, and cheap after the first slot: the samples keep
   // their storage across slots and are overwritten in place.
   void reshape(std::size_t lane_count, std::size_t steps)
   {
-    if (lane_grids.size() < lane_count) {
-      lane_grids.resize(lane_count);
+    if (lane_samples.size() < lane_count) {
+      lane_samples.resize(lane_count);
     }
-    for (auto& per_step : lane_grids) {
+    for (auto& per_step : lane_samples) {
       if (per_step.size() < steps) {
         per_step.resize(steps);
       }
@@ -131,8 +131,8 @@ struct PhysicalLinkFading {
     return out;
   }
 
-  // Replaces the link's independent grids w with the correlated g = L w, at
-  // every tap and every grid point of the chain-leading step.
+  // Replaces the link's independent samples w with the correlated g = L w, at
+  // every tap and every sample index of the chain-leading step.
   //
   // Only the leading step is mixed. It is the propagation step -- the channel
   // itself -- and the validator requires a correlated model to lead with a
@@ -148,12 +148,12 @@ struct PhysicalLinkFading {
       if (l >= lane_ready.size() || lane_ready[l] == 0) {
         throw std::runtime_error(
             "spatial correlation needs every lane of the link in the same slot, "
-            "but one lane's grid was not built");
+            "but one lane's samples were unavailable");
       }
     }
-    const FadingGrid& first = lane_grids[0][0];
+    const FadingSamples& first = lane_samples[0][0];
     const std::size_t taps = first.taps;
-    const std::size_t points = first.points;
+    const std::size_t points = first.samples;
     if (taps == 0 || points == 0) {
       return;
     }
@@ -163,7 +163,7 @@ struct PhysicalLinkFading {
     for (std::size_t k = 0; k != taps; ++k) {
       for (std::size_t g = 0; g != points; ++g) {
         for (std::size_t l = 0; l != n; ++l) {
-          scratch[l] = lane_grids[l][0].tap(k)[g];
+          scratch[l] = lane_samples[l][0].tap(k)[g];
         }
         for (std::size_t l = 0; l != n; ++l) {
           std::complex<float> acc{0.0F, 0.0F};
@@ -171,7 +171,7 @@ struct PhysicalLinkFading {
           for (std::size_t c = 0; c != n; ++c) {
             acc += row[c] * scratch[c];
           }
-          lane_grids[l][0].tap(k)[g] = acc;
+          lane_samples[l][0].tap(k)[g] = acc;
         }
       }
     }
@@ -294,7 +294,7 @@ inline LinkSnapOutcome snap_physical_link(PhysicalLinkRuntime& link, const std::
         outcome.matrix_profile_activated = true;
         outcome.history_reset_required = !preserve_history;
       }
-      // A correlation has no warmup: it is a linear map applied to the grids
+      // A correlation has no warmup: it is a linear map applied to the samples
       // after they are generated, so it carries no state from window to window.
       if (ctl.correlation_pending) {
         const auto& staged = ctl.shadow_correlation;

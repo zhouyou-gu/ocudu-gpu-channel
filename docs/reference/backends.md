@@ -68,8 +68,8 @@ The channel state belongs to neither backend. The **channel state manager** (`in
 
 | Call | Made on | What it does |
 |----|----|----|
-| `ChannelStateManager::begin_window` | node thread, before the samples are read | Decides the window's time from the node's sample clocks: it starts at the node clock and ends where the arrival and delivery clocks allow, at most one batch later ([Window time](../development/designs/window-time.md)). Then takes each incoming link's due channel update and decides which edges are active. Marks the edges whose samples the window reads (the needed edges). |
-| `ChannelStateManager::fold` | node thread, after the samples are read | With noise folding on, adds the power of each pruned edge to the noise of its RX port. |
+| `ChannelStateManager::begin_window` | node thread | Check [sample clocks](../development/designs/window-time.md) and take due channel updates. The broker separates those steps to reserve output space between them. |
+| `ChannelStateManager::fold` | host-selected inputs | Estimate power for pruned edges. The indexed launcher computes it on the GPU after selection. |
 | `ChannelProcessor::process_window` | node thread | The backend's calculation, described above. It changes no channel state. |
 | `ChannelStateManager::complete_window` | node thread, after the calculation | Raises each link's clock and the node clock by the window's sample count, sizes warmup and publishes telemetry. |
 
@@ -77,7 +77,7 @@ The broker makes the four calls itself. `process_superposition(dst_node, edges, 
 
 The CPU/CUDA parity tests compare covered channel configurations at a tolerance of 1e-3 per sample; this is numerical agreement, not bit-exact output. The CPU reference and CUDA host-staging path share `apply_tdl_step` and `apply_tdl_step_fading` in `include/ocudu_gpu_channel/delay.h`. The CUDA device-channel kernels implement the corresponding calculations in `src/device_channel.cu`.
 
-`runtime.cpu_threads` defaults to `1` for the serial CPU reference. Set it to `24` to share 24 persistent sample workers across all receiving nodes. Workers evaluate disjoint sample ranges within each TDL edge; fading-grid preparation, edge accumulation, CFO and noise remain on the calling thread. Calls join their workers before updating delay history or returning. This option preserves serial IQ output and does not change CUDA execution. It is separate from `OCG_BENCH_THREADS`, which selects concurrent receiving-node calls in the benchmark. Worker scheduling uses the OS; 24 workers does not imply continuous use of all 24 cores or a 24× speedup.
+`runtime.cpu_threads` defaults to `1` for the serial CPU reference. Set it to `24` to share 24 persistent sample workers across all receiving nodes. Workers evaluate disjoint sample ranges within each TDL edge; per-sample fading generation, edge accumulation, CFO and noise remain on the calling thread. Calls join their workers before updating delay history or returning. This option preserves serial IQ output and does not change CUDA execution. It is separate from `OCG_BENCH_THREADS`, which selects concurrent receiving-node calls in the benchmark. Worker scheduling uses the OS; 24 workers does not imply continuous use of all 24 cores or a 24× speedup.
 
 `runtime.prune_threshold_db` is unset by default, so every incoming edge contributes to its RX port. With a threshold set, the manager compares each edge's own power gain in dB against it. The gain includes tap energies, fixed `gain` steps including `tx_scale_db`, and `path_loss_db`. The manager computes linear gains at registration and during update preparation. It tests each edge in the first window and as each update takes effect. A gain below the threshold prunes the edge. A gain at or above the same threshold keeps the edge active or reactivates it. The test applies to every configured edge, including serving edges.
 
@@ -98,7 +98,7 @@ With `runtime.prune_fold_to_awgn`, the manager estimates each pruned edge's inpu
 With copied host memory (`cuda_host_memory: copy`, the default on a discrete GPU), the input samples of every node on the device kernel path reach the GPU through GPU rings. A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. The broker registers one for every TX port that such a node has an edge from (`ChannelProcessor::reads_gpu_ring`, `register_gpu_ring`). There is no switch and no second path: such a node has no other input.
 
 - **Puller.** After a message is in the TX ring, the port's puller copies it to the GPU ring on the GPU ring's own CUDA stream and waits for the copy (`copy_to_gpu_ring`). Only then do the producers count the samples as available.
-- **Producer.** The producer checks that every source still holds the window selected by the channel state manager. It supplies samples for noise folding and leaves active GPU inputs in their rings.
+- **Producer.** The producer reserves storage for the configured limit with indexed GPU launches. It publishes only the completed samples. Both active edges and power measurements use the bound TX rings.
 - **Backend.** At startup the backend records each TX ring’s address and capacity. The [GPU kernels](../development/designs/gpu-window.md) use the window’s starting sequence number to index each ring. A repeated prefix makes the samples contiguous when a window crosses the ring boundary. SNR-based noise still uses a CPU power measurement.
 
 A TX port that feeds several receiving nodes is copied once per message, not once per node and window. Pruning does not save the copy of a pruned source, because the puller copies before any node decides.

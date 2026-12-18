@@ -2,8 +2,9 @@
 
 ## Decision
 
-A TX port writes its IQ samples in sequence number order. The channel state
-manager selects the first sequence number and length for one receiving node.
+A TX port writes its IQ samples in sequence number order. The node clock
+gives the first sequence number. The GPU launcher selects the length
+for each receiving node from the TX arrival clocks and the window limit.
 The GPU uses that same first number for every active edge into the node.
 The broker no longer has to locate each active edge's samples for filtering.
 
@@ -23,9 +24,11 @@ uses its own sequence number with the same rings.
 2. The puller writes the TX ring. With separate GPU memory it finishes
    copying the new blocks, including the repeated prefix, before publishing
    the arrival clock. With direct mapped access the GPU reads TX storage.
-3. The manager uses all arrival clocks, including those of pruned edges,
-   the batch limit and RX space to select a window. The broker checks for
-   sequence gaps in both the window and its retained history.
+3. The broker reserves space up to the manager's limit and checks for
+   sequence gaps. The manager publishes channel changes due at this boundary.
+   The GPU launcher selects the minimum of the limit and the available
+   counts across all TX ports, including those of pruned edges. It uses the
+   latest published state for the entire window.
 4. The GPU channel kernel reads current and earlier samples from the
    transmitting port's ring using the edge's original source index. It
    computes the start position once from the 64-bit window start modulo

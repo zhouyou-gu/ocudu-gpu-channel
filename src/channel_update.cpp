@@ -604,7 +604,7 @@ std::string handle_scalar_update(
 // Its own message type rather than an extension of profile_swap, because the
 // two differ in a way that matters: a tap layout has cross-slot state (the
 // delay line) and needs a warmup window, while a correlation is a linear map
-// applied to freshly generated grids and needs none. Folding them together
+// applied to the fading sources and needs none. Folding them together
 // would put a needless warmup on every R change and blur why one exists.
 //
 // The factorisation happens HERE, on the update thread, while the REQ is being
@@ -849,7 +849,9 @@ std::string handle_profile_swap(
     try {
       staged.fading_enabled    = get_bool  (f, "enabled", false);
       staged.fading_f_d_max_hz = static_cast<float>(get_number(f, "f_d_max_hz", 0.0));
-      staged.fading_grid_us    = static_cast<float>(get_number(f, "grid_us", 100.0));
+      if (f.contains("grid_us")) {
+        return emit_rejection(ctx, "profile_swap: remove fading.grid_us; fading uses each IQ sample");
+      }
       const std::string spec   = get_string(f, "spectrum", "jakes");
       if (spec != "jakes") {
         return emit_rejection(ctx, "profile_swap: only fading.spectrum='jakes' is supported in v2");
