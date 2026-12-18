@@ -9,7 +9,7 @@
 //   5. Dynamic path_loss_db and profile_swap transitions,
 //      reactivation with preserved delay history, and CPU/CUDA parity.
 //   6. Residual AWGN folding (`prune_fold_to_awgn`) analytic variance check
-//      and silent-slot zero-power check on both CPU and CUDA.
+//      and silent-window independence check on both CPU and CUDA.
 
 #include "ocudu_gpu_channel/config.h"
 #include "ocudu_gpu_channel/cpu_backend.h"
@@ -18,7 +18,9 @@
 #include "ocudu_gpu_channel/runtime_control.h"
 #include "test_processors.h"
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -158,12 +160,14 @@ devices:
     tx_endpoint: tcp://127.0.0.1:4000
     rx_endpoint: tcp://*:4001
     rx_model: rx_noise
+    tx_mean_power: 0.25
   - id: ue0
     role: ue
     sample_rate_hz: 23040000
     tx_endpoint: tcp://127.0.0.1:4002
     rx_endpoint: tcp://*:4003
     rx_model: rx_noise
+    tx_mean_power: 0
 links:
   - from: gnb0
     to: ue0
@@ -200,6 +204,17 @@ models:
     require(cfg.runtime.prune_threshold_db.has_value(), "prune_threshold_db parsed");
     require(std::fabs(*cfg.runtime.prune_threshold_db - (-60.0)) < 1e-9, "prune_threshold_db value");
     require(cfg.runtime.prune_fold_to_awgn, "prune_fold_to_awgn value");
+    require(cfg.devices[0].tx_mean_power == 0.25 && cfg.devices[1].tx_mean_power == 0.0,
+            "each transmitting port has its own mean power, including zero");
+    for (const auto& invalid : std::vector<std::optional<double>>{
+             std::nullopt, -0.01, std::numeric_limits<double>::infinity(),
+             std::numeric_limits<double>::quiet_NaN()}) {
+      auto bad = cfg;
+      bad.devices.front().tx_mean_power = invalid;
+      const auto errors = ocg::validate_noise_config(bad);
+      require(errors.size() == 1 && errors.front().find("tx_mean_power") != std::string::npos,
+              "missing or invalid transmitting power accepted");
+    }
   }
 
   // 2. Explicit "off" leaves prune_threshold_db unset.
@@ -252,6 +267,15 @@ models:
     }
     std::remove(path.c_str());
     require(threw, "prune_fold_to_awgn without prune_threshold_db must be rejected");
+
+    ocg::ChannelStateManager state;
+    bool refused = false;
+    try {
+      state.configure_pruning(std::nullopt, true);
+    } catch (const std::invalid_argument& e) {
+      refused = std::string(e.what()).find("prune_threshold_db") != std::string::npos;
+    }
+    require(refused, "direct setup silently disabled folding without a threshold");
   }
 
   // 5. Reject prune_fold_to_awgn without explicit noise_power rx_model.
@@ -266,10 +290,12 @@ models:
         "devices:\n"
         "  - id: gnb0\n"
         "    sample_rate_hz: 23040000\n"
+        "    tx_mean_power: 1.0\n"
         "    tx_endpoint: tcp://127.0.0.1:4000\n"
         "    rx_endpoint: tcp://*:4001\n"
         "  - id: ue0\n"
         "    sample_rate_hz: 23040000\n"
+        "    tx_mean_power: 1.0\n"
         "    tx_endpoint: tcp://127.0.0.1:4002\n"
         "    rx_endpoint: tcp://*:4003\n"
         "links:\n"
@@ -332,6 +358,7 @@ ocg::TopologyConfig make_multicell_1x1(ocg::Backend backend, std::size_t count,
   cfg.models.emplace("serving", make_tdl_pathloss_model("serving", 6.0, 2.0));
   cfg.models.emplace("strong_if", make_tdl_pathloss_model("strong_if", 18.0, 3.0));
   cfg.models.emplace("far_if", make_tdl_pathloss_model("far_if", 85.0, 5.0));
+  if (fold_to_awgn) for (auto& device : cfg.devices) device.tx_mean_power = 1.0;
   if (rx_noise_power >= 0.0) {
     cfg.models.emplace("rx_noise", make_rx_noise_model("rx_noise", rx_noise_power));
   }
@@ -686,6 +713,7 @@ void test_residual_awgn_folding()
       cfg.links.push_back({.from = gid, .to = "ue0", .model = "weak_if"});
       cfg.links.push_back({.from = "ue0", .to = gid, .model = "weak_if"});
     }
+    for (auto& device : cfg.devices) device.tx_mean_power = 1.0;
     cfg.models.emplace("weak_if", make_tdl_pathloss_model("weak_if", kWeakPathLossDb, 0.0));
     cfg.models.emplace("rx_noise", make_rx_noise_model("rx_noise", kBaseNoise));
 
@@ -707,7 +735,7 @@ void test_residual_awgn_folding()
     return avg_power(out);
   };
 
-  // Analytic expectation: unit-amplitude complex sinusoids -> P_tx = 1.0 each,
+  // Each TX port has a configured mean power of one, including in a silent window.
   // 16 cells * 1e-3 = 0.016 folded noise power.
   const double expected_folded = static_cast<double>(kWeakCells) * std::pow(10.0, -kWeakPathLossDb / 10.0);
 
@@ -724,9 +752,8 @@ void test_residual_awgn_folding()
           "CPU fold reports exact analytic residual interference power");
   require(std::fabs(p_cpu_fold - (kBaseNoise + expected_folded)) / (kBaseNoise + expected_folded) < 0.10,
           "CPU fold output variance matches thermal + aggregate pruned interference");
-  require(t_cpu_silent.folded_noise_power == 0.0, "silent pruned interferers fold 0 noise");
-  require(std::fabs(p_cpu_silent - kBaseNoise) / kBaseNoise < 0.10,
-          "silent pruned interferers preserve thermal floor");
+  require(t_cpu_silent.folded_noise_power == t_cpu_fold.folded_noise_power && p_cpu_silent == p_cpu_fold,
+          "CPU folding depends on the samples of a pruned transmitter");
 
   if (has_cuda_gpu()) {
     WindowCounts t_gpu_nofold, t_gpu_fold, t_gpu_silent;
@@ -742,13 +769,12 @@ void test_residual_awgn_folding()
             "CUDA nofold output power matches thermal floor only");
     require(std::fabs(p_gpu_fold - (kBaseNoise + expected_folded)) / (kBaseNoise + expected_folded) < 0.10,
             "CUDA fold output variance matches thermal + aggregate pruned interference");
-    require(t_gpu_silent.folded_noise_power == 0.0, "CUDA silent pruned interferers fold 0 noise");
-    require(std::fabs(p_gpu_silent - kBaseNoise) / kBaseNoise < 0.10,
-            "CUDA silent pruned interferers preserve thermal floor");
+    require(t_gpu_silent.folded_noise_power == t_gpu_fold.folded_noise_power && p_gpu_silent == p_gpu_fold,
+            "CUDA folding depends on the samples of a pruned transmitter");
   }
 }
 
-// A pruned edge with no delay or folding needs no samples. A delayed edge
+// A pruned edge with no delay needs no samples. A delayed edge
 // still needs its TX samples for later reactivation.
 void test_window_reads_needed_lanes_only()
 {
@@ -780,7 +806,7 @@ void test_window_reads_needed_lanes_only()
     ocg::ChannelWindow& window = state.begin_window("ue0", inputs, 1, kCount);
     needed_out = 0;
     for (std::size_t k = 0; k != inputs.size(); ++k) {
-      require(window.lanes[k].needed == (k != 3 || fold),
+      require(window.lanes[k].needed == (k != 3),
               "explicit windows retain delayed inputs even with folding off");
       if (window.lanes[k].needed) {
         ++needed_out;
@@ -791,7 +817,6 @@ void test_window_reads_needed_lanes_only()
     if (samples == Samples::NoneForLane0) {
       inputs[0].samples = {};
     }
-    state.fold(window, inputs);
     const ocgtest::WindowGpuRings gpu_rings(*proc, "ue0", inputs);
     proc->process_window("ue0", window, inputs, rx_model, 23040000ULL,
                          std::span<std::span<ocg::IqSample>>(&row, 1));
@@ -806,8 +831,10 @@ void test_window_reads_needed_lanes_only()
     const auto sparse = run(backend, false, Samples::NeededOnly, needed);
     require(max_abs_diff(full, sparse) == 0.0F,
             "a pruned lane without samples must give the same output as one with samples");
-    run(backend, true, Samples::All, needed);
-    require(needed == 4, "with noise folding every lane is needed");
+    const auto folded = run(backend, true, Samples::All, needed);
+    const auto sparse_folded = run(backend, true, Samples::NeededOnly, needed);
+    require(needed == 3 && max_abs_diff(folded, sparse_folded) == 0.0F,
+            "folding requested samples from a memoryless pruned edge");
     bool threw = false;
     try {
       run(backend, false, Samples::NoneForLane0, needed);

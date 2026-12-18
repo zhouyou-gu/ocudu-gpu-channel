@@ -6,12 +6,11 @@
 // and hands it to the broker, to the backend and to the control server, so the
 // request checks and these decisions have one home for both backends:
 //
-//   - the maximum window length of each radio node. The GPU launcher selects
-//     the actual length from the arrival clocks before any channel update,
+//   - the maximum window length of each radio node,
 //   - which values each lane's model chain reads in this window,
 //   - whether a pending channel update takes effect in this window,
 //   - which edges are active and which are pruned,
-//   - the noise power that pruned lanes add to each RX port.
+//   - the noise power of each RX port after folding pruned edges.
 //
 // Indexed GPU processing shares input history in each TX port ring.
 // Host convolution retains the samples entering each delay line.
@@ -23,13 +22,10 @@
 // channel_update.cpp.
 //
 // serve_receiver owns the receiver loop. The broker supplies ring access,
-// waits for port progress and publishes completed IQ. Once the window has
-// been selected, the manager requests CPU spans, folds pruned power and
-// passes the window to the backend. Only after all output rows are complete
-// does the manager advance the clocks and release input history.
-//
-// ChannelProcessor::process_superposition makes the four calls in one, for a
-// caller that already holds the samples.
+// waits for port progress and publishes completed IQ. The manager applies
+// due updates, prunes edges and computes port powers without reading IQ.
+// Indexed GPU launches select the common length and process the window.
+// The manager advances the clocks only after all output rows are complete.
 //
 // Threading: a physical link has one destination node, so one producer thread
 // reads and writes a link's state in effect. The update thread writes only the
@@ -57,6 +53,9 @@ namespace ocg {
 class ChannelProcessor;
 struct ChannelUpdateState;
 struct ModelConfig;
+struct TopologyConfig;
+struct ResolvedTopology;
+enum class Backend;
 struct SuperpositionInput;
 
 // How the manager handles channel update requests.
@@ -147,6 +146,8 @@ struct LaneChannelState {
   int lane_count = 1;
   // Number of chain steps through the last delay, zero for a memoryless chain.
   std::size_t through_delay = 0;
+  // Mean power at the source port, before the gain already in the edge.
+  std::optional<double> tx_mean_power;
   // Cache the last decision to detect a change in the active edge set.
   bool prune_initialized = false;
   bool prune_active = true;
@@ -163,7 +164,7 @@ struct WindowLane {
   int rx_port = 0;
   bool active = true; // false: the lane is pruned in this window
   bool reactivated = false; // the edge resumes with the preceding TX samples
-  // Explicit windows supply samples for active edges, noise folding and
+  // Explicit windows supply samples for active edges and for
   // delay history. Indexed GPU inputs already retain history in the TX ring.
   bool needed = true;
 };
@@ -204,8 +205,10 @@ struct ChannelWindow {
 
   std::vector<WindowLane> lanes;
   std::vector<WindowLink> links;
-  // Noise power that pruned lanes add to each RX port, filled by fold() or the GPU launcher.
+  // The manager computes the omitted power when it applies the edge gains.
   std::vector<double> extra_noise_by_row;
+  // Total power at the first absolute AWGN step, indexed by receiving port.
+  std::vector<double> port_noise_by_row;
   std::size_t active_lanes = 0;
 
   // Mean over the node's RX ports of the noise power that pruned lanes add.
@@ -258,6 +261,7 @@ public:
   ChannelUpdateStats update_stats() const;
 
   void configure_pruning(std::optional<double> threshold_db, bool fold_to_awgn);
+  void load_tx_powers(const TopologyConfig& config, const ResolvedTopology& topology);
   bool pruning() const { return prune_threshold_db_.has_value(); }
   bool folding() const { return pruning() && prune_fold_to_awgn_; }
 
@@ -349,10 +353,9 @@ public:
                               const std::vector<SuperpositionInput>& inputs,
                               std::size_t rows, std::size_t length);
 
-  // Adds the power of every pruned lane to its RX port's noise, when noise
-  // folding is on. `inputs` are the inputs given to begin_window, now with
-  // each pruned lane's samples for this window.
-  void fold(ChannelWindow& window, const std::vector<SuperpositionInput>& inputs) const;
+  // Direct callers supply the receiver separately. Validate it and combine
+  // its first absolute noise floor with the omitted power before dispatch.
+  void set_port_noise(ChannelWindow& window, const ModelConfig* rx_model, Backend backend) const;
 
   // The node's last window. Read it on the node's thread, or when no window
   // of the node is open. Throws std::out_of_range for an unknown node.

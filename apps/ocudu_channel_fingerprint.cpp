@@ -119,6 +119,13 @@ int run(int argc, char** argv)
       cfg.runtime.prune_threshold_db = std::stod(v);
     } else if (k == "fold") {
       cfg.runtime.prune_fold_to_awgn = (v == "1");
+      if (cfg.runtime.prune_fold_to_awgn) {
+        // The synthetic source above generates independent, uniform I and Q
+        // in [-1,1). Each component has mean square 1/3.
+        for (auto& device : cfg.devices) {
+          if (!device.tx_mean_power) device.tx_mean_power = 2.0 / 3.0;
+        }
+      }
     } else if (k == "prep_threads") {
       cfg.runtime.cuda_prep_threads = static_cast<std::size_t>(std::stoull(v));
     } else if (k == "cpu_threads") {
@@ -257,7 +264,7 @@ int run(int argc, char** argv)
         continue;
       }
       const std::size_t count = resolve_batch_samples(cfg.runtime, node.sample_rate_hz);
-      const bool need_samples = !proc->indexes_tx_rings(node.id) || channel_state.folding();
+      const bool need_samples = !proc->indexes_tx_rings(node.id);
       auto& [in, storage, rows] = buffers.emplace_back();
       in.resize(incoming.size());
       for (std::size_t k = 0; k != incoming.size(); ++k) {
@@ -276,7 +283,6 @@ int run(int argc, char** argv)
       }
       if (cfg.runtime.cuda_graph_global) {
         auto& w = channel_state.begin_window(node.id, in, rows.size(), count);
-        channel_state.fold(w, in);
         ready.push_back({node.id, w, in, rx_model, node.sample_rate_hz, rows});
         continue;
       }

@@ -199,6 +199,8 @@ void CpuChannelProcessor::prepare(const TopologyConfig& config)
                      .fixed_matrix = link_model != nullptr && link_model->fixed_mimo_declared});
   }
 
+  channel_state_.load_tx_powers(config, resolved);
+
   // M3.4: one mixing matrix per physical link. Built here, from the resolver's
   // per-link lane grouping, so the backend never derives its own view of which
   // lanes belong together.
@@ -253,7 +255,7 @@ void CpuChannelProcessor::apply_chain_to_link(LinkState& state,
                                               std::span<const IqSample> input,
                                               std::span<IqSample> output,
                                               std::uint64_t sample_rate_hz,
-                                              double extra_awgn_noise_power)
+                                              std::optional<double> port_noise_power)
 {
   if (output.size() != input.size()) {
     throw std::runtime_error("apply_chain_to_link input and output sizes must match");
@@ -309,9 +311,9 @@ void CpuChannelProcessor::apply_chain_to_link(LinkState& state,
           const double snr_db = static_cast<double>(live.awgn_snr_db);
           noise_power = estimate_average_power(current) /
                         std::pow(10.0, snr_db / 10.0);
-        } else if (extra_awgn_noise_power > 0.0) {
-          noise_power += extra_awgn_noise_power;
-          extra_awgn_noise_power = 0.0;
+        } else if (port_noise_power) {
+          noise_power = *port_noise_power;
+          port_noise_power.reset();
         }
         const double sigma = std::sqrt(std::max(0.0, noise_power) / 2.0);
         const std::normal_distribution<float>::param_type params(0.0F, static_cast<float>(sigma));
@@ -453,6 +455,7 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
   }
   // Every row is one slot of the same window, so they share a length.
   const std::size_t count = outputs[0].size();
+  if (count) channel_state_.set_port_noise(window, rx_model, Backend::Cpu);
   for (const auto& row : outputs) {
     if (row.size() != count) {
       throw std::runtime_error("CPU superposition output rows have unequal lengths");
@@ -575,7 +578,7 @@ void CpuChannelProcessor::process_window(const std::string& dst_key,
       rx_link.fading.begin_slot();
       refresh_lane_fading(rx_state, *rx_model, count, sample_rate_hz);
       apply_chain_to_link(rx_state, *rx_model, summed, row, sample_rate_hz,
-                          window.extra_noise_by_row[static_cast<std::size_t>(r)]);
+                          window.port_noise_by_row.empty() ? std::nullopt : std::optional{window.port_noise_by_row[r]});
       // A receiver row is not a physical link: no channel update can name it,
       // so it has no update to take and no telemetry to publish. Only its
       // clock moves.

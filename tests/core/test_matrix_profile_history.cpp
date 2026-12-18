@@ -120,12 +120,12 @@ struct Fixture {
     for (auto& row : inputs) std::fill(row.begin(), row.end(), ocg::IqSample{});
   }
 
-  std::vector<ocg::IqBuffer> run()
+  std::vector<ocg::IqBuffer> run(const ocg::ModelConfig* rx_model = nullptr)
   {
     std::vector<ocg::IqBuffer> output(nr, ocg::IqBuffer(8));
     std::vector<std::span<ocg::IqSample>> rows;
     for (auto& row : output) rows.emplace_back(row);
-    ocgtest::run_window(*processor, "rx", lanes, nullptr, 23040000, rows);
+    ocgtest::run_window(*processor, "rx", lanes, rx_model, 23040000, rows);
     return output;
   }
 
@@ -245,19 +245,53 @@ void check_edge_folding(ocg::Backend backend)
   noise.id = "noise";
   noise.chain.push_back({.type = ocg::ModelStepType::Awgn, .params = {{"noise_power", 0.001}}});
   f.config.models.emplace(noise.id, noise);
-  for (auto& device : f.config.devices) device.rx_model = noise.id;
+  for (auto& device : f.config.devices) {
+    device.rx_model = noise.id;
+    device.tx_mean_power = device.id == "tx0" ? 4.0 : 9.0;
+  }
   require(ocg::validate_config(f.config).empty(), "folding fixture must validate");
   f.prepare();
-  for (auto& sample : f.inputs[0]) sample = {2, 0};
-  for (auto& sample : f.inputs[1]) sample = {0, 3};
+  // The instantaneous powers deliberately differ from the configured means.
+  for (auto& sample : f.inputs[0]) sample = {0, 1};
+  for (auto& sample : f.inputs[1]) sample = {0, 0};
   f.matrix.lanes[1].taps[0].gain_db = -20;
   f.matrix.lanes[2].taps[0].gain_db = -30;
   f.apply();
-  f.run();
+  const auto actual = f.run(&f.config.models.at("noise"));
   const auto& window = f.processor->channel_state().window("rx");
   require(window.active_lanes == 2 && std::abs(window.extra_noise_by_row[0] - 0.09) < 1e-8 &&
           std::abs(window.extra_noise_by_row[1] - 0.004) < 1e-8,
           "only the omitted edge contributes noise at each RX port");
+
+  // An explicit caller can omit the configured receiver after validation.
+  // Reporting a folded power without applying it to IQ must fail.
+  auto relative = noise;
+  relative.chain.front().params = {{"snr_db", 15.0}};
+  const ocg::ModelConfig* invalid[] = {nullptr, &relative};
+  for (const auto* model : invalid) {
+    bool rejected = false;
+    try {
+      f.run(model);
+    } catch (const std::exception& e) {
+      rejected = std::string_view(e.what()).find("noise_power") != std::string_view::npos;
+    }
+    require(rejected, "folding silently discarded power without an absolute receiver noise step");
+  }
+
+  // Replay the same realizations with each row's folded power in its floor.
+  f.config.runtime.prune_fold_to_awgn = false;
+  auto& rx = f.config.models.at("noise");
+  for (int r = 0; r < f.nr; ++r) {
+    rx.chain.front().params["noise_power"] = 0.001 + (r == 0 ? 0.09 : 0.004);
+    f.prepare();
+    f.apply();
+    const auto expected = f.run(&rx);
+    for (std::size_t i = 0; i < actual[r].size(); ++i) {
+      require(std::abs(actual[r][i].i - expected[r][i].i) < 1e-6F &&
+              std::abs(actual[r][i].q - expected[r][i].q) < 1e-6F,
+              "folded receiver IQ must match its explicit noise floor");
+    }
+  }
 }
 
 void check_correlated_edge_pruning(ocg::Backend backend)

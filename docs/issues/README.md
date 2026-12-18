@@ -4,6 +4,10 @@
 
 Track confirmed defects, regressions, measured limitations and failed qualification. Search existing open and closed issues before adding a record; update a matching issue rather than duplicating it. Planned or unimplemented features remain in the [design inventory](../development/designs/README.md) unless explicitly tracked as issues.
 
+## Pending publication
+
+- [Receiver noise omitted in direct processor calls](pending-receiver-noise.md) covers CPU and CUDA window processing.
+
 ## Recorded open issues
 
 | GitHub | Local record | Category |
@@ -38,6 +42,7 @@ The initial records cover the documented open failures and evidence limits on th
 :maxdepth: 1
 :hidden:
 
+pending-receiver-noise
 0011-rtx-slot-delays
 0012-spark-periodic-slot-gaps
 0013-spark-cpu-iq-equality

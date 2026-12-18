@@ -24,7 +24,6 @@ void ChannelProcessor::process_superposition(const std::string& dst_key,
   }
   ChannelStateManager& state = channel_state();
   ChannelWindow& window = state.begin_window(dst_key, inputs, outputs.size(), outputs[0].size());
-  state.fold(window, inputs);
   process_window(dst_key, window, inputs, rx_model, sample_rate_hz, outputs);
   state.complete_window(window);
 }
@@ -69,7 +68,7 @@ std::vector<std::string> validate_cpu_support(const TopologyConfig& config)
   // handles every step type at any chain position, so this returns empty for
   // any well-formed topology -- it stays defensive against a future step type
   // that lands on CUDA before the CPU reference catches up.
-  std::vector<std::string> errors;
+  auto errors = validate_noise_config(config);
   if (config.runtime.gpu_launcher()) {
     errors.emplace_back("runtime.cuda_launcher: gpu requires the CUDA backend");
   }
@@ -117,7 +116,7 @@ std::vector<std::string> validate_cuda_support(const TopologyConfig& config)
   // mid-chain intermediate the per-sample kernel never materialises). A
   // leading propagation step is the physically natural order anyway: the
   // signal propagates, then the receiver-side effects (CFO, noise) apply.
-  std::vector<std::string> errors;
+  auto errors = validate_noise_config(config);
   for (const auto& link : config.links) {
     const auto* model = find_model(config, link.model);
     if (model == nullptr) {
@@ -156,7 +155,7 @@ std::vector<std::string> validate_cuda_support(const TopologyConfig& config)
       } else if (!cuda_step_supported(step.type)) {
         errors.emplace_back("CUDA backend does not support receiver model " + rx->id + " step " +
                             to_string(step.type));
-      } else if (step.type == ModelStepType::Awgn && step.params.count("noise_power") == 0) {
+      } else if (step.type == ModelStepType::Awgn && !has_absolute_noise_power(step)) {
         // The sum exists only on the device, and the receiver steps are built
         // on the host before it: the power that snr_db refers to is not known
         // there, and the step would add no noise.

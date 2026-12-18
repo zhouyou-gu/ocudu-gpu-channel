@@ -113,7 +113,6 @@ std::vector<IqSample> relay(const char* path, bool global, std::size_t limit)
               "an unavailable source advanced a receiver");
       if (!length) continue;
       require(w.active_lanes == (n == 0 && (step == 3 || step == 4) ? 0 : 4), "wrong pruning");
-      state.fold(w, r.inputs);
       for (int port = 0; port < 2; ++port) {
         r.output[port].assign(w.length, IqSample{1234, -1234});
         r.rows[port] = r.output[port];

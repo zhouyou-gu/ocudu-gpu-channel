@@ -42,7 +42,11 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
   tap_model.fading_enabled = true;
   tap_model.fading_f_d_max_hz = 7337.0;
 
+  constexpr double mean_power[] = {0.25, 1.5};
   if (fold) {
+    for (auto& device : cfg.devices) {
+      device.tx_mean_power = mean_power[device.id == "b_p1" ? 1 : 0];
+    }
     ModelStep snr;
     snr.type = ModelStepType::Awgn;
     snr.params["snr_db"] = 15;
@@ -105,16 +109,31 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
 
   std::size_t windows = 0, changed = 0;
   std::size_t last_limit = batch;
-  bool last_pruned = false;
-  for (unsigned pass = 0; pass < 6; ++pass) {
-    const bool prune = pass % 2;
-    const auto reply = state.handle_update(prune
+  std::size_t last_active = 4;
+  for (unsigned pass = 0; pass < (fold ? 9u : 6u); ++pass) {
+    const std::size_t active = pass < 6 ? (pass % 2 ? 0 : 4) : (pass == 8 ? 4 : 2);
+    auto update = std::string(pass % 2
         ? R"({"link_id":"b>a:flat","param":"path_loss_db","value":12})"
         : R"({"link_id":"b>a:flat","param":"path_loss_db","value":6})");
+    if (pass >= 6) {
+      // At 12 dB path loss, prune TX 0 at both ports, then both inputs
+      // at RX 1 without changing the active count. Finally restore all.
+      update = R"({"type":"matrix_profile_swap","link_id":"b>a:flat","nt":2,"nr":2,"lanes":[)";
+      for (const auto& input : inputs) {
+        const bool omit = pass == 6 ? input.tx_port == 0 : pass == 7 && input.rx_port == 1;
+        update += R"({"rx_port":)" + std::to_string(input.rx_port) +
+                  R"(,"tx_port":)" + std::to_string(input.tx_port) +
+                  R"(,"taps":[{"delay_samples":0.5,"gain_db":)" + (omit ? "0" : "6") +
+                  R"(,"phase_rad":0}]},)";
+      }
+      update.pop_back();
+      update += "]}";
+    }
+    const auto reply = state.handle_update(update);
     require(reply.find("\"ok\":true") != std::string::npos, "channel update rejected");
     // Exercise stable windows, same-grid length changes, grid changes,
     // and pruning or reactivation without a length change.
-    for (std::size_t length : {769, 769, 1, 257, 258, 550, 769, 769}) {
+    for (std::size_t length : {769, 769, 1, 33, 63, 64, 65, 257, 258, 550, 769, 769}) {
       if (pass == 0 && windows == 1) {
         // A gain change alters IQ data but keeps all four edges active.
         const auto gain = state.handle_update(R"({"link_id":"b>a:flat","param":"path_loss_db","value":8,"take_effect_at_slot":2})");
@@ -142,7 +161,7 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
       auto& w = state.begin_window("a", inputs, 2);
       require(w.start == start && w.length == ((graph || device_launch) && !limited ? batch : length),
               "wrong output reservation");
-      require(w.active_lanes == (prune ? 0 : 4), "wrong active edge set");
+      require(w.active_lanes == active, "wrong active edge set");
       if (windows == 1 || windows == 2) {
         require(w.links.front().outcome.values_changed == (windows == 2),
                 "a pending update crossed its target window boundary");
@@ -152,33 +171,56 @@ std::vector<IqSample> relay(const char* path, bool graph, bool device_launch = f
         require(w.available[first] == length + 1 && w.available[1 - first] == length + limited,
                 "wrong TX availability snapshot");
       }
-      if (fold && !device_launch) {
-        for (auto& input : inputs) {
-          input.samples = prune ? rings[input.tx_port].view(start, w.length) : std::span<const IqSample>{};
-        }
+      // No host IQ spans or device results exist when the manager folds the
+      // new gains, even for the first window of a changed active edge set.
+      double expected_power[2]{};
+      for (std::size_t k = 0; fold && k < inputs.size(); ++k) {
+        const auto& lane = w.lanes[k];
+        if (lane.active) continue;
+        expected_power[inputs[k].rx_port] += mean_power[inputs[k].tx_port] *
+                                            lane.state->link->lane_gain[lane.state->lane_index];
       }
-      state.fold(w, inputs);
-      if (device_launch) require(w.mean_extra_noise() == 0, "host measured unselected samples");
+      for (int r = 0; r < 2; ++r) {
+        require(std::abs(w.extra_noise_by_row[r] - expected_power[r]) < 1e-14,
+                "the manager did not apply the current gains before dispatch");
+      }
       const auto reservation = w.length;
       const IqSample guard{1234, -1234};
       std::vector<IqSample> output[2];
       for (auto& row : output) row.assign(w.length, guard);
       std::span<IqSample> rows[] = {output[0], output[1]};
       const auto before = proc->launcher_stats("a");
+      if (device_launch && !active && last_active) {
+        auto relative = *noise;
+        relative.chain.front().params = {{"snr_db", 15.0}};
+        bool rejected = false;
+        try {
+          proc->process_window("a", w, inputs, fold ? nullptr : &relative, 23040000, rows);
+        } catch (const std::exception& e) {
+          rejected = std::string(e.what()).find("noise_power") != std::string::npos;
+        }
+        require(rejected && proc->launcher_stats("a").completed_windows == before.completed_windows,
+                fold ? "indexed folding ran without a receiver noise step"
+                     : "CUDA silently accepted an SNR-only receiver without a power reference");
+      }
       proc->process_window("a", w, inputs, noise, 23040000, rows);
       ++windows;
-      if (fold && prune) require(w.mean_extra_noise() > 0, "missing folded power for GPU window");
+      for (int r = 0; r < 2; ++r) {
+        const double floor = noise->chain.front().params.at("noise_power");
+        require(std::abs(w.port_noise_by_row.at(r) - (floor + expected_power[r])) < 1e-14,
+                "incorrect port power after the receiver launch");
+      }
       // Availability changes alone leave the launch arguments unchanged.
       if (device_launch) {
         const auto after = proc->launcher_stats("a");
-        if (windows == 1 || last_limit != reservation || last_pruned != prune) ++changed;
+        if (windows == 1 || last_limit != reservation || last_active != active) ++changed;
         require(after.updated_windows == changed, "unexpected launch update on a stable window");
-        if (windows > 1 && last_limit == reservation && last_pruned == prune) {
+        if (windows > 1 && last_limit == reservation && last_active == active) {
           require(after.kernel_edits == before.kernel_edits, "GPU-selected count changed host arguments");
         }
       }
       last_limit = reservation;
-      last_pruned = prune;
+      last_active = active;
       require(w.length == length, "wrong common sample count");
       const auto expected = graph ? (length + limit - 1) / limit : 0;
       require(w.gpu_iterations == (device_launch ? 1 : expected) && proc->last_timings().cuda_graph_iterations == expected,
@@ -215,6 +257,13 @@ int main(int argc, char** argv)
   if (!gpu.ok || gpu.runtime_version < (argc == 3 ? 12080 : 12040)) return 77;
   try {
     const bool device_launch = argc == 3 && std::string(argv[2]) == "launcher";
+    if (device_launch) {
+      const auto fixed = relay(argv[1], false, false, false);
+      const auto indexed = relay(argv[1], false, true, false);
+      require(fixed.size() == indexed.size() &&
+              std::memcmp(fixed.data(), indexed.data(), fixed.size() * sizeof(ocg::IqSample)) == 0,
+              "fixed receiver noise changed with GPU window selection");
+    }
     const auto reference = relay(argv[1], false, false, device_launch);
     const auto graph = relay(argv[1], !device_launch, device_launch, device_launch);
     require(reference.size() == graph.size() && !graph.empty(), "output lengths differ");

@@ -1,23 +1,15 @@
 #pragma once
 
 #include "ocudu_gpu_channel/config.h"
-#include "ocudu_gpu_channel/iq.h"
 #include "ocudu_gpu_channel/mutable_params.h"
 #include "ocudu_gpu_channel/runtime_control.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
-#include <span>
 #include <vector>
 
 namespace ocg {
-
-// Number of evenly-spaced IQ samples used to estimate a pruned TX port's
-// instantaneous power when `runtime.prune_fold_to_awgn` is enabled. Kept small
-// so host overhead stays negligible while still tracking silent slots (e.g.
-// TDD UL/idle) and differing radio transmit scales without a fixed constant.
-constexpr std::size_t kPrunePowerProbes = 64;
 
 inline double db_to_power(double db)
 {
@@ -142,32 +134,6 @@ inline double link_gain_db(const std::vector<LaneGainModel>& lanes,
     max_row_gain = std::max(max_row_gain, gain);
   }
   return power_to_db(max_row_gain);
-}
-
-// Deterministic uniform-stride power estimate for `prune_fold_to_awgn`.
-inline double estimate_tx_power_subsampled(std::span<const IqSample> samples)
-{
-  const std::size_t n = samples.size();
-  if (n == 0) {
-    return 0.0;
-  }
-  const std::size_t probes = std::min(n, kPrunePowerProbes);
-  double sum = 0.0;
-  if (probes == n) {
-    for (std::size_t i = 0; i != n; ++i) {
-      const double si = samples[i].i;
-      const double sq = samples[i].q;
-      sum += si * si + sq * sq;
-    }
-  } else {
-    for (std::size_t p = 0; p != probes; ++p) {
-      const std::size_t idx = (p * n) / probes;
-      const double si = samples[idx].i;
-      const double sq = samples[idx].q;
-      sum += si * si + sq * sq;
-    }
-  }
-  return sum / static_cast<double>(probes);
 }
 
 } // namespace ocg

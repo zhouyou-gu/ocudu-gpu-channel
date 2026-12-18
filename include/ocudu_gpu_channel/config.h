@@ -202,6 +202,9 @@ struct DeviceConfig {
   // transmit gaps with one large zero payload, so a UE needs a deep ring
   // while a live-radio source should keep a shallow one (ring = latency).
   std::size_t tx_queue_samples = 0;
+  // Mean I^2 + Q^2 before tx_scale_db. Required for transmitting ports
+  // when folding pruned edges into receiver noise.
+  std::optional<double> tx_mean_power;
 };
 
 // A RadioNode: the owner of a common sample epoch and, from M1 onward, of the
@@ -534,6 +537,9 @@ void expand_fixed_mimo_models(TopologyConfig& config);
 
 TopologyConfig load_config_file(const std::string& path);
 std::vector<std::string> validate_config(const TopologyConfig& config);
+// Shared by the YAML loader and callers constructing a processor directly.
+std::vector<std::string> validate_noise_config(const TopologyConfig& config);
+bool has_absolute_noise_power(const ModelStep& step);
 
 // Composes the two delay knobs — the source device's tx_timing_offset_samples
 // (per-endpoint constant TX-start-time offset) and the link's

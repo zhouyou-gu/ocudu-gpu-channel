@@ -5,6 +5,7 @@
 #include "ocudu_gpu_channel/processing.h"
 
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <stdexcept>
 
@@ -13,8 +14,26 @@ namespace ocg {
 void ChannelStateManager::configure_pruning(std::optional<double> threshold_db,
                                             bool fold_to_awgn)
 {
+  if (threshold_db && !std::isfinite(*threshold_db)) {
+    throw std::invalid_argument("runtime.prune_threshold_db must be finite");
+  }
+  if (fold_to_awgn && !threshold_db) {
+    throw std::invalid_argument("runtime.prune_fold_to_awgn requires runtime.prune_threshold_db");
+  }
   prune_threshold_db_ = threshold_db;
   prune_fold_to_awgn_ = fold_to_awgn;
+}
+
+void ChannelStateManager::load_tx_powers(const TopologyConfig& config, const ResolvedTopology& topology)
+{
+  if (!folding()) return;
+  for (const auto& lane : topology.lanes) {
+    const auto* tx = find_device(config, lane.src_device);
+    if (!tx || !tx->tx_mean_power || !std::isfinite(*tx->tx_mean_power) || *tx->tx_mean_power < 0.0) {
+      throw std::invalid_argument("TX port " + lane.src_device + " requires finite, nonnegative tx_mean_power");
+    }
+    lanes_.at(lane.key).tx_mean_power = tx->tx_mean_power;
+  }
 }
 
 LaneChannelState& ChannelStateManager::register_lane(const std::string& lane_key,
@@ -173,18 +192,12 @@ void ChannelStateManager::serve_receiver(ChannelProcessor& processor, const std:
     if (!io.reserve(w.start, w.length)) break;
     // A channel update received during backpressure belongs to this boundary.
     open_window(w, inputs, outputs.size());
-    // With indexed device selection the GPU also measures pruned inputs.
-    // The reservation may extend past the available IQ on any TX ring.
-    if (!indexed || (folding() && w.available.empty())) {
+    if (!indexed) {
       for (std::size_t k = 0; k < inputs.size(); ++k) {
-        const auto& lane = w.lanes[k];
         inputs[k].samples = {};
-        if (lane.needed && (!indexed || !lane.active)) {
-          inputs[k].samples = io.read(k, w.start, w.length);
-        }
+        if (w.lanes[k].needed) inputs[k].samples = io.read(k, w.start, w.length);
       }
     }
-    if (w.available.empty()) fold(w, inputs);
     io.processing();
     processor.process_window(node, w, inputs, rx_model, rate, outputs);
     io.processed();
@@ -284,6 +297,7 @@ void ChannelStateManager::open_window(ChannelWindow& window,
   window.lanes.clear();
   window.links.clear();
   window.extra_noise_by_row.assign(rows, 0.0);
+  window.port_noise_by_row.clear();
   window.active_lanes = 0;
 
   // One pass per link, at the link's first lane: a pending update takes effect
@@ -358,29 +372,42 @@ void ChannelStateManager::open_window(ChannelWindow& window,
       }
       lane.active = state.prune_active;
     }
-    lane.needed = lane.active || folding() || state.through_delay != 0;
+    lane.needed = lane.active || state.through_delay != 0;
     if (lane.active) {
       ++link.runtime->active_lanes;
       ++window.active_lanes;
+    } else if (folding()) {
+      // Use the gain that determined this edge's pruning decision. The
+      // configured TX power is independent of the selected IQ interval.
+      const auto gain = link.runtime->lane_gain[static_cast<std::size_t>(state.lane_index)];
+      window.extra_noise_by_row[static_cast<std::size_t>(lane.rx_port)] += state.tx_mean_power.value() * gain;
     }
   }
 }
 
-void ChannelStateManager::fold(ChannelWindow& window,
-                               const std::vector<SuperpositionInput>& inputs) const
+void ChannelStateManager::set_port_noise(ChannelWindow& window, const ModelConfig* rx_model,
+                                         Backend backend) const
 {
-  if (!folding() || !window.available.empty()) {
-    return;
-  }
-  for (std::size_t k = 0; k != window.lanes.size(); ++k) {
-    const WindowLane& lane = window.lanes[k];
-    if (lane.active) {
-      continue;
+  std::optional<double> floor;
+  if (rx_model) {
+    for (const auto& step : rx_model->chain) {
+      if (step.type != ModelStepType::Awgn) continue;
+      if (has_absolute_noise_power(step)) {
+        if (!floor) floor = step.params.at("noise_power");
+      } else if (backend == Backend::Cuda || step.params.count("noise_power")) {
+        throw std::invalid_argument("receiver AWGN requires a finite, nonnegative noise_power");
+      }
     }
-    const double tx_power = estimate_tx_power_subsampled(inputs[k].samples);
-    const double lane_gain =
-        lane.state->link->lane_gain[static_cast<std::size_t>(lane.state->lane_index)];
-    window.extra_noise_by_row[static_cast<std::size_t>(lane.rx_port)] += tx_power * lane_gain;
+  }
+  if (folding() && !floor) {
+    throw std::invalid_argument("prune_fold_to_awgn requires a receiver AWGN step with explicit noise_power");
+  }
+  window.port_noise_by_row.clear();
+  if (!floor) return;
+  for (double extra : window.extra_noise_by_row) {
+    const double total = *floor + extra;
+    if (!std::isfinite(total)) throw std::invalid_argument("nonfinite receiver noise power");
+    window.port_noise_by_row.push_back(total);
   }
 }
 

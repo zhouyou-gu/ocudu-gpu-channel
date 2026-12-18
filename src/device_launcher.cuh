@@ -3,7 +3,6 @@
 #include "ocudu_gpu_channel/channel_state.h"
 #include "ocudu_gpu_channel/processing.h"
 #include "device_steps.cuh"
-#include "ocudu_gpu_channel/interference_pruning.h"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda/atomic>
@@ -16,15 +15,13 @@
 namespace ocg {
 namespace {
 
-// Power-dependent noise uses only the samples selected by the GPU. The
-// active-edge SNR term is affine in TX power. Folded power is accumulated
-// separately per RX port and added to its first absolute noise step.
-struct WindowPower {
-  enum Kind { Fold, Receiver, Snr } kind;
-  std::size_t source, row;
+// Only SNR-based noise on active edges needs a power measurement before
+// edge processing. The noise power is affine in the selected TX power.
+struct SnrPower {
+  std::size_t source;
   double factor, base;
   GpuStep* step;
-  bool operator==(const WindowPower&) const = default;
+  bool operator==(const SnrPower&) const = default;
 };
 
 #if CUDART_VERSION >= 12080
@@ -36,9 +33,9 @@ enum : unsigned { idle = 0, ready = 1, indexed_request = 1u << 31,
 struct IndexedWindow {
   std::uint64_t start, limit;
   const DeviceTxRing* rings;
-  const WindowPower* power;
-  std::size_t tasks;
-  // One available count per source follows. The power table persists across windows.
+  const SnrPower* snr;
+  std::size_t snr_count;
+  // One available count per source follows.
 };
 
 struct WindowRequest {
@@ -73,41 +70,28 @@ __host__ __device__ constexpr std::size_t edit_size(std::size_t bytes)
   return sizeof(KernelEdit) + (bytes + alignment - 1) / alignment * alignment;
 }
 
-// Complete all data-dependent parameters on the device before the tail
-// launch. Ring prefixes make even a wrapping input contiguous.
-__device__ void select_and_measure(LaunchSlot* slot, const IndexedWindow& w,
-                                   std::size_t sources, std::size_t rows)
+__device__ std::uint64_t select_window(const IndexedWindow& w, std::size_t sources)
 {
   const auto* available = reinterpret_cast<const std::size_t*>(&w + 1);
   auto length = w.limit;
   for (std::size_t s = 0; s < sources; ++s) {
     if (available[s] < length) length = available[s];
   }
-  slot->status.length = length;
-  if (!length || !w.tasks) return;
-  auto* folded = reinterpret_cast<double*>(slot + 1);
-  for (std::size_t r = 0; r < rows; ++r) folded[r] = 0;
-  for (std::size_t k = 0; k < w.tasks; ++k) {
-    const auto& task = w.power[k];
+  return length;
+}
+
+__device__ void apply_edge_snr(const IndexedWindow& w, std::uint64_t length)
+{
+  for (std::size_t k = 0; k < w.snr_count; ++k) {
+    const auto& task = w.snr[k];
+    const auto ring = w.rings[task.source];
+    const auto* data = ring.data + w.start % ring.capacity;
     double power = 0;
-    if (task.kind == WindowPower::Receiver) {
-      power = folded[task.row];
-    } else {
-      const auto ring = w.rings[task.source];
-      const auto* data = ring.data + w.start % ring.capacity;
-      const auto probes = task.kind == WindowPower::Fold && length > kPrunePowerProbes
-                              ? kPrunePowerProbes : length;
-      for (std::size_t j = 0; j < probes; ++j) {
-        const auto x = data[probes == length ? j : (j * length) / probes];
-        const double i = x.i, q = x.q;
-        power += i * i + q * q;
-      }
-      power = power / probes * task.factor;
-      if (task.kind == WindowPower::Fold) {
-        folded[task.row] += power;
-        continue;
-      }
+    for (std::size_t j = 0; j < length; ++j) {
+      const double i = data[j].i, q = data[j].q;
+      power += i * i + q * q;
     }
+    power = power / length * task.factor;
     task.step->a = static_cast<float>(sqrt((task.base + power) * 0.5));
   }
 }
@@ -115,7 +99,7 @@ __device__ void select_and_measure(LaunchSlot* slot, const IndexedWindow& w,
 // The controller executes first at startup and then as the tail of every
 // work graph. Re-entry is the completion boundary for all ports of a node.
 __global__ void receiver_launcher(LaunchSlot* slot, const unsigned char* edits, cudaGraphExec_t work,
-                                  std::size_t sources, std::size_t rows)
+                                  std::size_t sources)
 {
   cuda::atomic_ref<unsigned, cuda::thread_scope_system> signal(slot->signal);
   if (slot->pending) {
@@ -163,10 +147,12 @@ __global__ void receiver_launcher(LaunchSlot* slot, const unsigned char* edits, 
     edits += edit_size(edit.bytes);
   }
   if (!err && indexed) {
-    select_and_measure(slot, *reinterpret_cast<const IndexedWindow*>(edits), sources, rows);
+    const auto& window = *reinterpret_cast<const IndexedWindow*>(edits);
+    slot->status.length = select_window(window, sources);
     // The broker admits only positive snapshots. Never execute stale work
     // on an invalid publication.
     if (!slot->status.length) err = cudaErrorInvalidValue;
+    else if (window.snr_count) apply_edge_snr(window, slot->status.length);
   }
   if (!err) err = cudaGraphLaunch(work, cudaStreamGraphTailLaunch);
   if (!err) err = cudaGraphLaunch(cudaGetCurrentGraphExec(), cudaStreamGraphTailLaunch);
@@ -187,16 +173,17 @@ class DeviceLauncher final : public WindowSelector {
     bool enabled = true;
   };
   std::vector<Layout> layouts_;
-  std::size_t capacity_ = 0, used_ = 0, index_ = 0, sources_ = 0, rows_ = 0;
+  std::size_t capacity_ = 0, used_ = 0, index_ = 0, sources_ = 0;
   unsigned edits_ = 0;
   cudaStream_t io_ = nullptr, loop_ = nullptr;
   cudaGraph_t work_ = nullptr, control_ = nullptr;
   cudaGraphExec_t work_exec_ = nullptr, control_exec_ = nullptr;
   cudaGraphNode_t last_ = nullptr;
   unsigned char *host_ = nullptr, *commands_ = nullptr;
-  WindowPower* power_ = nullptr;
-  std::vector<WindowPower> published_power_;
-  std::size_t power_capacity_ = 0;
+  // Active edge SNR steps are independent of receiver noise folding.
+  SnrPower* snr_ = nullptr;
+  std::size_t snr_capacity_ = 0;
+  std::vector<SnrPower> published_snr_;
   LaunchSlot* slot_ = nullptr;
   LaunchStatus* result_ = nullptr;
   LauncherStats stats_;
@@ -315,8 +302,7 @@ public:
   }
 
   template<class Describe>
-  void prepare(cudaStream_t io, std::size_t sources, std::size_t rows,
-               std::size_t power_capacity, Describe describe)
+  void prepare(cudaStream_t io, std::size_t sources, std::size_t snr_capacity, Describe describe)
   {
     io_ = io;
     int priority;
@@ -325,23 +311,22 @@ public:
     check(cudaGraphCreate(&work_, 0), "create receiver graph");
     describe();
     sources_ = sources;
-    rows_ = rows;
     capacity_ += sizeof(IndexedWindow) + sources * sizeof(std::size_t);
-    power_capacity_ = power_capacity;
-    published_power_.reserve(power_capacity);
     check(cudaMallocHost(&host_, capacity_), "allocate host graph edits");
     std::memset(host_, 0, capacity_);
-    check(cudaMalloc(&commands_, capacity_ + power_capacity * sizeof(WindowPower)), "allocate device graph edits");
-    power_ = reinterpret_cast<WindowPower*>(commands_ + capacity_);
-    check(cudaMallocHost(&result_, sizeof(LaunchStatus) + rows * sizeof(double)), "allocate launch result");
-    check(cudaMalloc(&slot_, sizeof(LaunchSlot) + rows * sizeof(double)), "allocate launch slot");
+    snr_capacity_ = snr_capacity;
+    published_snr_.reserve(snr_capacity);
+    check(cudaMalloc(&commands_, capacity_ + snr_capacity * sizeof(SnrPower)), "allocate device graph edits");
+    snr_ = reinterpret_cast<SnrPower*>(commands_ + capacity_);
+    check(cudaMallocHost(&result_, sizeof(LaunchStatus)), "allocate launch result");
+    check(cudaMalloc(&slot_, sizeof(LaunchSlot)), "allocate launch slot");
     check(cudaMemsetAsync(slot_, 0, sizeof(LaunchSlot), loop_), "clear launch slot");
     constexpr auto flags = cudaGraphInstantiateFlagDeviceLaunch;
     check(cudaGraphInstantiate(&work_exec_, work_, flags), "instantiate receiver graph");
     check(cudaGraphUpload(work_exec_, loop_), "upload receiver graph");
 
     check(cudaGraphCreate(&control_, 0), "create launcher graph");
-    void* args[] = {&slot_, &commands_, &work_exec_, &sources_, &rows_};
+    void* args[] = {&slot_, &commands_, &work_exec_, &sources_};
     cudaKernelNodeParams p{};
     p.func = reinterpret_cast<void*>(receiver_launcher);
     p.gridDim = p.blockDim = dim3(1);
@@ -387,29 +372,23 @@ public:
 
   const std::uint64_t* selected_count() const { return &slot_->status.length; }
 
-  // Publish the channel-dependent table only on change. The receiver
-  // stream orders this copy before the next input publication. The table
-  // remains immutable until all ports have completed that window.
-  void publish_power(std::span<const WindowPower> tasks)
-  {
-    if (std::equal(tasks.begin(), tasks.end(), published_power_.begin(), published_power_.end())) return;
-    if (tasks.size() > power_capacity_) throw std::logic_error("receiver power table capacity exceeded");
-    published_power_.assign(tasks.begin(), tasks.end());
-    if (!tasks.empty()) {
-      check(cudaMemcpyAsync(power_, published_power_.data(), tasks.size_bytes(), cudaMemcpyHostToDevice, io_),
-            "publish receiver power table");
-    }
-  }
-
-  void submit(const ChannelWindow& window, const DeviceTxRing* rings)
+  void submit(const ChannelWindow& window, const DeviceTxRing* rings, std::span<const SnrPower> snr)
   {
     const bool indexed = !window.available.empty();
     if (indexed) {
+      if (snr.size() > snr_capacity_) throw std::logic_error("edge SNR table capacity exceeded");
+      if (!std::equal(snr.begin(), snr.end(), published_snr_.begin(), published_snr_.end())) {
+        published_snr_.assign(snr.begin(), snr.end());
+        if (!snr.empty()) {
+          check(cudaMemcpyAsync(snr_, published_snr_.data(), snr.size_bytes(), cudaMemcpyHostToDevice, io_),
+                "publish active edge SNR steps");
+        }
+      }
       const auto bytes = sizeof(IndexedWindow) + sources_ * sizeof(std::size_t);
       if (!rings || window.available.size() != sources_ || bytes > capacity_ - used_) {
         throw std::logic_error("invalid indexed receiver publication");
       }
-      auto* request = new (host_ + used_) IndexedWindow{window.start, window.length, rings, power_, published_power_.size()};
+      auto* request = new (host_ + used_) IndexedWindow{window.start, window.length, rings, snr_, snr.size()};
       auto* counts = reinterpret_cast<std::size_t*>(request + 1);
       std::memcpy(counts, window.available.data(), sources_ * sizeof(*counts));
       used_ += bytes;
@@ -431,10 +410,6 @@ public:
     check(cuStreamWaitValue32(io_, signal(), idle, CU_STREAM_WAIT_VALUE_EQ), "order receiver output");
     check(cudaMemcpyAsync(result_, &slot_->status, sizeof(LaunchStatus), cudaMemcpyDeviceToHost, io_),
           "read launch status");
-    if (indexed && !published_power_.empty()) {
-      check(cudaMemcpyAsync(result_ + 1, slot_ + 1, rows_ * sizeof(double), cudaMemcpyDeviceToHost, io_),
-            "read folded power for telemetry");
-    }
   }
 
   std::size_t completed_length(std::size_t limit) const
@@ -456,7 +431,6 @@ public:
     if (!window.available.empty()) {
       window.length = completed_length(window.length);
       ++stats_.selected_windows;
-      if (!published_power_.empty()) std::memcpy(window.extra_noise_by_row.data(), result_ + 1, rows_ * sizeof(double));
     }
   }
 
@@ -473,7 +447,7 @@ public:
 #else
 class DeviceLauncher final : public WindowSelector {
 public:
-  template<class Describe> void prepare(cudaStream_t, std::size_t, std::size_t, std::size_t, Describe)
+  template<class Describe> void prepare(cudaStream_t, std::size_t, std::size_t, Describe)
   {
     throw std::runtime_error("runtime.cuda_launcher: gpu requires CUDA Toolkit 12.8 or later");
   }
@@ -484,8 +458,7 @@ public:
   template<class Describe> void reconfigure(Describe) {}
   template<class... Args> void kernel(Args...) {}
   const std::uint64_t* selected_count() const { return nullptr; }
-  void publish_power(std::span<const WindowPower>) {}
-  void submit(const ChannelWindow&, const DeviceTxRing*) {}
+  void submit(const ChannelWindow&, const DeviceTxRing*, std::span<const SnrPower>) {}
   std::size_t completed_length(std::size_t) const { return 0; }
   void complete(ChannelWindow&) {}
   LauncherStats stats() const { return {}; }

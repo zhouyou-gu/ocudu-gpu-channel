@@ -199,6 +199,8 @@ void apply_device(DeviceConfig& device, const std::string& key, const std::strin
     device.rx_carrier = value;
   } else if (key == "tx_timing_offset_samples") {
     device.tx_timing_offset_samples = parse_double(value, key);
+  } else if (key == "tx_mean_power") {
+    device.tx_mean_power = parse_double(value, key);
   } else if (key == "tx_scale_db") {
     device.tx_scale_db = parse_double(value, key);
   } else if (key == "tx_queue_samples") {
@@ -793,9 +795,60 @@ TopologyConfig load_config_file(const std::string& path)
   return config;
 }
 
-std::vector<std::string> validate_config(const TopologyConfig& config)
+bool has_absolute_noise_power(const ModelStep& step)
+{
+  if (step.type != ModelStepType::Awgn) return false;
+  const auto power = step.params.find("noise_power");
+  return power != step.params.end() && std::isfinite(power->second) && power->second >= 0.0;
+}
+
+std::vector<std::string> validate_noise_config(const TopologyConfig& config)
 {
   std::vector<std::string> errors;
+  for (const auto& [id, model] : config.models) {
+    for (const auto& step : model.chain) {
+      if (step.type != ModelStepType::Awgn) continue;
+      for (const auto& [key, value] : step.params) {
+        if (!std::isfinite(value)) {
+          errors.emplace_back("model " + id + " " + key + " must be finite");
+        } else if (key == "noise_power" && value < 0.0) {
+          errors.emplace_back("model " + id + " noise_power must be non-negative");
+        }
+      }
+    }
+  }
+  for (const auto& device : config.devices) {
+    if (device.tx_mean_power) {
+      if (!std::isfinite(*device.tx_mean_power) || *device.tx_mean_power < 0.0) {
+        errors.emplace_back("device " + device.id + " tx_mean_power must be finite and non-negative");
+      }
+    } else if (config.runtime.prune_fold_to_awgn) {
+      const bool transmits = config.radio_nodes.empty() ||
+          std::any_of(config.radio_nodes.begin(), config.radio_nodes.end(), [&](const auto& node) {
+            return std::find(node.tx_ports.begin(), node.tx_ports.end(), device.id) != node.tx_ports.end();
+          });
+      if (transmits) {
+        errors.emplace_back("TX port " + device.id + " requires tx_mean_power when runtime.prune_fold_to_awgn is true");
+      }
+    }
+  }
+  if (!config.runtime.prune_fold_to_awgn) return errors;
+  if (!config.runtime.prune_threshold_db) {
+    errors.emplace_back("runtime.prune_fold_to_awgn requires runtime.prune_threshold_db");
+  }
+  for (const auto& device : config.devices) {
+    const auto* rx = device.rx_model.empty() ? nullptr : find_model(config, device.rx_model);
+    if (!rx || !std::any_of(rx->chain.begin(), rx->chain.end(), has_absolute_noise_power)) {
+      errors.emplace_back("device " + device.id +
+                          " requires an rx_model with explicit noise_power awgn when runtime.prune_fold_to_awgn is true");
+    }
+  }
+  return errors;
+}
+
+std::vector<std::string> validate_config(const TopologyConfig& config)
+{
+  auto errors = validate_noise_config(config);
   if (config.runtime.queue_samples == 0) {
     errors.emplace_back("runtime.queue_samples must be greater than zero");
   }
@@ -818,9 +871,6 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
   }
   if (config.runtime.prune_threshold_db.has_value() && !std::isfinite(*config.runtime.prune_threshold_db)) {
     errors.emplace_back("runtime.prune_threshold_db must be a finite number of dB");
-  }
-  if (config.runtime.prune_fold_to_awgn && !config.runtime.prune_threshold_db.has_value()) {
-    errors.emplace_back("runtime.prune_fold_to_awgn requires runtime.prune_threshold_db");
   }
   if (config.runtime.gpu_launcher()) {
     if (config.runtime.backend != Backend::Cuda) {
@@ -1126,24 +1176,6 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
     }
     if (!is_destination) {
       errors.emplace_back("device " + device.id + " is not the destination of any link");
-    } else if (config.runtime.prune_fold_to_awgn) {
-      const auto* rx = device.rx_model.empty() ? nullptr : find_model(config, device.rx_model);
-      bool has_explicit_noise = false;
-      if (rx != nullptr) {
-        for (const auto& step : rx->chain) {
-          if (step.type == ModelStepType::Awgn) {
-            auto it = step.params.find("noise_power");
-            if (it != step.params.end() && std::isfinite(it->second) && it->second >= 0.0) {
-              has_explicit_noise = true;
-              break;
-            }
-          }
-        }
-      }
-      if (!has_explicit_noise) {
-        errors.emplace_back("device " + device.id +
-                            " requires an rx_model with explicit noise_power awgn when runtime.prune_fold_to_awgn is true");
-      }
     }
   }
 
@@ -1406,10 +1438,6 @@ std::vector<std::string> validate_config(const TopologyConfig& config)
       auto delay_it = step.params.find("delay_samples");
       if (delay_it != step.params.end() && delay_it->second < 0.0) {
         errors.emplace_back("model " + model_id + " delay_samples must be non-negative");
-      }
-      auto noise_it = step.params.find("noise_power");
-      if (noise_it != step.params.end() && noise_it->second < 0.0) {
-        errors.emplace_back("model " + model_id + " noise_power must be non-negative");
       }
       if (step.type == ModelStepType::Gain) {
         auto gain_it = step.params.find("gain_db");

@@ -73,8 +73,8 @@ struct ProcessorTimings {
 struct SuperpositionInput {
   std::string link_key;
   const ModelConfig* model = nullptr;
-  // Indexed GPU inputs only need a host span for noise folding. Explicit
-  // inputs supply delayed edges even while pruned, to preserve TX history.
+  // Indexed GPU inputs use the TX ring. Explicit windows supply delayed
+  // edges even while pruned, to preserve TX history.
   std::span<const IqSample> samples;
   // Which output row this lane accumulates into: the destination radio's
   // RX-port index. Every lane with the same rx_port sums into the same row.
@@ -137,23 +137,21 @@ public:
 
   // Process one window with one output row per RX port. Each input lane
   // contributes to the row selected by rx_port. All rows have the same
-  // length. A receiver model, when supplied, applies once per row.
+  // length. A receiver model, when supplied, applies once per row. Folding
+  // requires a receiver model with an explicit AWGN noise_power on every call.
   //
   // Clients that know the window length use this entry point. The broker
-  // requests a window from the manager's clocks and invokes begin_window,
-  // fold, process_window and complete_window separately.
+  // reserves output space before the manager publishes due changes.
   void process_superposition(const std::string& dst_key,
                              const std::vector<SuperpositionInput>& inputs,
                              const ModelConfig* rx_model,
                              std::uint64_t sample_rate_hz,
                              std::span<std::span<IqSample>> outputs);
 
-  // The backend's part of a window: shapes every active lane of `window`
-  // through its model, sums the lanes per RX port, and applies the receiver
-  // model with the noise that pruned lanes added. `window` is what the channel
-  // state manager's begin_window returned for `inputs`, after fold. The
-  // backend records the completed length and iteration count for GPU
-  // selection. The manager advances the node clock after processing.
+  // The backend processes active edges, sums them by RX port and applies
+  // each receiver model with the port powers computed by the manager.
+  // The manager advances the node clock by the
+  // completed count after processing.
   virtual void process_window(const std::string& dst_key,
                               ChannelWindow& window,
                               const std::vector<SuperpositionInput>& inputs,

@@ -12,6 +12,7 @@
 #include <array>
 #include <complex>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -135,7 +136,7 @@ private:
                            std::span<const IqSample> input,
                            std::span<IqSample> output,
                            std::uint64_t sample_rate_hz,
-                           double extra_awgn_noise_power = 0.0);
+                           std::optional<double> port_noise_power = std::nullopt);
 
   std::unordered_map<std::string, LinkState> states_;
   // Channel-like state of the receiver-model rows, keyed like `states_`.

@@ -23,7 +23,7 @@ Use space-indented block-style YAML as in the runnable example below. Flow mappi
 | `pacing` | `true` | Boolean; throttle producers to sample rate. Hardware-clocked workflows explicitly choose their setting |
 | `pacing_recovery_ppm` | `10000` | Integer 0–10000; maximum sustained recovery above nominal in parts per million (10000 = 1%). Zero prevents sustained acceleration; elapsed clock delay is retained. Immediate release credit remains one batch |
 | `prune_threshold_db` | Unset (`off`) | Each TX/RX port pair has its own decision. An edge contributes to the port sum at or above this gain in dB. A lower gain prunes the edge. The receiver still waits for the source samples. Unset keeps all edges active. |
-| `prune_fold_to_awgn` | `false` | Boolean; add estimated received power of pruned lanes to each RX port's explicit `noise_power` receiver model AWGN variance; requires `prune_threshold_db` and an explicit `noise_power` `rx_model` on every receiving port |
+| `prune_fold_to_awgn` | `false` | Add estimated interference to receiver AWGN. Requires `prune_threshold_db`, `tx_mean_power` on each TX port and an explicit AWGN `noise_power` on each RX port. |
 
 ## Devices, radio nodes and edges
 
@@ -37,6 +37,7 @@ Use space-indented block-style YAML as in the runnable example below. Flow mappi
 | `tx_carrier`, `rx_carrier` | Empty | Optional labels; a labeled source TX must match the destination RX |
 | `carrier` | Unset | Sets both carrier labels at the point it is parsed; avoid mixing shorthand and directional fields |
 | `tx_timing_offset_samples` | `0` | Nonnegative source timing offset, folded into outgoing edge delays |
+| `tx_mean_power` | unset | Mean I² + Q² in linear units at this TX port before scaling. Finite and nonnegative. Required for noise folding. |
 | `tx_scale_db` | `0` | Finite amplitude scaling within ±200 dB; folded into a fixed `gain` step and retained across profile swaps |
 | `tx_queue_samples` | `0` | Zero inherits `runtime.queue_samples`; otherwise overrides this port's TX ring and maximum payload |
 
@@ -98,7 +99,7 @@ A complete runnable configuration is maintained with the use cases:
 
 ## Channel models in YAML
 
-Every model is a chain of named steps. The CPU and CUDA backends accept the same step set and are compared numerically at the declared test tolerances (validated by `tests/core/test_processing.cpp`). YAML keys per step type. Scalar defaults are zero for path loss, gain, phase and CFO; AWGN defaults to 60 dB SNR when no nonnegative absolute `noise_power` is supplied. A supplied absolute noise power takes precedence over SNR.
+Every model is a chain of named steps. The CPU and CUDA backends accept the same step set and are compared numerically at the declared test tolerances (validated by `tests/core/test_processing.cpp`). Scalar defaults are zero for path loss, gain, phase and CFO. AWGN parameters must be finite. An explicit `noise_power` must be nonnegative and takes precedence over `snr_db`. Where SNR mode is supported, omitting both parameters selects 60 dB SNR.
 
 | Step type | YAML keys | Effect |
 |----|----|----|
@@ -121,6 +122,10 @@ Every model is a chain of named steps. The CPU and CUDA backends accept the same
 
 **Worked example.** A device with `tx_timing_offset_samples: 2` and a link from it carrying `propagation_delay_samples: 4` on top of a base model whose chain starts with `tdl{(1.0, 0 dB, 0)}` ends up with a synthesised leading `tdl{(7.0, 0 dB, 0)}` — the tap delay shifts from 1 to 1 + (2 + 4) = 7. At idx = 7 the receiver sees the source's sample 0. For a runnable variant of this composition see `use_cases/configs/topologies/ocudu_docker/topology.ocudu-docker.tx-offset.cuda.yaml` — the same single-cell OCUDU topology with a 4-sample `tx_timing_offset_samples` on gNB plus a 3-sample `propagation_delay_samples` on the uplink edge.
 
-`running_power` in the AWGN SNR mode is the broker's running estimate of the signal power at the point in the chain where the AWGN step appears — built up by the host-side `build_steps()` walking the chain, so placing AWGN earlier vs later in the chain gives different absolute noise levels for the same `snr_db`. The `rx_model` for a node is just another model — typically a single `awgn` step (the noise floor). The validator rejects delay steps in `rx_model` (they would have no defined input signal). On the CUDA backend an `awgn` step in an `rx_model` needs an explicit `noise_power`: the sum exists only on the device, so the host, which builds the step, does not know the power that `snr_db` refers to. The CPU backend takes both forms.
+In SNR mode, `running_power` represents signal power at the AWGN step. A gain before that step changes the absolute noise level for the same `snr_db`. A node's `rx_model` operates on the sum of its incoming edges. The validator rejects delay steps in this model. CUDA prepares the receiver parameters before that sum is available, so each receiver AWGN step requires an explicit `noise_power`. The CPU reference also supports receiver SNR mode.
+
+To enable folding on a preexisting topology, set each transmitting device's `tx_mean_power` to its expected mean squared IQ magnitude. A unit value assumes normalized IQ. A zero value contributes zero interference. The edge gain already includes `tx_scale_db`. At each boundary the manager multiplies the configured mean by the current gain of each pruned edge and adds the products at each port. A silent window still contributes the configured mean. Neither current nor previous IQ samples enter this calculation.
+
+With folding enabled, direct processor calls must supply a receiver model with an explicit AWGN `noise_power`. The first such step receives the folded power. A floor of zero is valid.
 
 (part-ii)=

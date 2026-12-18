@@ -167,11 +167,11 @@ __global__ void superpose_kernel(const __grid_constant__ OutputRowTable dst,
                                  const IqSample* staged,
                                  DeviceEdgeSteps edges)
 {
-  const std::size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int r = static_cast<int>(blockIdx.y);
-  if (idx >= (dst.selected_count ? *dst.selected_count : count) || r >= nr) {
-    return;
-  }
+  if (r >= nr) return;
+  const auto length = dst.selected_count ? *dst.selected_count : count;
+  const std::size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= length) return;
   output_row(dst, r, count)[idx] = port_sum<HostStaged>(r, idx, count, row_begin, staged, edges);
 }
 
@@ -757,7 +757,7 @@ struct CudaSuperposeState {
   bool use_device_channel = false;
   std::unique_ptr<ReceiverPlan> plan;
   std::unique_ptr<DeviceLauncher> launcher;
-  std::vector<WindowPower> power_tasks;
+  std::vector<SnrPower> snr_tasks;
   std::unique_ptr<CudaWindowGraph> graph;
   // Kept per receiver because a shared graph separates preparation from
   // output publication. Each producer exclusively owns its node.
@@ -1162,10 +1162,9 @@ public:
     const auto it = superpose_states_.find(dst_key);
     if (it == superpose_states_.end()) return false;
     const auto& sp = it->second;
-    // The indexed launcher measures power after device selection. The
-    // experimental graph modes still require host-independent power.
+    // Only active edge SNR steps need the selected signal power.
     if (sp.launcher) return true;
-    return sp.graph && indexes_tx_rings(dst_key) && !channel_state_.folding() && !sp.any_source_needs_snr_power;
+    return sp.graph && indexes_tx_rings(dst_key) && !sp.any_source_needs_snr_power;
   }
 
   std::size_t tx_history_samples() const override
@@ -1336,6 +1335,8 @@ public:
       link.control.slot_count_hint =
           static_cast<int>(resolve_batch_samples(config.runtime, destination_node.sample_rate_hz));
     }
+
+    channel_state_.load_tx_powers(config, resolved);
 
     // Load spatial correlation matrices into the channel state manager so it
     // owns the LDL^H factorization and derives per-edge weight rows {L_{l,c}}.
@@ -1806,10 +1807,9 @@ public:
           plan.output.base = sp.device_output;
         }
         sp.launcher = std::make_unique<DeviceLauncher>();
-        const auto power_capacity = (channel_state_.folding() ? incoming + sp.rows : 0) +
-                                    (sp.any_source_needs_snr_power ? incoming * sp.max_steps : 0);
-        sp.power_tasks.reserve(power_capacity);
-        sp.launcher->prepare(sp.stream, sp.num_sources, sp.rows, power_capacity, [&] {
+        const auto snr_capacity = sp.any_source_needs_snr_power ? incoming * sp.max_steps : 0;
+        sp.snr_tasks.reserve(snr_capacity);
+        sp.launcher->prepare(sp.stream, sp.num_sources, snr_capacity, [&] {
           GraphWindow initial{};
           describe_window(sp, plan, initial);
           receiver_kernels(*sp.launcher, sp, initial);
@@ -1939,6 +1939,7 @@ private:
     if (count != window.length) {
       throw std::runtime_error("CUDA output length differs from the selected window");
     }
+    channel_state_.set_port_noise(window, rx_model, Backend::Cuda);
     const auto* bound_rings = sp.host_tx_rings.empty() ? nullptr : sp.device_tx_rings;
     if (count > (bound_rings ? sp.tx_window_limit : sp.capacity)) {
       throw std::runtime_error("CUDA superposition batch exceeds preallocated capacity");
@@ -1985,14 +1986,14 @@ private:
     // Advance phase and noise counters only by the completed sample count.
     const std::size_t step_count = gpu_selection ? 0 : count;
     const bool indexed_launch = gpu_selection && sp.launcher;
-    sp.power_tasks.clear();
+    sp.snr_tasks.clear();
     const std::size_t sample_bytes = count * sizeof(IqSample);
     const std::size_t prep_threads = prep_executor_ ? prep_executor_->thread_count() : 1;
 
     for (std::size_t k = 0; k != inputs.size(); ++k) {
       const auto& edge = inputs[k];
       const auto& lane = window.lanes[k];
-      const bool needs_span = bound_rings ? !gpu_selection && !lane.active && channel_state_.folding() : lane.needed;
+      const bool needs_span = !bound_rings && lane.needed;
       if (edge.model == nullptr || (needs_span && edge.samples.size() != count)) {
         throw std::runtime_error("CUDA superposition input is malformed");
       }
@@ -2291,14 +2292,15 @@ private:
       sp.host_step_meta[static_cast<std::size_t>(a)] = total_steps;                               // offset
       sp.host_step_meta[static_cast<std::size_t>(active_count) + static_cast<std::size_t>(a)] = nsteps; // count
       if (sp.use_device_channel) {
-        // SNR-based noise uses one power measurement per active source.
+        // CPU launches reuse the source measurement. Indexed launches
+        // measure the selected prefix for each SNR-based edge step.
         const auto src_idx = static_cast<std::size_t>(
             pruning ? sp.host_active_src_index[static_cast<std::size_t>(a)]
                     : sp.host_link_states[static_cast<std::size_t>(k)].src_index);
         const bool snr = source_needs_power(src_idx);
         const double pre_power = snr && !indexed_launch ? sp.host_source_power[src_idx] : 0.0;
-        build_steps(lms, lms.channel->live, *edge.model, nullptr, step_count, sample_rate_hz, 0.0,
-                    pre_power, indexed_launch && snr ? &sp.power_tasks : nullptr,
+        build_steps(lms, lms.channel->live, *edge.model, nullptr, step_count, sample_rate_hz, std::nullopt,
+                    pre_power, indexed_launch && snr ? &sp.snr_tasks : nullptr,
                     original_source(src_idx), sp.device_steps + total_steps);
         std::copy_n(lms.host_steps.begin() + first_step, nsteps, sp.host_steps.begin() + total_steps);
       }
@@ -2343,20 +2345,6 @@ private:
       }
     }
 
-    // Publish gains independently of the eventual length. Only the device
-    // reads IQ for a pruned edge, including a source with no active edges.
-    const bool device_fold = indexed_launch && channel_state_.folding() && window.active_lanes < inputs.size();
-    if (device_fold) {
-      for (std::size_t k = 0; k < inputs.size(); ++k) {
-        const auto& lane = window.lanes[k];
-        if (lane.active) continue;
-        const auto gain = lane.state->link->lane_gain[lane.state->lane_index];
-        sp.power_tasks.push_back({WindowPower::Fold, static_cast<std::size_t>(sp.host_link_states[k].src_index),
-                                  static_cast<std::size_t>(lane.rx_port), gain, 0, nullptr});
-      }
-    }
-    const std::vector<double>& extra_noise_by_row = window.extra_noise_by_row;
-
     // Build the receiver model (applied once to the sum).
     int rx_steps = 0;
     const std::size_t rx_stride = sp.rx_step_capacity;
@@ -2366,18 +2354,7 @@ private:
       }
       for (std::size_t r = 0; r != sp.rows; ++r) {
         build_steps(sp.rx_models[r], sp.rx_values, *rx_model, nullptr, step_count, sample_rate_hz,
-                    extra_noise_by_row[r]);
-        if (device_fold) {
-          for (std::size_t j = 0; j < rx_model->chain.size(); ++j) {
-            const auto& step = rx_model->chain[j];
-            if (step.type != ModelStepType::Awgn) continue;
-            const double base = param_or(step, "noise_power", -1.0);
-            if (base < 0) continue;
-            sp.power_tasks.push_back({WindowPower::Receiver, 0, r, 1, base,
-                                      sp.device_rx_steps + r * rx_stride + j});
-            break;
-          }
-        }
+                    window.port_noise_by_row.empty() ? std::nullopt : std::optional{window.port_noise_by_row[r]});
       }
       rx_steps = static_cast<int>(rx_model->chain.size());
     }
@@ -2456,8 +2433,7 @@ private:
         });
         *sp.plan = plan;
       }
-      if (indexed_launch) sp.launcher->publish_power(sp.power_tasks);
-      sp.launcher->submit(window, bound_rings);
+      sp.launcher->submit(window, bound_rings, sp.snr_tasks);
     } else {
       GraphWindow local{};
       auto& w = sp.graph ? *sp.graph->host : local;
@@ -2658,9 +2634,9 @@ private:
                    const IqSample* input,
                    std::size_t sample_count,
                    std::uint64_t sample_rate_hz,
-                   double extra_awgn_noise_power = 0.0,
+                   std::optional<double> port_noise_power = std::nullopt,
                    std::optional<double> precomputed_power = std::nullopt,
-                   std::vector<WindowPower>* tasks = nullptr, std::size_t source = 0,
+                   std::vector<SnrPower>* tasks = nullptr, std::size_t source = 0,
                    GpuStep* edge_steps = nullptr)
   {
     // For an indexed launch, track the coefficient of the unknown TX
@@ -2669,12 +2645,12 @@ private:
     double running_power = 0.0;
     if (precomputed_power.has_value()) {
       running_power = *precomputed_power;
-    } else {
+    } else if (input && sample_count) {
       const bool needs_snr_power = std::any_of(
           model.chain.begin(), model.chain.end(), [](const ModelStep& s) {
             return s.type == ModelStepType::Awgn && param_or(s, "noise_power", -1.0) < 0.0;
           });
-      if (needs_snr_power && input != nullptr && sample_count != 0) {
+      if (needs_snr_power) {
         running_power = compute_signal_power(input, sample_count);
       }
     }
@@ -2734,13 +2710,13 @@ private:
             noise_power = running_power / ratio;
             if (tasks) {
               // Indexed edges omit the leading TDL step in the device table.
-              tasks->push_back({WindowPower::Snr, source, 0, signal_factor / ratio,
+              tasks->push_back({source, signal_factor / ratio,
                                 noise_power, edge_steps + (step_index - 1)});
               signal_factor += signal_factor / ratio;
             }
-          } else if (extra_awgn_noise_power > 0.0) {
-            noise_power += extra_awgn_noise_power;
-            extra_awgn_noise_power = 0.0;
+          } else if (port_noise_power) {
+            noise_power = *port_noise_power;
+            port_noise_power.reset();
           }
           noise_power = std::max(0.0, noise_power);
           GpuStep noise_step;

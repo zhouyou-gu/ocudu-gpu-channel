@@ -45,9 +45,8 @@ For each receiving node, `ChannelStateManager::serve_receiver` coordinates the b
 | Order | Call | What it does |
 |----|----|----|
 | 1 | `window_inputs` and broker | Check all TX inputs. For indexed GPU launches reserve up to the configured limit at each RX port. |
-| 2 | `open_window` | Apply due updates together and determine the active edges. |
-| | `ChannelStateManager::fold` | Estimate pruned power for host-selected input. Indexed GPU launches perform this calculation on the GPU. |
-| 3 | `ChannelProcessor::process_window` | The indexed GPU launcher selects the common length, measures power and dispatches the graph using the latest published state. The completed window carries the actual count. |
+| 2 | `open_window` | Apply due updates, determine the active edges and accumulate the power of pruned edges by receiving port. |
+| 3 | `ChannelProcessor::process_window` | The manager adds the omitted power to each receiver noise floor in `set_port_noise`. The indexed GPU launcher selects the common length and dispatches the graph. Completion reports the actual sample count. |
 | 4 | `ChannelStateManager::complete_window` | Raises each link's clock and the node clock by the window's sample count, sizes warmup and publishes telemetry. |
 
 The broker checks inputs and reserves storage before the manager takes due changes. An update arriving during either wait is therefore eligible at the next boundary. The indexed GPU launcher selects the length and processes the window without an intervening CPU decision. Direct callers use `begin_window` to check inputs and take due changes together.

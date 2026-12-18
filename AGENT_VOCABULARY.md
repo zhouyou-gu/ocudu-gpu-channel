@@ -86,6 +86,8 @@ Format: one entry per line, `Word: short description.`
 - tap: a delay and complex weight used to form a copy of an IQ stream in a channel model.
 - multipath: the arrival of copies of a signal over different propagation paths.
 - power: an IQ sample's I squared plus Q squared, averaged over samples when stated.
+- mean transmit power: configured mean squared magnitude of raw IQ at a TX port before scaling, stored as `tx_mean_power`.
+- port noise folding: the manager adds each pruned edge's gain times its source's mean transmit power to the receiving port's noise floor.
 - path loss: the reduction in signal power as a signal travels between radios.
 - fading: changes in signal amplitude and phase caused by changing propagation paths.
 - Doppler shift: a change in received frequency caused by movement.
@@ -119,7 +121,7 @@ Format: one entry per line, `Word: short description.`
 - channel state manager: the object, created by the application and used by the broker, the backend and the control server, that checks channel update requests, holds the channel state, applies channel updates, sets each radio node's window limit, and decides which edges are omitted from calculation.
 - active edge: an edge kept in channel calculation and superposition.
 - pruned edge: an edge omitted from the receiving port's waveform sum. Its frequency offset and delay history still advance.
-- needed edge: an edge whose explicit input samples are required for channel processing, noise folding or delay history.
+- needed edge: an edge whose explicit input samples are required for channel processing or delay history.
 - delay history: the earlier samples needed by a channel's delayed paths. The GPU reads them from the same transmitting port ring as the current samples, including after reactivation. Each edge records the first sample valid for its current tap profile.
 - fingerprint: a number calculated from output samples that is equal for equal outputs.
 

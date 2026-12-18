@@ -1299,7 +1299,7 @@ ocg::TopologyConfig make_two_cell_config(unsigned base_port, bool prune, bool fo
                               .sample_rate_hz = 23040000,
                               .tx_endpoint = ep(2 * d),
                               .rx_endpoint = ep(2 * d + 1),
-                              .rx_model = rx_model});
+                              .rx_model = rx_model, .tx_mean_power = 1.0});
   }
   config.links = {{.from = "gnbA", .to = "ueA", .model = "clean"}, {.from = "ueA", .to = "gnbA", .model = "clean"},
                   {.from = "gnbB", .to = "ueB", .model = "clean"}, {.from = "ueB", .to = "gnbB", .model = "clean"},
@@ -1428,7 +1428,6 @@ void scenario_gpu_indexed_windows()
       }
       output.resize(output.size() + count);
       std::span<ocg::IqSample> rows[] = {std::span<ocg::IqSample>(output).last(count)};
-      state.fold(w, inputs);
       proc->process_window("gnbA", w, inputs, nullptr, 23040000, rows);
       if (!pruning) {
         // Evaluate the taps on the generated signal directly, independent

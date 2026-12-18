@@ -7,6 +7,7 @@
 #include <iostream>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -69,6 +70,23 @@ models:
   require(config.models.count("clean") == 1, "expected clean model");
   require(ocg::resolve_batch_samples(config.runtime, 23040000) == 23040, "auto batch should resolve to 1 ms");
   require(ocg::validate_config(config).empty(), "config should validate");
+  for (const std::string key : {"noise_power", "snr_db"}) {
+    auto cfg = config;
+    auto& step = cfg.models.at("clean").chain.emplace_back();
+    step.type = ocg::ModelStepType::Awgn;
+    step.params[key] = 0.0;
+    require(ocg::validate_config(cfg).empty(), "zero is a valid AWGN setting");
+    for (double value : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity()}) {
+      step.params[key] = value;
+      for (const auto validate : {ocg::validate_config, ocg::validate_cpu_support, ocg::validate_cuda_support}) {
+        const auto errors = validate(cfg);
+        require(std::any_of(errors.begin(), errors.end(), [&](const auto& error) {
+          return error.find(key) != std::string::npos && error.find("finite") != std::string::npos;
+        }), "nonfinite AWGN settings must be rejected by the config and both backends");
+      }
+    }
+  }
   require(config.runtime.cpu_threads == 1, "CPU defaults to the serial reference");
   require(config.runtime.pacing, "existing topologies must keep pacing enabled");
   require(config.runtime.pacing_recovery_ppm == 10000, "recovery defaults to at most 1% above nominal");

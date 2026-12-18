@@ -4,11 +4,13 @@
 
 ## Repository State
 
+- The [manager](src/channel_state.cpp) computes port powers from configured TX means and current pruned gains without IQ measurements. Both backends validate [receiver noise](docs/issues/pending-receiver-noise.md) before processing.
+
 - The [edge kernel](src/device_channel.cu) on `main` computes time-varying fading at each IQ index and reuses constant tap weights. Remove `grid_us` from configurations and profile updates.
 
 - [PR #26](https://github.com/zhouyou-gu/ocudu-gpu-channel/pull/26) and [PR #25](https://github.com/zhouyou-gu/ocudu-gpu-channel/pull/25) merged into `origin/main` at `af454c4` and `555a308`. Integration commit `a88c6d4` fixes warehouse paths and the missing Diagram Z destination.
 
-- The indexed [GPU launcher](docs/reference/device-pipeline.md#cuda-launcher) selects the window length, measures power and processes the window before reporting completion. Both GPUs passed 21 CUDA tests, 17 CPU tests and both relay modes (validation/async-window-20261218/summary.md).
+- The indexed [GPU launcher](docs/reference/device-pipeline.md#cuda-launcher) selects the window and dispatches processing in one submission. Only SNR-based active edge noise needs a power measurement before edge processing.
 
 - The [global CUDA graph](docs/reference/device-pipeline.md#global-cuda-graph) and per-node graph with GPU window selection remain separate modes. Direct processor comparisons retain CPU launches by default.
 
@@ -88,10 +90,13 @@
 
 ## Validation Record
 
-The latest row covers per-sample fading on the RTX 5090 and DGX Spark. Synthetic broker checks do not establish live-radio or hardware qualification.
+The latest row covers port signal aggregation on the RTX 5090 and DGX Spark. Synthetic broker checks do not establish live-radio or hardware qualification.
 
 | Scope / revision | Recorded result | Limit |
 |---|---|---|
+| [Manager noise powers](validation/manager-power-20261218/summary.md), 2026-12-18 | Both passed 21 CUDA and 17 CPU tests, 54 launcher comparisons and 12 explicit floor comparisons. | Relay integrity passed. Mapped RTX recorded two starvations with folding off. |
+| [Port signal aggregation](validation/port-fold-20261218/summary.md), 2026-12-18 | Each passed 21 CUDA tests, 17 CPU tests, 189 baseline and 54 launcher comparisons, memcheck, racecheck and synccheck. | Both relay modes passed, with intermittent RX starvation in separate mapped RTX repeats. |
+| [Receiver noise](validation/noise-window-20261218/summary.md), 2026-12-18 | Each passed 21 CUDA and 17 CPU tests, CUDA memcheck, 189 comparisons against `069b3c2` and 54 launcher comparisons. RTX passed 17 ThreadSanitizer tests. | Both relay modes passed signal checks. The mapped three-node RTX run recorded two RX starvations. |
 | [Direct fading](validation/direct-fading-20261218/summary.md), 2026-12-18 | Both passed 21 CUDA and 17 CPU tests, all relay stages and 54 IQ comparisons per launch mode. | RTX forced mapped memory missed the requested rate. Spark completed 44,999/45,000 eight-UE calls. |
 | Complete CUDA edge output, 2026-12-16 | Both matched 189/189 fingerprints from `2902e2f`. RTX passed 17/17 CPU and 18/18 CUDA tests. | Spark passed 16/17 and 17/18 with [#13](docs/issues/0013-spark-cpu-iq-equality.md) on both revisions. Forced RTX zero-copy missed deadlines. |
 | [Shared TX history](docs/development/designs/gpu-window.md#shared-history-validation), 2026-12-15 | Identical fingerprints on RTX 5090 (162) and Spark (189). Both passed relays and GPU memory checks. RTX passed 17/17 CPU, CUDA and TSAN. | Spark passed 16/17 in both builds, with [#13](docs/issues/0013-spark-cpu-iq-equality.md) reproduced on the control. |
@@ -122,6 +127,38 @@ The latest row covers per-sample fading on the RTX 5090 and DGX Spark. Synthetic
 Reports: [integration guide](docs/history/milestones/sionna-integration-20260914.md), [merge validation](docs/reports/validation/main-merge-validation.md), [channel fix validation](docs/reports/validation/sionna-merge-fixes-validation.md), [metrics recovery](docs/reports/validation/metrics-recovery-validation.md), and [rank-1 results](docs/history/translations/ko/rank1-feasibility-report.md).
 
 ## Completed Changes
+
+### Manager computation of port noise powers — 2026-12-18
+
+- All 617 build, source, configuration and test files in the [validated archive](validation/manager-power-20261218/summary.md) matched the revision prepared for `origin/main`.
+
+- Folding requires [configured TX mean powers](docs/reference/configuration.md) in linear units before scaling. The manager accumulates omitted powers from current gains and adds them once to the first absolute AWGN floor, including during silence.
+
+- Removed IQ probes, extra summation blocks, pruned gain tables and GPU readback for folding. Active edge SNR measurements and all input clocks remain in use.
+
+- [Checks](validation/manager-power-20261218/summary.md) matched all 154 nonfolding fingerprints per host and changed only the 35 folding cases. RTX passed 17 ThreadSanitizer tests, both GPUs passed memcheck and synccheck, and Sphinx built 146 pages.
+
+### Interference estimation during port signal aggregation (superseded) — 2026-12-18
+
+- The [summation kernel](src/cuda_backend.cu) uses one warp per receiving port to measure pruned inputs in the current window. Warp shuffles preserve probe and edge order without a block barrier or another launch.
+
+- The [launcher](src/device_launcher.cuh) publishes separate tables for active edge SNR, pruned gains and port ranges. Selection still includes every TX port when the edge kernel is disabled.
+
+- The [indexed test](tests/core/test_cuda_window_graph.cpp) checks per-port power and IQ across the probe limit, ring wraparound, partial and full pruning, reassignment with unchanged active count and reactivation.
+
+- [Validation](validation/port-fold-20261218/summary.md) matched IQ for 1, 9 and 32 pruned edges with copied and mapped inputs on both GPUs. RTX passed 17 ThreadSanitizer tests and the site check covered 146 pages.
+
+### Receiver noise and indexed windows — 2026-12-18
+
+- [Configuration](src/config.cpp) and both processor factories reject nonfinite AWGN settings. Direct pruning setup refuses folding without a threshold.
+
+- [Processor calls](src/processing.cpp) reject missing folding targets and CUDA receiver AWGN without absolute power before processing. The [two-port test](tests/core/test_matrix_profile_history.cpp) compares the output samples against equivalent explicit floors.
+
+- The [GPU launcher](src/device_launcher.cuh) separates length selection from optional TX power calculations and returns folded power only when folding occurs. The [indexed test](tests/core/test_cuda_window_graph.cpp) compares fixed noise across launch modes and checks recovery after rejection.
+
+- The [reference](docs/reference/device-pipeline.md#cuda-launcher) distinguishes configured receiver power from the TX measurements for edge SNR and folding. [Issue publication](docs/issues/pending-receiver-noise.md) remains pending.
+
+- [Validation](validation/noise-window-20261218/summary.md) reproduced the missing receiver noise and matched all fingerprints after correction. The mapped three-node RTX relay recorded starvations on both revisions, and the documentation check passed across 146 pages.
 
 ### Channel graph assignments and CUDA graph reuse — 2026-12-18
 
@@ -821,7 +858,7 @@ Historical ledgers:
 
 ## Next Resume Point
 
-- Window selection and direct fading are local above f664f7b. Review [timing](validation/direct-fading-20261218/summary.md) before live testing. The Spark CPU comparison passed on this snapshot after failing on the baseline.
+- The [receiver noise correction](docs/issues/pending-receiver-noise.md) and [manager noise powers](validation/manager-power-20261218/summary.md) lack live radio qualification. Older folded topologies require `tx_mean_power` per TX port.
 
 - The synchronization checker failed on an independent device-launched barrier test. The forced zero-copy two-cell relay reported nine receive starvations on RTX.
 

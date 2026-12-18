@@ -64,16 +64,15 @@ There are two backends behind a common `ChannelProcessor` interface (`include/oc
 
 - `process_window(dst_node, window, edges, rx_model, rate, out)` shapes every active edge of `dst_node` through that edge's own channel model, sums the edges per RX port, and applies the node's optional `rx_model` once to each sum. `window` comes from the channel state manager and says which edges are active.
 
-The channel state belongs to neither backend. The **channel state manager** (`include/ocudu_gpu_channel/channel_state.h`) checks channel update requests and holds every physical link's values, its pending channel update and the decision which edges are active. The application creates one manager and hands it to the broker, which creates the backend with it, and to the control server. A backend registers the topology's links in the manager when it is prepared. One window of one node is four calls, in this order:
+The channel state belongs to neither backend. The **channel state manager** (`include/ocudu_gpu_channel/channel_state.h`) checks channel update requests and holds every physical link's values, its pending channel update and the decision which edges are active. The application creates one manager and hands it to the broker, which creates the backend with it, and to the control server. A backend registers the topology's links in the manager when it is prepared. The following operations process one window at a receiving node.
 
 | Call | Made on | What it does |
 |----|----|----|
 | `ChannelStateManager::begin_window` | node thread | Check [sample clocks](../development/designs/window-time.md) and take due channel updates. The broker separates those steps to reserve output space between them. |
-| `ChannelStateManager::fold` | host-selected inputs | Estimate power for pruned edges. The indexed launcher computes it on the GPU after selection. |
-| `ChannelProcessor::process_window` | node thread | The backend's calculation, described above. It changes no channel state. |
+| `ChannelProcessor::process_window` | node thread | The manager sets port noise powers before the backend processes the samples. |
 | `ChannelStateManager::complete_window` | node thread, after the calculation | Raises each link's clock and the node clock by the window's sample count, sizes warmup and publishes telemetry. |
 
-The broker makes the four calls itself. `process_superposition(dst_node, edges, rx_model, rate, out)` makes the same four calls for a caller that already holds the samples; the benchmark and the unit tests use it, with a one-element `edges` list for a single edge.
+The broker supplies input and output buffers to the manager. Direct clients that already hold the samples use `process_superposition(dst_node, edges, rx_model, rate, out)`, which invokes these three operations.
 
 The CPU/CUDA parity tests compare covered channel configurations at a tolerance of 1e-3 per sample; this is numerical agreement, not bit-exact output. The CPU reference and CUDA host-staging path share `apply_tdl_step` and `apply_tdl_step_fading` in `include/ocudu_gpu_channel/delay.h`. The CUDA device-channel kernels implement the corresponding calculations in `src/device_channel.cu`.
 
@@ -85,7 +84,7 @@ A node waits for every incoming edge. Edges of the same physical link share the 
 
 The first window after reactivation uses samples sent during pruning. With [indexed input](../development/designs/gpu-window.md), the GPU reads the TX ring directly for every window. Explicit windows retain one suffix per source port of the receiving node. A structural change advances the affected edge's first valid sample even during pruning.
 
-With `runtime.prune_fold_to_awgn`, the manager estimates each pruned edge's input power from up to 64 evenly spaced samples, multiplies it by the edge gain and adds the result to its RX port's explicit `noise_power`. This approximation assumes uncorrelated interference. Input transfers to GPU rings continue for every TX port.
+With `runtime.prune_fold_to_awgn`, the manager multiplies each pruned edge's linear gain by its source port's configured `tx_mean_power`. It accumulates those products by receiving port in `open_window`. In `set_port_noise` it adds each total to the first explicit AWGN `noise_power` of the supplied receiver model. The CPU and CUDA backends use the resulting power once per port. The estimate assumes uncorrelated contributions. It remains unchanged during a silent window at fixed gains. Each input clock still bounds the window and all TX rings retain delay history.
 
 `ChannelStateManager::window(node)` records each edge's activity and the noise added at each RX port. With pruning enabled, the broker reports `active_lanes`, `total_lanes` and `folded_noise_power` per node in `event=pruning`. The [telemetry](telemetry.md) for a physical link includes its active and total edge counts.
 
@@ -98,8 +97,8 @@ With `runtime.prune_fold_to_awgn`, the manager estimates each pruned edge's inpu
 With copied host memory (`cuda_host_memory: copy`, the default on a discrete GPU), the input samples of every node on the device kernel path reach the GPU through GPU rings. A **GPU ring** is a ring in GPU memory that holds the samples of a TX port's ring at the same positions. The broker registers one for every TX port that such a node has an edge from (`ChannelProcessor::reads_gpu_ring`, `register_gpu_ring`). There is no switch and no second path: such a node has no other input.
 
 - **Puller.** After a message is in the TX ring, the port's puller copies it to the GPU ring on the GPU ring's own CUDA stream and waits for the copy (`copy_to_gpu_ring`). Only then do the producers count the samples as available.
-- **Producer.** The producer reserves storage for the configured limit with indexed GPU launches. It publishes only the completed samples. Both active edges and power measurements use the bound TX rings.
-- **Backend.** At startup the backend records each TX ring’s address and capacity. The [GPU kernels](../development/designs/gpu-window.md) use the window’s starting sequence number to index each ring. A repeated prefix makes the samples contiguous when a window crosses the ring boundary. SNR-based noise still uses a CPU power measurement.
+- **Producer.** The producer reserves storage for the configured limit with indexed GPU launches. It publishes only the completed samples. Active edges use the bound TX rings for channel processing and SNR measurements.
+- **Backend.** At startup the backend records each TX ring’s address and capacity. The [GPU kernels](../development/designs/gpu-window.md) use the window’s starting sequence number to index each ring. A repeated prefix makes the samples contiguous when a window crosses the ring boundary. For SNR-based edge noise, the indexed GPU launcher measures TX power over the selected samples. CPU launches use a host measurement.
 
 A TX port that feeds several receiving nodes is copied once per message, not once per node and window. Pruning does not save the copy of a pruned source, because the puller copies before any node decides.
 

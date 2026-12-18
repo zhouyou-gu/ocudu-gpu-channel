@@ -40,7 +40,7 @@ The [node clock](window-time.md) gives the starting sequence number. The GPU lau
 
 ### What stays on the CPU
 
-The TX ring stays the reference copy. Wire capture reads the host copy. The indexed GPU launcher measures power for noise folding and `snr_db` noise directly from the bound rings. The GPU reads earlier samples from the same port ring as the current window. The broker retains the full [delay history](gpu-window.md#reactivation) before the earliest reader even with pruning disabled.
+The TX ring stays the reference copy. Wire capture reads the host copy. With indexed GPU launches, the launcher reads the bound rings for `snr_db` noise on active edges. The manager uses configured TX powers for noise folding without reading the rings. The GPU reads earlier samples from the same port ring as the current window. The broker retains the full [delay history](gpu-window.md#reactivation) before the earliest reader even with pruning disabled.
 
 ### Nodes without GPU ring input
 

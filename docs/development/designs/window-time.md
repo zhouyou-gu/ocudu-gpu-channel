@@ -49,9 +49,8 @@ With CPU launches, the manager uses the CPU reference rule, including each RX po
 | Order | Call | What it does |
 |----|----|----|
 | 1 | `window_inputs` and broker | Check all TX inputs. For indexed GPU launches reserve up to the configured limit at each RX port. |
-| 2 | `open_window` | Apply due updates together and determine the active edges. |
-| | `ChannelStateManager::fold` | Estimate pruned power for host-selected input. Indexed GPU launches perform this calculation on the GPU. |
-| 3 | `ChannelProcessor::process_window` | The indexed GPU launcher selects the common length, measures power and dispatches the graph using the latest published state. The completed window carries the actual count. |
+| 2 | `open_window` | Apply due updates, determine the active edges and accumulate the power of pruned edges by receiving port. |
+| 3 | `ChannelProcessor::process_window` | The manager adds the omitted power to each receiver noise floor in `set_port_noise`. The indexed GPU launcher selects the common length and dispatches the graph. Completion reports the actual sample count. |
 | 4 | `ChannelStateManager::complete_window` | Raises every link's clock and the node clock by the window's length. Sizes warmup and publishes telemetry. |
 
 No sample count goes from the broker to the manager. `complete_window` takes the window and no count.

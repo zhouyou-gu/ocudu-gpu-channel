@@ -7,9 +7,9 @@
 # inter-cell edges (gain -20 dB) are pruned, and the power of each pruned edge
 # is added to the receiver noise of the RX port it ends at.
 #
-# The power is measured on the pruned edge's samples of each window, so a
-# radio node still waits for the other cell's radios, as it does without
-# pruning.
+# This example assumes unit mean power at each TX port. Set tx_mean_power
+# to the mean squared IQ magnitude of each source before tx_scale_db.
+# A silent window retains that mean. All TX clocks still bound the window.
 runtime:
   backend: cuda
   gpu_device: 0
@@ -21,6 +21,7 @@ devices:
   - id: gnb0
     role: gnb
     sample_rate_hz: 23040000
+    tx_mean_power: 1.0
     tx_endpoint: tcp://127.0.0.1:3000
     rx_endpoint: tcp://*:3001
     tx_carrier: n3-dl
@@ -29,6 +30,7 @@ devices:
   - id: gnb1
     role: gnb
     sample_rate_hz: 23040000
+    tx_mean_power: 1.0
     tx_endpoint: tcp://127.0.0.1:3002
     rx_endpoint: tcp://*:3003
     tx_carrier: n3-dl
@@ -37,6 +39,7 @@ devices:
   - id: ue0
     role: ue
     sample_rate_hz: 23040000
+    tx_mean_power: 1.0
     tx_endpoint: tcp://127.0.0.1:3101
     rx_endpoint: tcp://*:3100
     tx_carrier: n3-ul
@@ -45,6 +48,7 @@ devices:
   - id: ue1
     role: ue
     sample_rate_hz: 23040000
+    tx_mean_power: 1.0
     tx_endpoint: tcp://127.0.0.1:3103
     rx_endpoint: tcp://*:3102
     tx_carrier: n3-ul
